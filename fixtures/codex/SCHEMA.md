@@ -63,8 +63,10 @@ reasoning held only in memory, between the initial input and supplied follow-up
 items. Unindexed done items retain arrival order; fully indexed items require
 unique nonnegative contiguous indexes and replay in index order. Mixed streams
 are accepted only if every supplied index agrees with its arrival position.
-Duplicate indexes, gaps, malformed items, and terminal conflicts fail closed
-before turn two. Structural comparison ignores JSON object-key order and string
+Duplicate indexes, repeated nonempty item IDs (independent of index presence or
+value), gaps, malformed items, and terminal conflicts fail closed before turn
+two. Omitted or empty item IDs remain supported; duplicate-ID errors contain no
+identifier values. Structural comparison ignores JSON object-key order and string
 escaping but treats different numeric lexical forms as a conflict, avoiding
 rounding of large numbers. An explicit null terminal output is malformed, not
 equivalent to an omitted or empty array. The follow-up file is a nonempty JSON

@@ -146,6 +146,8 @@ func TestCompletedDoneItemsRejectMalformedIndexesItemsAndConflicts(t *testing.T)
 		"missing_item_type":              outputDone("0", `{"encrypted_content":"synthetic-secret"}`) + outputTerminal(full),
 		"empty_item_type":                outputDone("0", `{"type":""}`) + outputTerminal(full),
 		"numeric_item_type":              outputDone("0", `{"type":1}`) + outputTerminal(full),
+		"numeric_item_id":                outputDone("", `{"type":"reasoning","id":42}`) + outputDone("", doneCall) + outputTerminal("[]"),
+		"object_item_id":                 outputDone("", `{"type":"reasoning","id":{}}`) + outputDone("", doneCall) + outputTerminal("[]"),
 		"missing_item":                   "data: {\"type\":\"response.output_item.done\",\"output_index\":0}\n\n" + outputTerminal(full),
 		"conflicting_terminal":           outputDone("0", doneReasoning) + outputDone("1", doneCall) + outputTerminal(strings.Replace(full, "synthetic-continuity", "synthetic-different", 1)),
 		"terminal_order_conflict":        outputDone("0", doneReasoning) + outputDone("1", doneCall) + outputTerminal("["+doneCall+","+doneReasoning+"]"),
@@ -189,5 +191,86 @@ func TestToolLinkageReportsOnlySafeCountOrMalformedClassification(t *testing.T) 
 		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "synthetic") {
 			t.Fatalf("unsafe or ambiguous call diagnostic: %v", err)
 		}
+	}
+}
+
+func TestCompletedDoneItemsRejectDuplicateIDs(t *testing.T) {
+	const reasoning = `{"type":"reasoning","id":"synthetic-private-item","summary":[],"encrypted_content":"synthetic-continuity"}`
+	const message = `{"type":"message","id":"synthetic-private-item","role":"assistant","content":[{"type":"output_text","text":"working"}]}`
+	for name, done := range map[string]string{
+		"unindexed_reasoning": outputDone("", reasoning) + outputDone("", reasoning),
+		"unindexed_message":   outputDone("", message) + outputDone("", message),
+		"distinct_indexes":    outputDone("0", reasoning) + outputDone("1", reasoning),
+		"mixed_indexes":       outputDone("0", reasoning) + outputDone("", reasoning),
+		"different_types":     outputDone("", reasoning) + outputDone("", message),
+		"decoded_id":          outputDone("", reasoning) + outputDone("", `{"type":"reasoning","id":"synthetic-private-\u0069tem","summary":[]}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" {
+					io.WriteString(w, `{"models":[]}`)
+					return
+				}
+				posts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				callIndex := ""
+				if name == "distinct_indexes" {
+					callIndex = "2"
+				}
+				io.WriteString(w, done+outputDone(callIndex, doneCall)+outputTerminal("[]"))
+			}))
+			defer server.Close()
+			result, err := Capture(context.Background(), testOptions(server))
+			if err == nil || result != nil || posts.Load() != 1 {
+				t.Fatal("duplicate item ID reached second POST")
+			}
+			if err.Error() != "duplicate completed output item ID" {
+				t.Fatal("duplicate item diagnostic was not a fixed value-free classification")
+			}
+		})
+	}
+}
+
+func TestCompletedDoneItemsAcceptIDLessOrDistinctIDs(t *testing.T) {
+	const message = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]}`
+	for name, items := range map[string][2]string{
+		"idless_shapes":    {doneReasoning, message},
+		"idless_same_type": {doneReasoning, `{"type":"reasoning","summary":[{"type":"summary_text","text":"next step"}]}`},
+		"empty_ids":        {`{"type":"reasoning","id":"","summary":[]}`, `{"type":"message","id":"","role":"assistant","content":[]}`},
+		"distinct_ids":     {`{"type":"reasoning","id":"synthetic-first-item","summary":[]}`, `{"type":"reasoning","id":"synthetic-second-item","summary":[]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" {
+					io.WriteString(w, `{"models":[]}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				if posts.Add(1) == 1 {
+					io.WriteString(w, outputDone("", items[0])+outputDone("", items[1])+outputDone("", doneCall)+outputTerminal("[]"))
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				var request struct {
+					Input []json.RawMessage `json:"input"`
+				}
+				if err != nil || json.Unmarshal(body, &request) != nil || len(request.Input) != 6 {
+					t.Error("missing distinct replay items")
+					return
+				}
+				if string(request.Input[1]) != items[0] || string(request.Input[2]) != items[1] || string(request.Input[3]) != doneCall {
+					t.Error("distinct item replay bytes or ordering changed")
+				}
+				// Item identity is scoped to one response, not to the whole capture.
+				io.WriteString(w, outputDone("", `{"type":"message","id":"synthetic-first-item","role":"assistant","content":[]}`)+outputTerminal("[]"))
+			}))
+			defer server.Close()
+			result, err := Capture(context.Background(), testOptions(server))
+			if err != nil || result == nil || posts.Load() != 2 {
+				t.Fatalf("distinct items rejected: %v", err)
+			}
+		})
 	}
 }

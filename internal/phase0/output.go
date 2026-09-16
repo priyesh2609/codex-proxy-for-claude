@@ -18,6 +18,7 @@ type completedItem struct {
 type completedOutput struct {
 	items   []completedItem
 	indexes map[int]bool
+	ids     map[string]bool
 }
 
 func validOutputItem(raw json.RawMessage) bool {
@@ -36,6 +37,23 @@ func (output *completedOutput) add(item, index json.RawMessage, limit int) error
 	}
 	if len(output.items) >= limit {
 		return errors.New("completed output exceeds event limit")
+	}
+	var identity struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(item, &identity) != nil {
+		return errors.New("malformed completed output item")
+	}
+	// Item identity is independent of optional output indexes. Omitted/empty
+	// IDs remain supported; compare decoded nonempty IDs without logging them.
+	if identity.ID != "" {
+		if output.ids == nil {
+			output.ids = make(map[string]bool)
+		}
+		if output.ids[identity.ID] {
+			return errors.New("duplicate completed output item ID")
+		}
+		output.ids[identity.ID] = true
 	}
 	entry := completedItem{raw: item}
 	if len(index) != 0 {
