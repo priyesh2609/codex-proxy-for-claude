@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/oauth"
 )
 
@@ -41,6 +42,7 @@ const (
 	ErrorTransport       = "transport"
 
 	maxErrorBodyBytes = 64 << 10
+	maxRetrySeconds   = int64(1<<63-1) / int64(time.Second)
 )
 
 type Frame struct {
@@ -70,8 +72,12 @@ type ResponsesRequest struct {
 }
 
 type ClientOptions struct {
+	// HTTPClient supplies timeout and transport settings. A standard
+	// *http.Transport is cloned; callers injecting a custom RoundTripper own it
+	// and must not share mutable transport state between subscriptions.
 	HTTPClient *http.Client
 	Catalog    *Catalog
+	Health     *health.Registry
 	SessionID  func() string
 	Now        func() time.Time
 }
@@ -81,6 +87,7 @@ type Client struct {
 	refresher    *oauth.Refresher
 	httpClient   *http.Client
 	catalog      *Catalog
+	health       *health.Registry
 	sessionID    func() string
 	now          func() time.Time
 }
@@ -109,6 +116,7 @@ func NewClient(subscription credentials.Subscription, refresher *oauth.Refresher
 		refresher:    refresher,
 		httpClient:   httpClient,
 		catalog:      options.Catalog,
+		health:       options.Health,
 		sessionID:    sessionID,
 		now:          now,
 	}, nil
@@ -119,12 +127,19 @@ func isolatedHTTPClient(source *http.Client) (*http.Client, error) {
 	if err != nil {
 		return nil, errors.New("create subscription cookie jar")
 	}
-	client := &http.Client{Jar: jar}
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	var transport http.RoundTripper
 	if source != nil {
-		client.CheckRedirect = source.CheckRedirect
 		client.Timeout = source.Timeout
 		transport = source.Transport
+		if standard, ok := transport.(*http.Transport); ok {
+			transport = standard.Clone()
+		}
 	}
 	if transport == nil {
 		defaultTransport, ok := http.DefaultTransport.(*http.Transport)
@@ -172,12 +187,18 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if durableAuthFailure(err) {
+			c.markRuntimeNeedsReauth()
+		}
 		return nil, classifyOperationError(err)
 	}
 	if response == nil {
 		return nil, &ProviderError{Kind: ErrorTransport}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if response.StatusCode == http.StatusUnauthorized {
+			c.markRuntimeNeedsReauth()
+		}
 		discardBounded(response.Body)
 		return nil, classifyResponseError(response.StatusCode, response.Header, c.now())
 	}
@@ -193,12 +214,18 @@ func (c *Client) RefreshCatalog(ctx context.Context) ([]Model, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if durableAuthFailure(err) {
+			c.markRuntimeNeedsReauth()
+		}
 		return nil, classifyOperationError(err)
 	}
 	if response == nil {
 		return nil, &ProviderError{Kind: ErrorTransport}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if response.StatusCode == http.StatusUnauthorized {
+			c.markRuntimeNeedsReauth()
+		}
 		discardBounded(response.Body)
 		return nil, classifyResponseError(response.StatusCode, response.Header, c.now())
 	}
@@ -224,6 +251,24 @@ func (c *Client) Catalog() []Model {
 
 func (c *Client) CloseIdleConnections() {
 	c.httpClient.CloseIdleConnections()
+}
+
+func (c *Client) markRuntimeNeedsReauth() {
+	if c.health == nil {
+		return
+	}
+	plan := ""
+	for _, status := range c.health.All() {
+		if status.Name == string(c.subscription) {
+			plan = status.Plan
+			break
+		}
+	}
+	_ = c.health.Set(string(c.subscription), credentials.StatusNeedsReauth, plan)
+}
+
+func durableAuthFailure(err error) bool {
+	return errors.Is(err, oauth.ErrPermanentRefresh) && !errors.Is(err, oauth.ErrAuthStatePersistence)
 }
 
 func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, body []byte, credential *credentials.Credential, contentType bool) (*http.Response, error) {
@@ -310,7 +355,7 @@ func classifyOperationError(err error) error {
 
 func retryAfter(headers http.Header, now time.Time) time.Duration {
 	if value := strings.TrimSpace(headers.Get("Retry-After")); value != "" {
-		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
+		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 && seconds <= maxRetrySeconds {
 			return time.Duration(seconds) * time.Second
 		}
 		if when, err := http.ParseTime(value); err == nil && when.After(now) {
@@ -509,13 +554,19 @@ func (s *Stream) dispatch() (Frame, error) {
 	if event == "" {
 		event = shape.Type
 	}
+	if usageLimitEvent(shape.Type, payload) {
+		if terminalEvent(shape.Type) {
+			if _, err := terminalResponse(payload); err != nil {
+				_ = s.Close()
+				return Frame{}, err
+			}
+		}
+		_ = s.Close()
+		return Frame{}, &ProviderError{StatusCode: http.StatusTooManyRequests, Kind: ErrorRateLimit, RetryAfter: 5 * time.Second}
+	}
 	if err := s.validateIdentities(shape.Type, payload); err != nil {
 		_ = s.Close()
 		return Frame{}, err
-	}
-	if usageLimited(payload) {
-		_ = s.Close()
-		return Frame{}, &ProviderError{StatusCode: http.StatusTooManyRequests, Kind: ErrorRateLimit, RetryAfter: 5 * time.Second}
 	}
 	frame := Frame{Event: event, Data: append([]byte(nil), payload...)}
 	if terminalEvent(shape.Type) {
@@ -528,52 +579,76 @@ func (s *Stream) dispatch() (Frame, error) {
 func (s *Stream) validateIdentities(event string, payload []byte) error {
 	if event == "response.output_item.done" {
 		var envelope struct {
-			Item struct {
-				ID string `json:"id"`
-			} `json:"item"`
+			Item json.RawMessage `json:"item"`
 		}
-		if json.Unmarshal(payload, &envelope) != nil {
+		if json.Unmarshal(payload, &envelope) != nil || !jsonObject(envelope.Item) {
 			return &ProviderError{Kind: ErrorMalformedStream}
 		}
-		if envelope.Item.ID != "" {
-			if _, duplicate := s.seenItems[envelope.Item.ID]; duplicate {
+		var item struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(envelope.Item, &item) != nil || strings.TrimSpace(item.ID) == "" {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		if _, duplicate := s.seenItems[item.ID]; duplicate {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		s.seenItems[item.ID] = struct{}{}
+	}
+	if event == "response.completed" {
+		response, err := terminalResponse(payload)
+		if err != nil {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		var completed struct {
+			Output json.RawMessage `json:"output"`
+		}
+		if json.Unmarshal(response, &completed) != nil || !jsonArray(completed.Output) {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		var items []struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(completed.Output, &items) != nil {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		seen := make(map[string]struct{}, len(items))
+		for _, item := range items {
+			if item.ID == "" {
+				continue
+			}
+			if _, duplicate := seen[item.ID]; duplicate {
 				return &ProviderError{Kind: ErrorMalformedStream}
 			}
-			s.seenItems[envelope.Item.ID] = struct{}{}
+			seen[item.ID] = struct{}{}
 		}
 	}
-	if terminalEvent(event) {
-		var envelope struct {
-			Response struct {
-				Output json.RawMessage `json:"output"`
-			} `json:"response"`
-		}
-		if json.Unmarshal(payload, &envelope) != nil {
-			return &ProviderError{Kind: ErrorMalformedStream}
-		}
-		if len(envelope.Response.Output) > 0 {
-			if bytes.Equal(bytes.TrimSpace(envelope.Response.Output), []byte("null")) {
-				return &ProviderError{Kind: ErrorMalformedStream}
-			}
-			var items []struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(envelope.Response.Output, &items) != nil {
-				return &ProviderError{Kind: ErrorMalformedStream}
-			}
-			seen := make(map[string]struct{}, len(items))
-			for _, item := range items {
-				if item.ID == "" {
-					continue
-				}
-				if _, duplicate := seen[item.ID]; duplicate {
-					return &ProviderError{Kind: ErrorMalformedStream}
-				}
-				seen[item.ID] = struct{}{}
-			}
+	if event == "response.failed" || event == "response.incomplete" {
+		if _, err := terminalResponse(payload); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func terminalResponse(payload []byte) (json.RawMessage, error) {
+	var envelope struct {
+		Response json.RawMessage `json:"response"`
+	}
+	if json.Unmarshal(payload, &envelope) != nil || !jsonObject(envelope.Response) {
+		return nil, &ProviderError{Kind: ErrorMalformedStream}
+	}
+	return envelope.Response, nil
+}
+
+func jsonObject(value json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(value)
+	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}'
+}
+
+func jsonArray(value json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(value)
+	return len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']'
 }
 
 func terminalEvent(event string) bool {
@@ -586,6 +661,13 @@ func usageLimited(payload []byte) bool {
 		return false
 	}
 	return findUsageLimit(value)
+}
+
+func usageLimitEvent(event string, payload []byte) bool {
+	if event != "error" && !terminalEvent(event) {
+		return false
+	}
+	return usageLimited(payload)
 }
 
 func findUsageLimit(value any) bool {

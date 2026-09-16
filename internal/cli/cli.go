@@ -126,7 +126,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 			}
 			providedClient = upstreamClient
 		}
-		client, err := codex.NewClient(subscription, refresher, codex.ClientOptions{HTTPClient: upstreamClient, Catalog: catalog})
+		client, err := codex.NewClient(subscription, refresher, codex.ClientOptions{HTTPClient: upstreamClient, Catalog: catalog, Health: statuses})
 		if err != nil {
 			return err
 		}

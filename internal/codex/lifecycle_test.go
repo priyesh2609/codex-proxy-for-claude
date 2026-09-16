@@ -3,12 +3,16 @@ package codex
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/health"
+	"codex-proxy-for-claude/internal/oauth"
 )
 
 type probeFunc func(context.Context) ([]Model, error)
@@ -138,6 +142,69 @@ func TestDisabledIntervalsStillRunBootProbe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := lifecycle.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDisabledSchedulesDoNotDelayTransportAuthHealthTransition(t *testing.T) {
+	_, manager, _ := testManager(t, credentials.Pro, credentials.Enterprise)
+	registry := health.NewRegistry()
+	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusUnauthorized, nil, io.NopCloser(strings.NewReader("private OAuth rejection"))), nil
+	})}, "https://oauth.test/token")
+	proRequests := 0
+	pro, err := NewClient(credentials.Pro, refresher, ClientOptions{
+		Health: registry,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			proRequests++
+			if proRequests == 1 {
+				return response(http.StatusOK, nil, io.NopCloser(strings.NewReader(`{"models":[]}`))), nil
+			}
+			return response(http.StatusUnauthorized, nil, io.NopCloser(strings.NewReader("private upstream rejection"))), nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enterprise, err := NewClient(credentials.Enterprise, refresher, ClientOptions{
+		Health: registry,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return response(http.StatusOK, nil, io.NopCloser(strings.NewReader(`{"models":[]}`))), nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lifecycle, err := NewLifecycle(manager, registry, map[credentials.Subscription]CatalogRefresher{
+		credentials.Pro:        pro,
+		credentials.Enterprise: enterprise,
+	}, LifecycleOptions{
+		KeepaliveInterval: 0,
+		ModelsRefresh:     0,
+		NewTicker: func(time.Duration) LifecycleTicker {
+			panic("disabled schedule created a ticker")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lifecycle.Boot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- lifecycle.Run(ctx) }()
+	_, err = pro.RefreshCatalog(context.Background())
+	var provider *ProviderError
+	if !errors.As(err, &provider) || provider.Kind != ErrorAuth {
+		t.Fatalf("runtime Pro probe error = %#v, want auth", err)
+	}
+	statuses := registry.All()
+	if statuses[0].Status != credentials.StatusNeedsReauth || statuses[0].Plan != "pro" || statuses[1].Status != credentials.StatusOK || statuses[1].Plan != "business" {
+		t.Fatalf("runtime statuses after Pro auth failure = %#v", statuses)
+	}
+	cancel()
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 }

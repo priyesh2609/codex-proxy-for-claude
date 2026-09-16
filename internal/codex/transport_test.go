@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/oauth"
 )
 
@@ -166,6 +167,99 @@ func TestClientNeverSendsCookiesEvenWhenInjectedClientHasCookieState(t *testing.
 	}
 }
 
+func TestClientClonesInjectedStandardTransportState(t *testing.T) {
+	_, manager, _ := testManager(t, credentials.Pro)
+	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("refresh not expected")
+	})}, "https://oauth.test/token")
+	sourceTransport := &http.Transport{MaxIdleConnsPerHost: 7}
+	client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: &http.Client{Transport: sourceTransport}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceTransport.MaxIdleConnsPerHost = 19
+	isolated, ok := client.httpClient.Transport.(cookieStrippingTransport)
+	if !ok {
+		t.Fatalf("client transport = %T", client.httpClient.Transport)
+	}
+	standard, ok := isolated.next.(*http.Transport)
+	if !ok || standard.MaxIdleConnsPerHost != 7 {
+		t.Fatalf("isolated transport = %#v, want independent MaxIdleConnsPerHost=7", isolated.next)
+	}
+}
+
+func TestClientNeverFollowsResponsesOrCatalogRedirects(t *testing.T) {
+	_, manager, secrets := testManager(t, credentials.Pro)
+	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("refresh not expected")
+	})}, "https://oauth.test/token")
+	tests := []struct {
+		name   string
+		status int
+		invoke func(*Client) error
+	}{
+		{
+			name:   "responses 307",
+			status: http.StatusTemporaryRedirect,
+			invoke: func(client *Client) error {
+				_, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "private-session", Body: []byte(`{"private":"request-body"}`)})
+				return err
+			},
+		},
+		{
+			name:   "catalog 308",
+			status: http.StatusPermanentRedirect,
+			invoke: func(client *Client) error {
+				_, err := client.RefreshCatalog(context.Background())
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests int
+			var reachedRedirect bool
+			var redirectedIdentity, redirectedBody bool
+			injected := &http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return nil },
+				Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+					requests++
+					if request.URL.Host == "redirect.invalid" {
+						reachedRedirect = true
+						if request.Header.Get("Authorization") != "" || request.Header.Get("chatgpt-account-id") != "" {
+							redirectedIdentity = true
+						}
+						if request.Body != nil {
+							body, _ := io.ReadAll(request.Body)
+							if len(body) != 0 {
+								redirectedBody = true
+							}
+						}
+						return response(http.StatusOK, nil, io.NopCloser(strings.NewReader(completedFrame))), nil
+					}
+					if request.Header.Get("Authorization") != "Bearer "+secrets[credentials.Pro].access {
+						t.Fatal("initial frozen endpoint request lacked Pro identity")
+					}
+					return response(tt.status, http.Header{"Location": []string{"https://redirect.invalid/capture"}}, io.NopCloser(strings.NewReader("redirect"))), nil
+				}),
+			}
+			client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: injected})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.invoke(client); err == nil {
+				t.Fatal("redirect response was accepted")
+			}
+			if requests != 1 || reachedRedirect {
+				t.Fatalf("redirect requests=%d reached_destination=%t, want one frozen-endpoint request", requests, reachedRedirect)
+			}
+			if redirectedIdentity || redirectedBody {
+				t.Fatalf("redirect received identity=%t body=%t", redirectedIdentity, redirectedBody)
+			}
+		})
+	}
+}
+
 func TestResponses401RetryRebuildsHeadersAndBodyFromRefreshedSnapshot(t *testing.T) {
 	_, manager, secrets := testManager(t, credentials.Pro)
 	newAccess, newRefresh, newID := "rotated-access", "rotated-refresh", "x.e30.rotated"
@@ -212,7 +306,14 @@ func TestSecond401MarksOnlyThatSubscriptionNeedsReauth(t *testing.T) {
 		return response(http.StatusOK, nil, io.NopCloser(strings.NewReader(body))), nil
 	})}, "https://oauth.test/token")
 	var attempts int
-	client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	registry := health.NewRegistry()
+	if err := registry.Set(string(credentials.Pro), credentials.StatusOK, "pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Set(string(credentials.Enterprise), credentials.StatusOK, "business"); err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(credentials.Pro, refresher, ClientOptions{Health: registry, HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		attempts++
 		return response(http.StatusUnauthorized, nil, io.NopCloser(strings.NewReader("private body "+secrets[credentials.Enterprise].account))), nil
 	})}})
@@ -233,6 +334,61 @@ func TestSecond401MarksOnlyThatSubscriptionNeedsReauth(t *testing.T) {
 	}
 	if statuses[0].Status != credentials.StatusNeedsReauth || statuses[1].Status != credentials.StatusOK {
 		t.Fatalf("statuses after second Pro 401 = %#v", statuses)
+	}
+	assertRegistryAuthState(t, registry, credentials.StatusNeedsReauth, credentials.StatusOK)
+}
+
+func TestSecond401UpdatesHealthBeforeResponseDrain(t *testing.T) {
+	_, manager, _ := testManager(t, credentials.Pro, credentials.Enterprise)
+	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, nil, io.NopCloser(strings.NewReader(`{"access_token":"rotated-access","refresh_token":"rotated-refresh","id_token":"x.e30.rotated"}`))), nil
+	})}, "https://oauth.test/token")
+	registry := health.NewRegistry()
+	if err := registry.Set(string(credentials.Pro), credentials.StatusOK, "pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Set(string(credentials.Enterprise), credentials.StatusOK, "business"); err != nil {
+		t.Fatal(err)
+	}
+	blocked := &gateReadCloser{started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-blocked.release:
+		default:
+			close(blocked.release)
+		}
+	})
+	var attempts int
+	client, err := NewClient(credentials.Pro, refresher, ClientOptions{Health: registry, HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return response(http.StatusUnauthorized, nil, io.NopCloser(strings.NewReader("first rejection"))), nil
+		}
+		return response(http.StatusUnauthorized, nil, blocked), nil
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "session", Body: []byte(`{}`)})
+		done <- err
+	}()
+	select {
+	case <-blocked.started:
+	case <-time.After(time.Second):
+		t.Fatal("second 401 body drain did not start")
+	}
+	assertRegistryAuthState(t, registry, credentials.StatusNeedsReauth, credentials.StatusOK)
+	close(blocked.release)
+	select {
+	case err := <-done:
+		var provider *ProviderError
+		if !errors.As(err, &provider) || provider.Kind != ErrorAuth {
+			t.Fatalf("second 401 error = %#v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second 401 did not return after body drain release")
 	}
 }
 
@@ -341,6 +497,52 @@ func TestStreamRejectsMalformedAndOversizedInput(t *testing.T) {
 	}
 }
 
+func TestStreamRejectsInvalidCompletionShapesImmediately(t *testing.T) {
+	tests := map[string]string{
+		"done missing item id":       "data: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n",
+		"done blank item id":         "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"  \"}}\n\n",
+		"completed missing response": "data: {\"type\":\"response.completed\"}\n\n",
+		"completed null response":    "data: {\"type\":\"response.completed\",\"response\":null}\n\n",
+		"completed missing output":   "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+		"completed null output":      "data: {\"type\":\"response.completed\",\"response\":{\"output\":null}}\n\n",
+		"completed wrong output":     "data: {\"type\":\"response.completed\",\"response\":{\"output\":{}}}\n\n",
+		"failed missing response":    "data: {\"type\":\"response.failed\"}\n\n",
+		"failed null response":       "data: {\"type\":\"response.failed\",\"response\":null}\n\n",
+		"incomplete wrong response":  "data: {\"type\":\"response.incomplete\",\"response\":[]}\n\n",
+		"truncated terminal":         "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]",
+	}
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			stream := testStream(t, input, nil)
+			_, err := stream.Next()
+			var provider *ProviderError
+			if !errors.As(err, &provider) || provider.Kind != ErrorMalformedStream {
+				t.Fatalf("first frame error = %v, want malformed stream", err)
+			}
+		})
+	}
+}
+
+func TestStreamAcceptsDistinctTerminalSchemas(t *testing.T) {
+	tests := map[string]string{
+		"completed empty output": "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+		"failed error object":    "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"upstream_error\"}}}\n\n",
+		"incomplete details":     "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+	}
+	for name, input := range tests {
+		t.Run(name, func(t *testing.T) {
+			stream := testStream(t, input, nil)
+			frame, err := stream.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !terminalEvent(frame.Event) {
+				t.Fatalf("event = %q, want terminal", frame.Event)
+			}
+		})
+	}
+}
+
 func TestStreamReadErrorAndCancellationCloseBody(t *testing.T) {
 	stream := testStreamReader(t, &errorReadCloser{}, nil)
 	if _, err := stream.Next(); err == nil {
@@ -383,6 +585,9 @@ func TestProviderErrorClassificationAndRetryTiming(t *testing.T) {
 		{"429 seconds", 429, http.Header{"Retry-After": []string{"7"}}, ErrorRateLimit, 7 * time.Second},
 		{"429 date", 429, http.Header{"Retry-After": []string{now.Add(9 * time.Second).Format(http.TimeFormat)}}, ErrorRateLimit, 9 * time.Second},
 		{"429 reset", 429, http.Header{"X-Codex-Primary-Reset-At": []string{"1789639211"}}, ErrorRateLimit, 11 * time.Second},
+		{"429 largest duration seconds", 429, http.Header{"Retry-After": []string{"9223372036"}}, ErrorRateLimit, time.Duration(9223372036) * time.Second},
+		{"429 duration overflow uses reset", 429, http.Header{"Retry-After": []string{"9223372037"}, "X-Codex-Primary-Reset-At": []string{"1789639213"}}, ErrorRateLimit, 13 * time.Second},
+		{"429 max int duration overflow defaults", 429, http.Header{"Retry-After": []string{"9223372036854775807"}}, ErrorRateLimit, 5 * time.Second},
 		{"429 default", 429, nil, ErrorRateLimit, 5 * time.Second},
 		{"other 4xx", 400, nil, ErrorUpstream4xx, 0},
 		{"5xx", 503, nil, ErrorUpstream5xx, 0},
@@ -430,7 +635,14 @@ func TestPermanentRefreshFailureIsAuthAndChangesOnlyItsSubscription(t *testing.T
 	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return response(http.StatusUnauthorized, nil, io.NopCloser(strings.NewReader("private OAuth body"))), nil
 	})}, "https://oauth.test/token")
-	client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	registry := health.NewRegistry()
+	if err := registry.Set(string(credentials.Pro), credentials.StatusOK, "pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Set(string(credentials.Enterprise), credentials.StatusOK, "business"); err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(credentials.Pro, refresher, ClientOptions{Health: registry, HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return response(http.StatusUnauthorized, nil, io.NopCloser(strings.NewReader("private upstream body"))), nil
 	})}})
 	if err != nil {
@@ -441,6 +653,9 @@ func TestPermanentRefreshFailureIsAuthAndChangesOnlyItsSubscription(t *testing.T
 	if !errors.As(err, &provider) || provider.Kind != ErrorAuth {
 		t.Fatalf("permanent refresh error = %#v, want auth", err)
 	}
+	if strings.Contains(err.Error(), "private") {
+		t.Fatal("permanent refresh error disclosed upstream contents")
+	}
 	statuses, err := manager.Statuses(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -448,6 +663,7 @@ func TestPermanentRefreshFailureIsAuthAndChangesOnlyItsSubscription(t *testing.T
 	if statuses[0].Status != credentials.StatusNeedsReauth || statuses[1].Status != credentials.StatusOK {
 		t.Fatalf("statuses after Pro auth failure = %#v", statuses)
 	}
+	assertRegistryAuthState(t, registry, credentials.StatusNeedsReauth, credentials.StatusOK)
 }
 
 func TestUsageLimitSSEIsRateLimited(t *testing.T) {
@@ -491,6 +707,20 @@ type trackingReadCloser struct {
 	closed atomic.Bool
 }
 
+type gateReadCloser struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *gateReadCloser) Read([]byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-r.release
+	return 0, io.EOF
+}
+
+func (*gateReadCloser) Close() error { return nil }
+
 func (r *trackingReadCloser) Close() error {
 	r.closed.Store(true)
 	return nil
@@ -510,4 +740,12 @@ func headerText(headers http.Header) string {
 	}
 	sort.Strings(values)
 	return strings.Join(values, "\n")
+}
+
+func assertRegistryAuthState(t *testing.T, registry *health.Registry, wantPro, wantEnterprise string) {
+	t.Helper()
+	statuses := registry.All()
+	if statuses[0].Status != wantPro || statuses[0].Plan != "pro" || statuses[1].Status != wantEnterprise || statuses[1].Plan != "business" {
+		t.Fatalf("runtime auth statuses = %#v", statuses)
+	}
 }
