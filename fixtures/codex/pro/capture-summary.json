@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "subscription": "pro",
+  "refresh": "not_attempted/source_immutable",
+  "turns": 2,
+  "prompt_cache_key_relation": "same_session",
+  "nonempty_encrypted_continuity_observed": true
+}

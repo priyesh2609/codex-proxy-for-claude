@@ -1,0 +1,346 @@
+{
+  "schema_version": 1,
+  "subscription": "enterprise",
+  "captured_at": "2026-09-16T21:32:51.11411Z",
+  "transport": "HTTP/2.0",
+  "request": {
+    "method": "POST",
+    "url": "https://chatgpt.com/backend-api/codex/responses",
+    "headers": {
+      "accept": "text/event-stream",
+      "accept-encoding": "identity",
+      "authorization": "[REDACTED]",
+      "chatgpt-account-id": "[REDACTED]",
+      "content-type": "application/json",
+      "originator": "codex_cli_rs",
+      "session-id": "[REDACTED_SESSION_ID]",
+      "thread-id": "[REDACTED_SESSION_ID]",
+      "user-agent": "codex_cli_rs/0.152.1",
+      "version": "0.152.1"
+    },
+    "body_json": "{\"model\":\"gpt-5.5\",\"instructions\":\"You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the required calculation and probe now.\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"phase0_probe\",\"description\":\"Record the calculated conformance value.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"required\":[\"value\"],\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"},\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"[REDACTED_SESSION_ID]\",\"text\":{\"verbosity\":\"low\"}}\n"
+  },
+  "status": 200,
+  "response_headers": {
+    "cf-cache-status": "DYNAMIC",
+    "cf-ray": "a3c2fc6baa0f84cb-BOM",
+    "cross-origin-opener-policy": "same-origin-allow-popups",
+    "date": "Wed, 16 Sep 2026 21:32:51 GMT",
+    "nel": "{\"report_to\":\"cf-nel\",\"success_fraction\":0.01,\"max_age\":604800}",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    "report-to": "{\"group\":\"cf-nel\",\"max_age\":604800,\"endpoints\":[{\"url\":\"https://a.nel.cloudflare.com/report/v4?s=JW5l7XKFIL8LM2aupSsxeEOKDHbvIztboUrXi%2FAPqugwMUPRHx8%2BikqZpoU17QmypwW6NpW4ZBy%2FjrOnFyabAD5eXX1aT0iqDuucyC4w%2BTVWN0wMWuMJpmXXT0hHGHPRE78WhnXTeWwm\"}]}",
+    "server": "cloudflare",
+    "set-cookie": "[REDACTED]",
+    "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
+    "x-codex-active-limit": "premium",
+    "x-codex-credits-balance": "",
+    "x-codex-credits-has-credits": "True",
+    "x-codex-credits-unlimited": "True",
+    "x-codex-plan-type": "business",
+    "x-codex-primary-over-secondary-limit-percent": "0",
+    "x-codex-primary-reset-after-seconds": "0",
+    "x-codex-primary-reset-at": "",
+    "x-codex-primary-used-percent": "0",
+    "x-codex-primary-window-minutes": "0",
+    "x-codex-secondary-reset-after-seconds": "0",
+    "x-codex-secondary-reset-at": "",
+    "x-codex-secondary-used-percent": "0",
+    "x-codex-secondary-window-minutes": "0",
+    "x-codex-turn-state": "[REDACTED_ENCRYPTED_CONTENT]",
+    "x-content-type-options": "nosniff",
+    "x-models-etag": "W/\"8fba5da0d43ad636d5483ca71af7d109\"",
+    "x-oai-request-id": "5c92f953-70f1-4d8f-81b7-65091c767b12",
+    "x-openai-proxy-wasm": "v0.1"
+  },
+  "sse": [
+    {
+      "event": "response.created",
+      "data": "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_0480b7b7f32edeef016aab0b02593487d09c34f0bcda9cd442\",\"object\":\"response\",\"created_at\":1789594370,\"status\":\"in_progress\",\"background\":false,\"completed_at\":null,\"error\":null,\"frequency_penalty\":0.0,\"incomplete_details\":null,\"instructions\":\"You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.\",\"max_output_tokens\":null,\"max_tool_calls\":null,\"model\":\"gpt-5.5\",\"moderation\":null,\"output\":[],\"parallel_tool_calls\":false,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":\"[REDACTED_SESSION_ID]\",\"prompt_cache_retention\":\"24h\",\"reasoning\":{\"context\":\"current_turn\",\"effort\":\"high\",\"mode\":\"standard\",\"summary\":\"detailed\"},\"safety_identifier\":\"[REDACTED]\",\"service_tier\":\"auto\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"},\"verbosity\":\"low\"},\"tool_choice\":\"auto\",\"tool_usage\":{\"image_gen\":{\"input_tokens\":0,\"input_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"total_tokens\":0},\"web_search\":{\"num_requests\":0}},\"tools\":[{\"type\":\"function\",\"description\":\"Record the calculated conformance value.\",\"name\":\"phase0_probe\",\"output_schema\":null,\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"required\":[\"value\"],\"additionalProperties\":false},\"strict\":true}],\"top_logprobs\":0,\"top_p\":0.98,\"truncation\":\"disabled\",\"usage\":null,\"user\":null,\"metadata\":{}},\"sequence_number\":0}",
+      "raw": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_0480b7b7f32edeef016aab0b02593487d09c34f0bcda9cd442\",\"object\":\"response\",\"created_at\":1789594370,\"status\":\"in_progress\",\"background\":false,\"completed_at\":null,\"error\":null,\"frequency_penalty\":0.0,\"incomplete_details\":null,\"instructions\":\"You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.\",\"max_output_tokens\":null,\"max_tool_calls\":null,\"model\":\"gpt-5.5\",\"moderation\":null,\"output\":[],\"parallel_tool_calls\":false,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":\"[REDACTED_SESSION_ID]\",\"prompt_cache_retention\":\"24h\",\"reasoning\":{\"context\":\"current_turn\",\"effort\":\"high\",\"mode\":\"standard\",\"summary\":\"detailed\"},\"safety_identifier\":\"[REDACTED]\",\"service_tier\":\"auto\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"},\"verbosity\":\"low\"},\"tool_choice\":\"auto\",\"tool_usage\":{\"image_gen\":{\"input_tokens\":0,\"input_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"total_tokens\":0},\"web_search\":{\"num_requests\":0}},\"tools\":[{\"type\":\"function\",\"description\":\"Record the calculated conformance value.\",\"name\":\"phase0_probe\",\"output_schema\":null,\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"required\":[\"value\"],\"additionalProperties\":false},\"strict\":true}],\"top_logprobs\":0,\"top_p\":0.98,\"truncation\":\"disabled\",\"usage\":null,\"user\":null,\"metadata\":{}},\"sequence_number\":0}\n\n"
+    },
+    {
+      "event": "response.in_progress",
+      "data": "{\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_0480b7b7f32edeef016aab0b02593487d09c34f0bcda9cd442\",\"object\":\"response\",\"created_at\":1789594370,\"status\":\"in_progress\",\"background\":false,\"completed_at\":null,\"error\":null,\"frequency_penalty\":0.0,\"incomplete_details\":null,\"instructions\":\"You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.\",\"max_output_tokens\":null,\"max_tool_calls\":null,\"model\":\"gpt-5.5\",\"moderation\":null,\"output\":[],\"parallel_tool_calls\":false,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":\"[REDACTED_SESSION_ID]\",\"prompt_cache_retention\":\"24h\",\"reasoning\":{\"context\":\"current_turn\",\"effort\":\"high\",\"mode\":\"standard\",\"summary\":\"detailed\"},\"safety_identifier\":\"[REDACTED]\",\"service_tier\":\"auto\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"},\"verbosity\":\"low\"},\"tool_choice\":\"auto\",\"tool_usage\":{\"image_gen\":{\"input_tokens\":0,\"input_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"total_tokens\":0},\"web_search\":{\"num_requests\":0}},\"tools\":[{\"type\":\"function\",\"description\":\"Record the calculated conformance value.\",\"name\":\"phase0_probe\",\"output_schema\":null,\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"required\":[\"value\"],\"additionalProperties\":false},\"strict\":true}],\"top_logprobs\":0,\"top_p\":0.98,\"truncation\":\"disabled\",\"usage\":null,\"user\":null,\"metadata\":{}},\"sequence_number\":1}",
+      "raw": "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_0480b7b7f32edeef016aab0b02593487d09c34f0bcda9cd442\",\"object\":\"response\",\"created_at\":1789594370,\"status\":\"in_progress\",\"background\":false,\"completed_at\":null,\"error\":null,\"frequency_penalty\":0.0,\"incomplete_details\":null,\"instructions\":\"You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.\",\"max_output_tokens\":null,\"max_tool_calls\":null,\"model\":\"gpt-5.5\",\"moderation\":null,\"output\":[],\"parallel_tool_calls\":false,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":\"[REDACTED_SESSION_ID]\",\"prompt_cache_retention\":\"24h\",\"reasoning\":{\"context\":\"current_turn\",\"effort\":\"high\",\"mode\":\"standard\",\"summary\":\"detailed\"},\"safety_identifier\":\"[REDACTED]\",\"service_tier\":\"auto\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"},\"verbosity\":\"low\"},\"tool_choice\":\"auto\",\"tool_usage\":{\"image_gen\":{\"input_tokens\":0,\"input_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"total_tokens\":0},\"web_search\":{\"num_requests\":0}},\"tools\":[{\"type\":\"function\",\"description\":\"Record the calculated conformance value.\",\"name\":\"phase0_probe\",\"output_schema\":null,\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"required\":[\"value\"],\"additionalProperties\":false},\"strict\":true}],\"top_logprobs\":0,\"top_p\":0.98,\"truncation\":\"disabled\",\"usage\":null,\"user\":null,\"metadata\":{}},\"sequence_number\":1}\n\n"
+    },
+    {
+      "event": "response.output_item.added",
+      "data": "{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"[REDACTED_ENCRYPTED_CONTENT]\",\"summary\":[]},\"output_index\":0,\"sequence_number\":2}",
+      "raw": "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"[REDACTED_ENCRYPTED_CONTENT]\",\"summary\":[]},\"output_index\":0,\"sequence_number\":2}\n\n"
+    },
+    {
+      "event": "response.reasoning_summary_part.added",
+      "data": "{\"type\":\"response.reasoning_summary_part.added\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"output_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"},\"sequence_number\":3,\"summary_index\":0}",
+      "raw": "event: response.reasoning_summary_part.added\ndata: {\"type\":\"response.reasoning_summary_part.added\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"output_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"},\"sequence_number\":3,\"summary_index\":0}\n\n"
+    },
+    {
+      "event": "response.reasoning_summary_text.delta",
+      "data": "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Calculating 3x+1 sequence**\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"obfuscation\":\"XPy\",\"output_index\":0,\"sequence_number\":4,\"summary_index\":0}",
+      "raw": "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Calculating 3x+1 sequence**\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"obfuscation\":\"XPy\",\"output_index\":0,\"sequence_number\":4,\"summary_index\":0}\n\n"
+    },
+    {
+      "event": "response.reasoning_summary_text.done",
+      "data": "{\"type\":\"response.reasoning_summary_text.done\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"output_index\":0,\"sequence_number\":5,\"summary_index\":0,\"text\":\"**Calculating 3x+1 sequence**\"}",
+      "raw": "event: response.reasoning_summary_text.done\ndata: {\"type\":\"response.reasoning_summary_text.done\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"output_index\":0,\"sequence_number\":5,\"summary_index\":0,\"text\":\"**Calculating 3x+1 sequence**\"}\n\n"
+    },
+    {
+      "event": "response.reasoning_summary_part.done",
+      "data": "{\"type\":\"response.reasoning_summary_part.done\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"output_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"**Calculating 3x+1 sequence**\"},\"sequence_number\":6,\"summary_index\":0}",
+      "raw": "event: response.reasoning_summary_part.done\ndata: {\"type\":\"response.reasoning_summary_part.done\",\"item_id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"output_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"**Calculating 3x+1 sequence**\"},\"sequence_number\":6,\"summary_index\":0}\n\n"
+    },
+    {
+      "event": "response.output_item.done",
+      "data": "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"[REDACTED_ENCRYPTED_CONTENT]\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Calculating 3x+1 sequence**\"}]},\"output_index\":0,\"sequence_number\":7}",
+      "raw": "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"[REDACTED_ENCRYPTED_CONTENT]\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Calculating 3x+1 sequence**\"}]},\"output_index\":0,\"sequence_number\":7}\n\n"
+    },
+    {
+      "event": "response.output_item.added",
+      "data": "{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"type\":\"function_call\",\"status\":\"in_progress\",\"arguments\":\"\",\"call_id\":\"call_21nwODUsprM9z2DtKOfJhdOp\",\"name\":\"phase0_probe\"},\"output_index\":1,\"sequence_number\":8}",
+      "raw": "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"type\":\"function_call\",\"status\":\"in_progress\",\"arguments\":\"\",\"call_id\":\"call_21nwODUsprM9z2DtKOfJhdOp\",\"name\":\"phase0_probe\"},\"output_index\":1,\"sequence_number\":8}\n\n"
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"SbHoS16bB7sl3C\",\"output_index\":1,\"sequence_number\":9}",
+      "raw": "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"SbHoS16bB7sl3C\",\"output_index\":1,\"sequence_number\":9}\n\n"
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"value\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"uRXqXzhs5Cz\",\"output_index\":1,\"sequence_number\":10}",
+      "raw": "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"value\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"uRXqXzhs5Cz\",\"output_index\":1,\"sequence_number\":10}\n\n"
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"\\\":\\\"\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"aT7kVeKRdjy5N\",\"output_index\":1,\"sequence_number\":11}",
+      "raw": "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"\\\":\\\"\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"aT7kVeKRdjy5N\",\"output_index\":1,\"sequence_number\":11}\n\n"
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"182\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"Y0Qpa9IDSXVy6\",\"output_index\":1,\"sequence_number\":12}",
+      "raw": "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"182\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"Y0Qpa9IDSXVy6\",\"output_index\":1,\"sequence_number\":12}\n\n"
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"2\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"kLTvd8v8lLfQFN0\",\"output_index\":1,\"sequence_number\":13}",
+      "raw": "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"2\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"kLTvd8v8lLfQFN0\",\"output_index\":1,\"sequence_number\":13}\n\n"
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"\\\"}\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"XnjGUmSUeRbzNb\",\"output_index\":1,\"sequence_number\":14}",
+      "raw": "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"\\\"}\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"obfuscation\":\"XnjGUmSUeRbzNb\",\"output_index\":1,\"sequence_number\":14}\n\n"
+    },
+    {
+      "event": "response.function_call_arguments.done",
+      "data": "{\"type\":\"response.function_call_arguments.done\",\"arguments\":\"{\\\"value\\\":\\\"1822\\\"}\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"output_index\":1,\"sequence_number\":15}",
+      "raw": "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"arguments\":\"{\\\"value\\\":\\\"1822\\\"}\",\"item_id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"output_index\":1,\"sequence_number\":15}\n\n"
+    },
+    {
+      "event": "response.output_item.done",
+      "data": "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":\\\"1822\\\"}\",\"call_id\":\"call_21nwODUsprM9z2DtKOfJhdOp\",\"name\":\"phase0_probe\"},\"output_index\":1,\"sequence_number\":16}",
+      "raw": "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":\\\"1822\\\"}\",\"call_id\":\"call_21nwODUsprM9z2DtKOfJhdOp\",\"name\":\"phase0_probe\"},\"output_index\":1,\"sequence_number\":16}\n\n"
+    },
+    {
+      "event": "response.completed",
+      "data": "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_0480b7b7f32edeef016aab0b02593487d09c34f0bcda9cd442\",\"object\":\"response\",\"created_at\":1789594370,\"status\":\"completed\",\"background\":false,\"completed_at\":1789594373,\"error\":null,\"frequency_penalty\":0.0,\"incomplete_details\":null,\"instructions\":\"You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.\",\"max_output_tokens\":null,\"max_tool_calls\":null,\"model\":\"gpt-5.5\",\"moderation\":null,\"output\":[],\"parallel_tool_calls\":false,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":\"[REDACTED_SESSION_ID]\",\"prompt_cache_retention\":\"24h\",\"reasoning\":{\"context\":\"current_turn\",\"effort\":\"high\",\"mode\":\"standard\",\"summary\":\"detailed\"},\"safety_identifier\":\"[REDACTED]\",\"service_tier\":\"default\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"},\"verbosity\":\"low\"},\"tool_choice\":\"auto\",\"tool_usage\":{\"image_gen\":{\"input_tokens\":0,\"input_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"total_tokens\":0},\"web_search\":{\"num_requests\":0}},\"tools\":[{\"type\":\"function\",\"description\":\"Record the calculated conformance value.\",\"name\":\"phase0_probe\",\"output_schema\":null,\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"required\":[\"value\"],\"additionalProperties\":false},\"strict\":true}],\"top_logprobs\":0,\"top_p\":0.98,\"truncation\":\"disabled\",\"usage\":{\"attribution\":{\"items\":{\"msg_0480b7b7f32edeef016aab0b02722887d09ada7e24970ddd3e\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"content\":[{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":12,\"output_tokens\":0}],\"input_tokens\":12,\"output_tokens\":0},\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":2,\"output_tokens\":68},\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":0,\"output_tokens\":22}},\"request_fields\":{\"tools\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":127,\"output_tokens\":0},\"instructions\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":78,\"output_tokens\":0}}},\"input_tokens\":219,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":90,\"output_tokens_details\":{\"reasoning_tokens\":68},\"total_tokens\":309},\"user\":null,\"metadata\":{}},\"sequence_number\":17}",
+      "raw": "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_0480b7b7f32edeef016aab0b02593487d09c34f0bcda9cd442\",\"object\":\"response\",\"created_at\":1789594370,\"status\":\"completed\",\"background\":false,\"completed_at\":1789594373,\"error\":null,\"frequency_penalty\":0.0,\"incomplete_details\":null,\"instructions\":\"You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.\",\"max_output_tokens\":null,\"max_tool_calls\":null,\"model\":\"gpt-5.5\",\"moderation\":null,\"output\":[],\"parallel_tool_calls\":false,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":\"[REDACTED_SESSION_ID]\",\"prompt_cache_retention\":\"24h\",\"reasoning\":{\"context\":\"current_turn\",\"effort\":\"high\",\"mode\":\"standard\",\"summary\":\"detailed\"},\"safety_identifier\":\"[REDACTED]\",\"service_tier\":\"default\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"},\"verbosity\":\"low\"},\"tool_choice\":\"auto\",\"tool_usage\":{\"image_gen\":{\"input_tokens\":0,\"input_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"image_tokens\":0,\"text_tokens\":0},\"total_tokens\":0},\"web_search\":{\"num_requests\":0}},\"tools\":[{\"type\":\"function\",\"description\":\"Record the calculated conformance value.\",\"name\":\"phase0_probe\",\"output_schema\":null,\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"pattern\":\"^[0-9]+$\"}},\"required\":[\"value\"],\"additionalProperties\":false},\"strict\":true}],\"top_logprobs\":0,\"top_p\":0.98,\"truncation\":\"disabled\",\"usage\":{\"attribution\":{\"items\":{\"msg_0480b7b7f32edeef016aab0b02722887d09ada7e24970ddd3e\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"content\":[{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":12,\"output_tokens\":0}],\"input_tokens\":12,\"output_tokens\":0},\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":2,\"output_tokens\":68},\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":0,\"output_tokens\":22}},\"request_fields\":{\"tools\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":127,\"output_tokens\":0},\"instructions\":{\"cache_write_tokens\":0,\"cached_tokens\":0,\"input_tokens\":78,\"output_tokens\":0}}},\"input_tokens\":219,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":90,\"output_tokens_details\":{\"reasoning_tokens\":68},\"total_tokens\":309},\"user\":null,\"metadata\":{}},\"sequence_number\":17}\n\n"
+    }
+  ],
+  "usage": {
+    "attribution": {
+      "items": {
+        "msg_0480b7b7f32edeef016aab0b02722887d09ada7e24970ddd3e": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0,
+          "content": [
+            {
+              "cache_write_tokens": 0,
+              "cached_tokens": 0,
+              "input_tokens": 12,
+              "output_tokens": 0
+            }
+          ],
+          "input_tokens": 12,
+          "output_tokens": 0
+        },
+        "rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0,
+          "input_tokens": 2,
+          "output_tokens": 68
+        },
+        "fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0,
+          "input_tokens": 0,
+          "output_tokens": 22
+        }
+      },
+      "request_fields": {
+        "tools": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0,
+          "input_tokens": 127,
+          "output_tokens": 0
+        },
+        "instructions": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0,
+          "input_tokens": 78,
+          "output_tokens": 0
+        }
+      }
+    },
+    "input_tokens": 219,
+    "input_tokens_details": {
+      "cache_write_tokens": 0,
+      "cached_tokens": 0
+    },
+    "output_tokens": 90,
+    "output_tokens_details": {
+      "reasoning_tokens": 68
+    },
+    "total_tokens": 309
+  },
+  "completion": {
+    "id": "resp_0480b7b7f32edeef016aab0b02593487d09c34f0bcda9cd442",
+    "object": "response",
+    "created_at": 1789594370,
+    "status": "completed",
+    "background": false,
+    "completed_at": 1789594373,
+    "error": null,
+    "frequency_penalty": 0.0,
+    "incomplete_details": null,
+    "instructions": "You are a transport conformance probe. On the first user request, privately reason carefully through this calculation: start with 7 and apply x = 3*x + 1 exactly five times. Then call phase0_probe exactly once with the final integer encoded as a decimal string and do not answer in text. After the tool output, reply exactly PHASE0_OK.",
+    "max_output_tokens": null,
+    "max_tool_calls": null,
+    "model": "gpt-5.5",
+    "moderation": null,
+    "output": [],
+    "parallel_tool_calls": false,
+    "presence_penalty": 0.0,
+    "previous_response_id": null,
+    "prompt_cache_key": "[REDACTED_SESSION_ID]",
+    "prompt_cache_retention": "24h",
+    "reasoning": {
+      "context": "current_turn",
+      "effort": "high",
+      "mode": "standard",
+      "summary": "detailed"
+    },
+    "safety_identifier": "[REDACTED]",
+    "service_tier": "default",
+    "store": false,
+    "temperature": 1.0,
+    "text": {
+      "format": {
+        "type": "text"
+      },
+      "verbosity": "low"
+    },
+    "tool_choice": "auto",
+    "tool_usage": {
+      "image_gen": {
+        "input_tokens": 0,
+        "input_tokens_details": {
+          "image_tokens": 0,
+          "text_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "image_tokens": 0,
+          "text_tokens": 0
+        },
+        "total_tokens": 0
+      },
+      "web_search": {
+        "num_requests": 0
+      }
+    },
+    "tools": [
+      {
+        "type": "function",
+        "description": "Record the calculated conformance value.",
+        "name": "phase0_probe",
+        "output_schema": null,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    ],
+    "top_logprobs": 0,
+    "top_p": 0.98,
+    "truncation": "disabled",
+    "usage": {
+      "attribution": {
+        "items": {
+          "msg_0480b7b7f32edeef016aab0b02722887d09ada7e24970ddd3e": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "content": [
+              {
+                "cache_write_tokens": 0,
+                "cached_tokens": 0,
+                "input_tokens": 12,
+                "output_tokens": 0
+              }
+            ],
+            "input_tokens": 12,
+            "output_tokens": 0
+          },
+          "rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "input_tokens": 2,
+            "output_tokens": 68
+          },
+          "fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "input_tokens": 0,
+            "output_tokens": 22
+          }
+        },
+        "request_fields": {
+          "tools": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "input_tokens": 127,
+            "output_tokens": 0
+          },
+          "instructions": {
+            "cache_write_tokens": 0,
+            "cached_tokens": 0,
+            "input_tokens": 78,
+            "output_tokens": 0
+          }
+        }
+      },
+      "input_tokens": 219,
+      "input_tokens_details": {
+        "cache_write_tokens": 0,
+        "cached_tokens": 0
+      },
+      "output_tokens": 90,
+      "output_tokens_details": {
+        "reasoning_tokens": 68
+      },
+      "total_tokens": 309
+    },
+    "user": null,
+    "metadata": {}
+  },
+  "completed_output_json": "[{\"id\":\"rs_0480b7b7f32edeef016aab0b0382c087d0b7c3b9b824884189\",\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"[REDACTED_ENCRYPTED_CONTENT]\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Calculating 3x+1 sequence**\"}]},{\"id\":\"fc_0480b7b7f32edeef016aab0b0554b487d0840920937dfe655f\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"value\\\":\\\"1822\\\"}\",\"call_id\":\"call_21nwODUsprM9z2DtKOfJhdOp\",\"name\":\"phase0_probe\"}]",
+  "completed_output_source": "output_item_done",
+  "nonempty_encrypted_continuity_observed": true
+}
