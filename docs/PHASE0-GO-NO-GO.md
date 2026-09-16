@@ -1,7 +1,7 @@
 # Phase 0 go/no-go
 
 **Transport verdict:** GO=yes
-**Phase completion gate:** open; live refresh proof awaits the proxy-owned encrypted store
+**Phase completion gate:** closed; live refresh succeeded through the proxy-owned encrypted store
 **Date:** 2026-09-17
 **Owner ToS accepted:** yes
 
@@ -61,13 +61,18 @@ fixtures were written.
 - P0.10: the owner-approved encrypted import store replaces SDK/device login
   paths.
 
-Refresh mutation has not yet been attempted against either source file because
-the approved contract requires those files to stay read-only and a rotating
-refresh response could otherwise strand the source grant. This Phase 0 gate
-remains open until Phase 3 first provides atomic encrypted persistence, both
-accounts are imported, and live refresh results are persisted by the proxy.
-Hermetic rotation and retry tests run before either live refresh. Pro remains
-the primary live validation account.
+Refresh was validated only after Phase 3 provided atomic encrypted persistence
+and the hermetic rotation/retry suite passed. Both source files were imported
+read-only, then one live refresh was performed per subscription. Pro and
+Enterprise remained `ok`; each encrypted row advanced from generation 1 to 2;
+the Enterprise upstream plan remained `business` while its proxy identity
+remained `enterprise`; and both source files remained byte-for-byte unchanged.
+No token value or OAuth response body was retained in the fixtures or logs.
+
+The local credential store was also verified at `0700` for the data directory
+and `0600` for both `credentials.key` and the SQLite database. A byte scan found
+none of the source access, refresh, ID, or account values in the database,
+SQLite sidecars, or key file.
 
 `codex exec` and SDK `thread.run()` are explicitly out of scope for the proxy
 hot path. The implementation uses the direct HTTP Responses transport frozen
