@@ -78,5 +78,13 @@ strings are replaced. Loaded auth secrets are rejected in other CLI values,
 paths, decoded body strings, or headers before output or network activity.
 Every tool result must link uniquely to the one completed function call;
 literal IDs and JSON-escaped IDs receive the same validation as placeholders.
+
+Unexpected HTTP statuses and non-SSE Responses replies produce classification
+diagnostics only: HTTP status, an allowlisted normalized media type, JSON root
+kind, and allowlisted top-level field names with type labels. No body values,
+arbitrary field names, header parameters, error messages/codes, or identifiers
+are emitted. Diagnostic bodies are bounded to the smaller of the response limit
+and 64 KiB and remain under the capture deadline. Non-SSE success responses are
+rejected; a JSON object is never substituted for an observed SSE trace.
 The required endpoint URLs and ordered input files must be based on the
 controller's observed contract, not on assumptions built into this command.

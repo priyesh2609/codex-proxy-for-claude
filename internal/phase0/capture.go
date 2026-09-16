@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -246,15 +245,7 @@ func captureRequest(ctx context.Context, client *http.Client, o Options, r *Reda
 		r.Add(cookie.Value, "[REDACTED]")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		b, err := readBounded(ctx, response.Body, o.Limits.BodyBytes)
-		if err != nil {
-			return fixture, fmt.Errorf("HTTP status %d: %w", response.StatusCode, err)
-		}
-		diagnostic := "[non-JSON diagnostic omitted]"
-		if redacted, e := r.JSON(b); e == nil {
-			diagnostic = string(redacted)
-		}
-		return fixture, fmt.Errorf("HTTP status %d: %s", response.StatusCode, diagnostic)
+		return fixture, unexpectedResponse(ctx, response, o.Limits.BodyBytes, sse)
 	}
 	if !sse {
 		b, err := readBounded(ctx, response.Body, o.Limits.BodyBytes)
@@ -270,8 +261,8 @@ func captureRequest(ctx context.Context, client *http.Client, o Options, r *Reda
 		}
 		return fixture, nil
 	}
-	if !strings.EqualFold(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]), "text/event-stream") {
-		return fixture, errors.New("Responses returned a non-SSE content type")
+	if diagnosticMediaType(response.Header.Get("Content-Type")) != "text/event-stream" {
+		return fixture, unexpectedResponse(ctx, response, o.Limits.BodyBytes, true)
 	}
 	fixture.SSE, err = CaptureSSE(ctx, response.Body, o.Limits)
 	if err != nil {
