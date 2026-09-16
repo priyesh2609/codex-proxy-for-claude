@@ -1,0 +1,169 @@
+package config_test
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"codex-proxy-for-claude/internal/config"
+)
+
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCheckedInConfigIsCompleteAndDualSubscription(t *testing.T) {
+	cfg, err := config.Load(filepath.Join("..", "..", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := []string{cfg.Subscriptions[0].Name, cfg.Subscriptions[1].Name}, []string{"pro", "enterprise"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("subscription names = %#v, want %#v", got, want)
+	}
+	if cfg.Settings.AffinityIdleTTL != "30m" || cfg.Settings.MaxRequestBody != 10_485_760 {
+		t.Fatalf("settings not loaded: %#v", cfg.Settings)
+	}
+	if got := cfg.Aliases["gpt"].Targets[1].Weight; got != 0 {
+		t.Fatalf("standby weight = %d, want 0", got)
+	}
+}
+
+func TestLoadNormalizesBareAliasTargets(t *testing.T) {
+	path := writeConfig(t, `
+subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+aliases:
+  gpt-pro:
+    targets: ["pro:gpt-5.5"]
+denylist: []
+settings:
+  keepalive_interval: 10m
+  affinity_idle_ttl: 30m
+`)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []config.AliasTarget{{Target: "pro:gpt-5.5", Weight: 1}}
+	if got := cfg.Aliases["gpt-pro"].Targets; !reflect.DeepEqual(got, want) {
+		t.Fatalf("targets = %#v, want %#v", got, want)
+	}
+}
+
+func TestLoadRejectsUnknownAndDiscardedKeys(t *testing.T) {
+	cases := map[string]string{
+		"root subscription_aliases": `subscriptions: []
+aliases: {}
+denylist: []
+settings: {}
+subscription_aliases: {}`,
+		"alias teams": `subscriptions: []
+aliases:
+  gpt:
+    targets: ["pro:gpt-5.5"]
+    teams: [t1]
+denylist: []
+settings: {}`,
+		"subscription extra": `subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+    codex_home: /tmp/nope
+aliases: {}
+denylist: []
+settings: {}`,
+		"settings gemini": `subscriptions: []
+aliases: {}
+denylist: []
+settings:
+  gemini: {}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, body+"\n")
+			_, err := config.Load(path)
+			if err == nil {
+				t.Fatal("Load succeeded, want an unknown-key error")
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "field") {
+				t.Fatalf("Load error = %q, want strict field error", err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsGeminiSurface(t *testing.T) {
+	path := writeConfig(t, `
+subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+aliases:
+  gpt:
+    targets: ["pro:gpt-5.5"]
+    surfaces: [gemini]
+denylist: []
+settings: {}
+`)
+	_, err := config.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "anthropic") {
+		t.Fatalf("Load error = %v, want rejected non-Anthropic surface", err)
+	}
+}
+
+func TestParseDuration(t *testing.T) {
+	for input, want := range map[string]time.Duration{
+		"10m": 10 * time.Minute,
+		"0s":  0,
+		"0":   0,
+		"-1s": 0,
+	} {
+		got, err := config.ParseDuration(input)
+		if err != nil {
+			t.Fatalf("ParseDuration(%q): %v", input, err)
+		}
+		if got != want {
+			t.Fatalf("ParseDuration(%q) = %v, want %v", input, got, want)
+		}
+	}
+}
+
+func TestApplyEnvironmentOverridesMaxRequestBodyStrictly(t *testing.T) {
+	cfg := config.Config{Settings: config.Settings{MaxRequestBody: 10_485_760}}
+	lookup := func(name string) (string, bool) {
+		if name == "MAX_REQUEST_BODY" {
+			return "2048", true
+		}
+		return "", false
+	}
+	got, err := config.ApplyEnvironment(cfg, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Settings.MaxRequestBody != 2048 {
+		t.Fatalf("max request body = %d, want 2048", got.Settings.MaxRequestBody)
+	}
+
+	_, err = config.ApplyEnvironment(cfg, func(string) (string, bool) { return "unlimited", true })
+	if err == nil {
+		t.Fatal("invalid MAX_REQUEST_BODY succeeded")
+	}
+}

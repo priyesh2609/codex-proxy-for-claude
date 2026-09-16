@@ -1,0 +1,111 @@
+package httpserver
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"codex-proxy-for-claude/internal/health"
+)
+
+const requestIDHeader = "X-Request-ID"
+
+func NewHandler(statuses *health.Registry, maxRequestBody int64) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
+		if statuses.Ready() {
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, struct {
+			OK        bool            `json:"ok"`
+			Providers []health.Status `json:"providers"`
+		}{Providers: statuses.All()})
+	})
+	mux.HandleFunc("GET /providers/auth", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, struct {
+			Providers []health.Status `json:"providers"`
+		}{Providers: statuses.All()})
+	})
+	return withRequestID(WithBodyLimit(maxRequestBody, mux))
+}
+
+func WithBodyLimit(limit int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.ContentLength > limit {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+		_ = r.Body.Close()
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unable to read request body"})
+			return
+		}
+		if int64(len(body)) > limit {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		next.ServeHTTP(w, r)
+	})
+}
+
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestID := r.Header.Get(requestIDHeader)
+		if requestID == "" {
+			requestID = newULID()
+		}
+		w.Header().Set(requestIDHeader, requestID)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+func newULID() string {
+	var data [16]byte
+	_, _ = rand.Read(data[:])
+	milliseconds := uint64(time.Now().UnixMilli())
+	data[0] = byte(milliseconds >> 40)
+	data[1] = byte(milliseconds >> 32)
+	data[2] = byte(milliseconds >> 24)
+	data[3] = byte(milliseconds >> 16)
+	data[4] = byte(milliseconds >> 8)
+	data[5] = byte(milliseconds)
+
+	var encoded [26]byte
+	encoded[0] = crockford[(data[0]&0xe0)>>5]
+	encoded[1] = crockford[data[0]&0x1f]
+	bitBuffer := uint32(data[1])
+	bits := 8
+	input := 2
+	for output := 2; output < len(encoded); output++ {
+		for bits < 5 {
+			bitBuffer = (bitBuffer << 8) | uint32(data[input])
+			input++
+			bits += 8
+		}
+		bits -= 5
+		encoded[output] = crockford[(bitBuffer>>bits)&0x1f]
+		bitBuffer &= (1 << bits) - 1
+	}
+	return string(encoded[:])
+}

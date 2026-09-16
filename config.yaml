@@ -1,0 +1,64 @@
+model_namespace_separator: ":"
+
+subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    plan: pro                    # optional hint for catalog filter; auto if omitted
+    models: auto                 # or [gpt-5.5]; list intersected with live catalog
+    concurrency_limit: 0
+    rpm_limit: 0
+  - name: enterprise
+    type: chatgpt_codex
+    plan: enterprise             # upstream account metadata may report business
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+
+aliases:
+  gpt-pro:
+    display_name: "GPT (Pro)"
+    targets: ["pro:gpt-5.5"]     # illustrative until Phase 0 freezes live model ids
+    surfaces: [anthropic]
+  gpt-ent:
+    display_name: "GPT (Enterprise)"
+    targets: ["enterprise:gpt-5.5"]
+    surfaces: [anthropic]
+  gpt:
+    display_name: "GPT (overflow)"
+    targets:
+      - target: "pro:gpt-5.5"
+        weight: 1                # primary
+      - target: "enterprise:gpt-5.5"
+        weight: 0                # standby until Pro circuit opens
+    surfaces: [anthropic]
+    # no teams key
+
+denylist: []
+
+settings:
+  keepalive_interval: 10m
+  models_refresh: 1h
+  catalog_union_ttl: 6h          # should-have; unused until catalog-union ships
+  debug_max_window: 1h           # should-have debug
+  debug_capture_bodies: false    # display only; real switch is env DEBUG_CAPTURE_BODIES
+  debug_body_max_bytes: 4096     # should-have
+  max_request_body: 10485760
+  breaker_strike_threshold: 5
+  circuit_open_ms: 5000
+  circuit_half_open_probes: 1
+  circuit_close_successes: 1
+  circuit_backoff_factor: 2
+  circuit_max_open_ms: 120000
+  circuit_jitter_fraction: 0.15
+  affinity_idle_ttl: 30m         # multi-target aliases only
+  log_format: auto
+  usage_retention: 13152h
+  log_retention: 720h
+  rate_limits:
+    global_concurrency: 0
+    global_rpm: 0
+  budget:                        # should-have token budget; 0 amount = off
+    unit: ""
+    amount: 0
+    window: monthly
+    action: block
