@@ -32,7 +32,7 @@ func secretClass(key string) string {
 		return "[REDACTED_ENCRYPTED_CONTENT]"
 	case k == "sessionid" || k == "threadid" || k == "promptcachekey":
 		return "[REDACTED_SESSION_ID]"
-	case strings.Contains(k, "accesstoken") || strings.Contains(k, "refreshtoken") || strings.Contains(k, "idtoken") || strings.Contains(k, "accountid") || strings.Contains(k, "workspaceid") || strings.Contains(k, "organizationid") || strings.Contains(k, "cookie") || k == "authorization" || k == "apikey":
+	case strings.Contains(k, "accesstoken") || strings.Contains(k, "refreshtoken") || strings.Contains(k, "idtoken") || strings.Contains(k, "accountid") || strings.Contains(k, "workspaceid") || strings.Contains(k, "organizationid") || k == "safetyidentifier" || strings.Contains(k, "cookie") || k == "authorization" || k == "apikey":
 		return "[REDACTED]"
 	}
 	return ""

@@ -1,6 +1,7 @@
 # Phase 0 go/no-go
 
-**Verdict:** GO=yes
+**Transport verdict:** GO=yes
+**Phase completion gate:** open; live refresh proof awaits the proxy-owned encrypted store
 **Date:** 2026-09-17
 **Owner ToS accepted:** yes
 
@@ -17,7 +18,7 @@ fixtures were written.
 | P0.1 headers (names) | `Authorization`, `chatgpt-account-id`, `Content-Type`, `Accept`, `Accept-Encoding`, `originator`, `User-Agent`, `version`, `session-id`, `thread-id` | Identical request header names on both captures. `OpenAI-Beta` was absent and must not be invented. Header bags remain subscription-local. |
 | P0.1 session-id == prompt_cache_key? | yes; `thread-id` used the same session value | Freeze the unprefixed Claude session identifier on all three wire fields. |
 | P0.2 store / include | `store:false`; `include:["reasoning.encrypted_content"]` | Accepted on both accounts. |
-| P0.2 blob bytes (approx) | raw byte count deliberately not retained; a non-empty encrypted blob was observed on turn 1 for both accounts | The helper redacts ciphertext before persistence. Runtime SigStore entries remain bounded and subscription-scoped regardless of blob size. |
+| P0.2 blob bytes (approx) | raw byte count deliberately not retained; a non-empty encrypted blob was observed on turn 1 for both accounts | The helper redacts ciphertext before persistence. Each observed SSE frame fit the 2 MiB frame cap and each response fit the 16 MiB body cap. Runtime SigStore entries remain strictly byte-bounded and subscription-scoped. |
 | P0.3 prompt_cache_key present | yes | Present on both turns and both accounts. |
 | P0.3 turn2 cached_tokens | Pro=0; Enterprise=0 | Cache hit is best-effort; presence of stable fields is the v1 success criterion. |
 | P0.3 prefixed vs unprefixed key hits | unprefixed=0; prefixed not attempted | The fallback comparison is only required when unprefixed produces a hit. Keep the captured unprefixed wire shape; do not add a subscription prefix. |
@@ -60,10 +61,13 @@ fixtures were written.
 - P0.10: the owner-approved encrypted import store replaces SDK/device login
   paths.
 
-Refresh mutation was not attempted against either source file because the
-approved contract requires those files to stay read-only. Refresh rotation and
-one retry after upstream 401 are verified in Phase 3 after import into the
-proxy-owned encrypted store, using fixtures first and Pro for live validation.
+Refresh mutation has not yet been attempted against either source file because
+the approved contract requires those files to stay read-only and a rotating
+refresh response could otherwise strand the source grant. This Phase 0 gate
+remains open until Phase 3 first provides atomic encrypted persistence, both
+accounts are imported, and live refresh results are persisted by the proxy.
+Hermetic rotation and retry tests run before either live refresh. Pro remains
+the primary live validation account.
 
 `codex exec` and SDK `thread.run()` are explicitly out of scope for the proxy
 hot path. The implementation uses the direct HTTP Responses transport frozen

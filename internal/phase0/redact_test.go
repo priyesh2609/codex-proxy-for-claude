@@ -98,3 +98,18 @@ func TestRedactorTreatsCodexTurnStateAsEncryptedContinuity(t *testing.T) {
 		t.Fatalf("turn state placeholder missing: %s", redacted)
 	}
 }
+
+func TestRedactorTreatsSafetyIdentifierAsAccountLinkedData(t *testing.T) {
+	r := NewRedactor(nil)
+	raw := []byte(`{"safety_identifier":"user-stable-account-pseudonym","other":"safe"}`)
+	redacted, err := r.JSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(redacted), "stable-account-pseudonym") {
+		t.Fatal("safety identifier leaked")
+	}
+	if !strings.Contains(string(redacted), `"safety_identifier":"[REDACTED]"`) {
+		t.Fatalf("safety identifier placeholder missing: %s", redacted)
+	}
+}
