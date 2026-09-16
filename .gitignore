@@ -1,0 +1,11 @@
+.DS_Store
+.mise.local.toml
+.superpowers/
+/bin/
+/coverage/
+/data/
+/tmp/
+*.db
+*.db-shm
+*.db-wal
+*.secrets.json
