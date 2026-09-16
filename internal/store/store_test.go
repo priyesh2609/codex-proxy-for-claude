@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"codex-proxy-for-claude/internal/store"
@@ -14,7 +15,7 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = database.Close() })
 
-	for _, table := range []string{"schema_migrations", "api_keys", "usage_records", "request_log", "subscription_state"} {
+	for _, table := range []string{"schema_migrations", "api_keys", "usage_records", "request_log", "subscription_state", "encrypted_credentials"} {
 		if !tableExists(t, database, table) {
 			t.Errorf("table %q was not created", table)
 		}
@@ -29,6 +30,61 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 	for _, forbidden := range []string{"authorization", "bearer", "encrypted_content", "thinking_signature", "raw_body"} {
 		if logColumns[forbidden] {
 			t.Errorf("request_log contains forbidden column %q", forbidden)
+		}
+	}
+}
+
+// Catches schema changes that either drop authenticated encryption metadata or
+// create a place where plaintext credentials/request bodies could be stored.
+func TestCredentialSchemaHasEnvelopeOnlyAndNoForbiddenApplicationColumns(t *testing.T) {
+	database, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	credentialColumns := tableColumns(t, database, "encrypted_credentials")
+	for _, required := range []string{
+		"subscription", "envelope_version", "schema_version", "nonce", "ciphertext",
+		"source_digest", "account_fingerprint", "plan", "status", "generation",
+		"created_at", "updated_at",
+	} {
+		if !credentialColumns[required] {
+			t.Errorf("encrypted_credentials missing column %q", required)
+		}
+	}
+
+	rows, err := database.QueryContext(context.Background(), `
+SELECT name FROM sqlite_master
+WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'
+ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var table string
+		if err := rows.Scan(&table); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, table)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, table := range tables {
+		for column := range tableColumns(t, database, table) {
+			normalized := strings.ToLower(column)
+			for _, forbidden := range []string{
+				"access_token", "refresh_token", "id_token", "account_id", "authorization",
+				"bearer", "plaintext", "secret", "raw_body", "request_body", "response_body",
+			} {
+				if normalized == forbidden {
+					t.Errorf("application table %q contains forbidden column %q", table, column)
+				}
+			}
 		}
 	}
 }

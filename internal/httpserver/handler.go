@@ -2,18 +2,36 @@ package httpserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
+	"codex-proxy-for-claude/internal/clientkeys"
 	"codex-proxy-for-claude/internal/health"
 )
 
 const requestIDHeader = "X-Request-ID"
 
 func NewHandler(statuses *health.Registry, maxRequestBody int64) http.Handler {
+	return NewHandlerWithKeys(statuses, maxRequestBody, nil)
+}
+
+type keyLookup interface {
+	Lookup(context.Context, string) (*clientkeys.Record, error)
+}
+
+type clientKeyContextKey struct{}
+
+func ClientKeyFromContext(ctx context.Context) (*clientkeys.Record, bool) {
+	record, ok := ctx.Value(clientKeyContextKey{}).(*clientkeys.Record)
+	return record, ok
+}
+
+func NewHandlerWithKeys(statuses *health.Registry, maxRequestBody int64, keys keyLookup) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -33,7 +51,63 @@ func NewHandler(statuses *health.Registry, maxRequestBody int64) http.Handler {
 			Providers []health.Status `json:"providers"`
 		}{Providers: statuses.All()})
 	})
-	return withRequestID(WithBodyLimit(maxRequestBody, mux))
+	return withRequestID(WithBodyLimit(maxRequestBody, withClientKey(keys, mux)))
+}
+
+func withClientKey(keys keyLookup, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isProtectedAnthropicPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		token, ok := clientKeyToken(r.Header)
+		if !ok || keys == nil {
+			writeAuthenticationError(w)
+			return
+		}
+		record, err := keys.Lookup(r.Context(), token)
+		if err != nil || record == nil {
+			writeAuthenticationError(w)
+			return
+		}
+		ctx := context.WithValue(r.Context(), clientKeyContextKey{}, record)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func isProtectedAnthropicPath(path string) bool {
+	return path == "/anthropic" || strings.HasPrefix(path, "/anthropic/") ||
+		path == "/s/pro/anthropic" || strings.HasPrefix(path, "/s/pro/anthropic/") ||
+		path == "/s/enterprise/anthropic" || strings.HasPrefix(path, "/s/enterprise/anthropic/")
+}
+
+func clientKeyToken(header http.Header) (string, bool) {
+	canonical := http.CanonicalHeaderKey("x-api-key")
+	if _, present := header[canonical]; present {
+		token := header.Get(canonical)
+		return token, token != ""
+	}
+	parts := strings.Fields(header.Get("Authorization"))
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return "", false
+	}
+	return parts[1], parts[1] != ""
+}
+
+func writeAuthenticationError(w http.ResponseWriter) {
+	writeJSON(w, http.StatusUnauthorized, struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{
+		Type: "error",
+		Error: struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}{Type: "authentication_error", Message: "invalid api key"},
+	})
 }
 
 func WithBodyLimit(limit int64, next http.Handler) http.Handler {

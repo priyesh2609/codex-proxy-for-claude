@@ -22,7 +22,7 @@ func TestVersionIdentifiesCodexProxy(t *testing.T) {
 }
 
 func TestFutureCommandsFailClosed(t *testing.T) {
-	for _, command := range []string{"login", "reauth", "logout", "keys", "subscriptions", "usage"} {
+	for _, command := range []string{"login", "reauth", "logout", "subscriptions", "usage"} {
 		t.Run(command, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			code := cli.Run(context.Background(), []string{command}, &stdout, &stderr)

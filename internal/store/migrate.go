@@ -12,10 +12,11 @@ type migration struct {
 	sql     string
 }
 
-var migrations = []migration{{
-	version: 1,
-	name:    "foundation",
-	sql: `
+var migrations = []migration{
+	{
+		version: 1,
+		name:    "foundation",
+		sql: `
 CREATE TABLE api_keys (
     id TEXT PRIMARY KEY,
     hash BLOB NOT NULL UNIQUE,
@@ -80,7 +81,28 @@ CREATE INDEX usage_records_subscription_model_ts
     ON usage_records(subscription, actual_model, ts);
 CREATE INDEX request_log_ts ON request_log(ts);
 `,
-}}
+	},
+	{
+		version: 2,
+		name:    "encrypted_credentials",
+		sql: `
+CREATE TABLE encrypted_credentials (
+    subscription TEXT PRIMARY KEY CHECK (subscription IN ('pro', 'enterprise')),
+    envelope_version INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    nonce BLOB NOT NULL,
+    ciphertext BLOB NOT NULL,
+    source_digest BLOB NOT NULL UNIQUE,
+    account_fingerprint BLOB NOT NULL UNIQUE,
+    plan TEXT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'needs-reauth')),
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+`,
+	},
+}
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.ExecContext(ctx, `

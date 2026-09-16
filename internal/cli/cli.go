@@ -2,15 +2,20 @@ package cli
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"time"
 
+	"codex-proxy-for-claude/internal/clientkeys"
 	"codex-proxy-for-claude/internal/config"
+	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
+	"codex-proxy-for-claude/internal/oauth"
 	"codex-proxy-for-claude/internal/store"
 )
 
@@ -20,14 +25,23 @@ var futureCommands = map[string]bool{
 	"login":         true,
 	"reauth":        true,
 	"logout":        true,
-	"keys":          true,
 	"subscriptions": true,
 	"usage":         true,
 }
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return RunWithOptions(ctx, args, stdout, stderr, Options{})
+}
+
+type Options struct {
+	DataDir       string
+	HTTPClient    *http.Client
+	OAuthEndpoint string
+}
+
+func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, "usage: %s <serve|version>\n", binaryName)
+		fmt.Fprintf(stderr, "usage: %s <serve|version|auth|keys>\n", binaryName)
 		return 2
 	}
 	switch args[0] {
@@ -35,11 +49,15 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s dev\n", binaryName)
 		return 0
 	case "serve":
-		if err := serve(ctx); err != nil {
+		if err := serve(ctx, options); err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 			return 1
 		}
 		return 0
+	case "auth":
+		return runAuth(ctx, args[1:], stdout, stderr, options)
+	case "keys":
+		return runKeys(ctx, args[1:], stdout, stderr, options)
 	default:
 		if futureCommands[args[0]] {
 			fmt.Fprintf(stderr, "%s: not implemented\n", args[0])
@@ -50,9 +68,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func serve(ctx context.Context) error {
+func serve(ctx context.Context, options Options) error {
 	configPath := envOrDefault("CONFIG_PATH", "./config.yaml")
-	dataDir := envOrDefault("DATA_DIR", "./data")
+	dataDir := options.DataDir
+	if dataDir == "" {
+		dataDir = envOrDefault("DATA_DIR", "./data")
+	}
 	port := envOrDefault("PORT", "10001")
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -67,11 +88,228 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	defer database.Close()
+	credentialStore, err := credentials.Open(ctx, database, dataDir)
+	if err != nil {
+		return err
+	}
+	statuses := health.NewRegistry()
+	credentialStatuses, err := credentialStore.Statuses(ctx)
+	if err != nil {
+		return err
+	}
+	for _, status := range credentialStatuses {
+		if err := statuses.Set(string(status.Subscription), status.Status, status.Plan); err != nil {
+			return err
+		}
+	}
 	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	return httpserver.Serve(ctx, listener, httpserver.NewHandler(health.NewRegistry(), cfg.Settings.MaxRequestBody), 10*time.Second)
+	return httpserver.Serve(ctx, listener, httpserver.NewHandlerWithKeys(statuses, cfg.Settings.MaxRequestBody, clientkeys.New(database)), 10*time.Second)
+}
+
+func runAuth(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: codex-proxy auth <import|status|probe>")
+		return 2
+	}
+	switch args[0] {
+	case "import":
+		flags := flag.NewFlagSet("auth import", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		subscription := flags.String("subscription", "", "pro or enterprise")
+		authFile := flags.String("auth-file", "", "source auth file")
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || !validSubscription(*subscription) || *authFile == "" {
+			fmt.Fprintln(stderr, "usage: codex-proxy auth import --subscription <pro|enterprise> --auth-file <path>")
+			return 2
+		}
+		database, manager, err := openCredentialStore(ctx, options)
+		if err != nil {
+			fmt.Fprintf(stderr, "auth import: %v\n", err)
+			return 1
+		}
+		defer database.Close()
+		status, err := manager.ImportFile(ctx, credentials.Subscription(*subscription), *authFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "auth import: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "subscription=%s status=%s plan=%s generation=%d account=%s...\n",
+			status.Subscription, status.Status, masked(status.Plan), status.Generation, masked(status.AccountFingerprint))
+		return 0
+	case "status":
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "usage: codex-proxy auth status")
+			return 2
+		}
+		database, manager, err := openCredentialStore(ctx, options)
+		if err != nil {
+			fmt.Fprintf(stderr, "auth status: %v\n", err)
+			return 1
+		}
+		defer database.Close()
+		statuses, err := manager.Statuses(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "auth status: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "subscription\tstatus\tplan\tgeneration\taccount")
+		for _, status := range statuses {
+			account := "-"
+			if status.AccountFingerprint != "" {
+				account = status.AccountFingerprint + "..."
+			}
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%d\t%s\n", status.Subscription, status.Status, masked(status.Plan), status.Generation, account)
+		}
+		return 0
+	case "probe":
+		flags := flag.NewFlagSet("auth probe", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		subscription := flags.String("subscription", "", "pro or enterprise")
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || !validSubscription(*subscription) {
+			fmt.Fprintln(stderr, "usage: codex-proxy auth probe --subscription <pro|enterprise>")
+			return 2
+		}
+		database, manager, err := openCredentialStore(ctx, options)
+		if err != nil {
+			fmt.Fprintf(stderr, "auth probe: %v\n", err)
+			return 1
+		}
+		defer database.Close()
+		credential, err := oauth.New(manager, options.HTTPClient, options.OAuthEndpoint).Refresh(ctx, credentials.Subscription(*subscription))
+		if err != nil {
+			fmt.Fprintf(stderr, "auth probe: %v\n", err)
+			return 1
+		}
+		defer credential.Destroy()
+		fmt.Fprintf(stdout, "subscription=%s status=%s plan=%s generation=%d\n",
+			credential.Subscription, credential.Status, masked(credential.Plan), credential.Generation)
+		return 0
+	default:
+		fmt.Fprintln(stderr, "usage: codex-proxy auth <import|status|probe>")
+		return 2
+	}
+}
+
+func runKeys(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: codex-proxy keys <issue|list|revoke>")
+		return 2
+	}
+	switch args[0] {
+	case "issue":
+		flags := flag.NewFlagSet("keys issue", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		user := flags.String("user", "", "user identity")
+		device := flags.String("device", "", "device identity")
+		application := flags.String("application", "", "application identity")
+		label := flags.String("label", "", "optional label")
+		pin := flags.String("pin-subscription", "", "optional subscription metadata")
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *user == "" || *device == "" || *application == "" || (*pin != "" && !validSubscription(*pin)) {
+			fmt.Fprintln(stderr, "usage: codex-proxy keys issue --user <name> --device <name> --application <name> [--label <label>] [--pin-subscription <pro|enterprise>]")
+			return 2
+		}
+		database, err := openStore(options)
+		if err != nil {
+			fmt.Fprintf(stderr, "keys issue: %v\n", err)
+			return 1
+		}
+		defer database.Close()
+		issued, err := clientkeys.New(database).Issue(ctx, clientkeys.Attributes{
+			User: *user, Device: *device, Application: *application, Label: *label, PinSubscription: *pin,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "keys issue: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "key=%s\nid=%s\nprefix=%s\n", issued.Plaintext, issued.ID, issued.Prefix)
+		return 0
+	case "list":
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "usage: codex-proxy keys list")
+			return 2
+		}
+		database, err := openStore(options)
+		if err != nil {
+			fmt.Fprintf(stderr, "keys list: %v\n", err)
+			return 1
+		}
+		defer database.Close()
+		records, err := clientkeys.New(database).List(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "keys list: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "id\tprefix\tuser\tdevice\tapplication\tlabel\tpin\tstatus")
+		for _, record := range records {
+			status := "active"
+			if record.RevokedAt != "" {
+				status = "revoked"
+			}
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				record.ID, record.Prefix, record.User, record.Device, record.Application,
+				record.Label, masked(record.PinSubscription), status)
+		}
+		return 0
+	case "revoke":
+		flags := flag.NewFlagSet("keys revoke", flag.ContinueOnError)
+		flags.SetOutput(stderr)
+		id := flags.String("id", "", "key id")
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *id == "" {
+			fmt.Fprintln(stderr, "usage: codex-proxy keys revoke --id <id>")
+			return 2
+		}
+		database, err := openStore(options)
+		if err != nil {
+			fmt.Fprintf(stderr, "keys revoke: %v\n", err)
+			return 1
+		}
+		defer database.Close()
+		if err := clientkeys.New(database).Revoke(ctx, *id); err != nil {
+			fmt.Fprintf(stderr, "keys revoke: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "id=%s status=revoked\n", *id)
+		return 0
+	default:
+		fmt.Fprintln(stderr, "usage: codex-proxy keys <issue|list|revoke>")
+		return 2
+	}
+}
+
+func openCredentialStore(ctx context.Context, options Options) (*store.Store, *credentials.Manager, error) {
+	database, err := openStore(options)
+	if err != nil {
+		return nil, nil, err
+	}
+	dataDir := options.DataDir
+	if dataDir == "" {
+		dataDir = envOrDefault("DATA_DIR", "./data")
+	}
+	manager, err := credentials.Open(ctx, database, dataDir)
+	if err != nil {
+		_ = database.Close()
+		return nil, nil, err
+	}
+	return database, manager, nil
+}
+
+func openStore(options Options) (*store.Store, error) {
+	dataDir := options.DataDir
+	if dataDir == "" {
+		dataDir = envOrDefault("DATA_DIR", "./data")
+	}
+	return store.Open(dataDir)
+}
+
+func validSubscription(value string) bool { return value == "pro" || value == "enterprise" }
+
+func masked(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
 }
 
 func envOrDefault(name, fallback string) string {
