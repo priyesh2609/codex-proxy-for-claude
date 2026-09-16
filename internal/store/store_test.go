@@ -3,6 +3,8 @@ package store_test
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -198,6 +200,137 @@ func TestOpenAppliesSQLiteSafetyPragmasAndIsIdempotent(t *testing.T) {
 	}
 	if journalMode != "wal" {
 		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+}
+
+func TestOpenSecuresFreshDatabaseAndSQLiteSidecars(t *testing.T) {
+	dir := t.TempDir()
+	database, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	databasePath := filepath.Join(dir, "codex-proxy.db")
+	assertPathMode(t, databasePath, 0, 0o600)
+	if _, err := database.ExecContext(context.Background(), `
+INSERT INTO subscription_state(name, onboarded, auth_generation, updated_at)
+VALUES ('pro', 0, 0, CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		info, err := os.Lstat(databasePath + suffix)
+		if err != nil {
+			t.Fatalf("stat SQLite sidecar %s: %v", suffix, err)
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("SQLite sidecar %s is not an ordinary file", suffix)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("SQLite sidecar %s permissions = %04o, group/other bits must be zero", suffix, info.Mode().Perm())
+		}
+	}
+}
+
+func TestOpenTightensDataDirectoryPermissions(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	assertPathMode(t, dir, os.ModeDir, 0o700)
+}
+
+func TestOpenTightensExistingDatabasePermissions(t *testing.T) {
+	dir := t.TempDir()
+	database, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	databasePath := filepath.Join(dir, "codex-proxy.db")
+	if err := os.Chmod(databasePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err = store.Open(dir)
+	if err != nil {
+		t.Fatalf("open permission-upgrade database: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	assertPathMode(t, databasePath, 0, 0o600)
+}
+
+func TestOpenRefusesSymlinkDatabaseBeforeTouchingTarget(t *testing.T) {
+	targetDir := t.TempDir()
+	target, err := store.Open(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(targetDir, "codex-proxy.db")
+	if err := os.Chmod(targetPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	databasePath := filepath.Join(dir, "codex-proxy.db")
+	if err := os.Symlink(targetPath, databasePath); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := store.Open(dir)
+	if opened != nil {
+		_ = opened.Close()
+	}
+	if err == nil {
+		t.Fatal("Open accepted a symlink database path")
+	}
+	targetInfo, err := os.Stat(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targetInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("symlink target permissions changed to %04o before refusal", targetInfo.Mode().Perm())
+	}
+}
+
+func TestOpenPreflightRefusesUnsupportedDatabaseFileType(t *testing.T) {
+	dir := t.TempDir()
+	databasePath := filepath.Join(dir, "codex-proxy.db")
+	if err := os.Mkdir(databasePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := store.Open(dir)
+	if opened != nil {
+		_ = opened.Close()
+	}
+	if err == nil {
+		t.Fatal("Open accepted a directory as its database file")
+	}
+	if !strings.Contains(err.Error(), "database file must be a regular file") {
+		t.Fatalf("unsupported database type was not rejected by preflight: %v", err)
+	}
+}
+
+func assertPathMode(t *testing.T, path string, fileType os.FileMode, permissions os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeType != fileType {
+		t.Fatalf("%s type = %v, want %v", filepath.Base(path), info.Mode()&os.ModeType, fileType)
+	}
+	if info.Mode().Perm() != permissions {
+		t.Fatalf("%s permissions = %04o, want %04o", filepath.Base(path), info.Mode().Perm(), permissions)
 	}
 }
 

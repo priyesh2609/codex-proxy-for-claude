@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -16,10 +17,20 @@ type Store struct {
 }
 
 func Open(dataDir string) (*Store, error) {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create data directory: %w", err)
+	if err := secureDataDirectory(dataDir); err != nil {
+		return nil, err
 	}
 	databasePath := filepath.Join(dataDir, "codex-proxy.db")
+	databaseFile, err := secureDatabaseFile(databasePath)
+	if err != nil {
+		return nil, err
+	}
+	defer databaseFile.Close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := secureExistingSQLiteFile(databasePath + suffix); err != nil {
+			return nil, err
+		}
+	}
 	dsn := (&url.URL{
 		Scheme:   "file",
 		Path:     databasePath,
@@ -35,5 +46,140 @@ func Open(dataDir string) (*Store, error) {
 		_ = database.Close()
 		return nil, err
 	}
+	if err := verifyDatabaseFile(databasePath, databaseFile); err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := secureExistingSQLiteFile(databasePath + suffix); err != nil {
+			_ = database.Close()
+			return nil, err
+		}
+	}
 	return store, nil
+}
+
+func secureDataDirectory(path string) error {
+	before, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			return errors.New("create data directory")
+		}
+		before, err = os.Lstat(path)
+	}
+	if err != nil {
+		return errors.New("inspect data directory")
+	}
+	if !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
+		return errors.New("data directory must be an ordinary directory")
+	}
+	directory, err := os.Open(path)
+	if err != nil {
+		return errors.New("open data directory")
+	}
+	defer directory.Close()
+	opened, err := directory.Stat()
+	if err != nil || !opened.IsDir() || !os.SameFile(before, opened) {
+		return errors.New("data directory changed while opening")
+	}
+	if err := directory.Chmod(0o700); err != nil {
+		return errors.New("secure data directory")
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !after.IsDir() || after.Mode()&os.ModeSymlink != 0 || after.Mode().Perm() != 0o700 || !os.SameFile(opened, after) {
+		return errors.New("data directory changed while securing")
+	}
+	return nil
+}
+
+func secureDatabaseFile(path string) (*os.File, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		before, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			file, createErr := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+			if errors.Is(createErr, os.ErrExist) {
+				continue
+			}
+			if createErr != nil {
+				return nil, errors.New("create database file")
+			}
+			if err := secureOpenedDatabaseFile(path, nil, file); err != nil {
+				_ = file.Close()
+				return nil, err
+			}
+			return file, nil
+		}
+		if err != nil {
+			return nil, errors.New("inspect database file")
+		}
+		if !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 {
+			return nil, errors.New("database file must be a regular file")
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, errors.New("open database file")
+		}
+		if err := secureOpenedDatabaseFile(path, before, file); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		return file, nil
+	}
+	return nil, errors.New("database file changed while creating")
+}
+
+func secureOpenedDatabaseFile(path string, before os.FileInfo, file *os.File) error {
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() {
+		return errors.New("database file must be a regular file")
+	}
+	if before != nil && !os.SameFile(before, opened) {
+		return errors.New("database file changed while opening")
+	}
+	if err := file.Chmod(0o600); err != nil {
+		return errors.New("secure database file")
+	}
+	return verifyDatabaseFile(path, file)
+}
+
+func verifyDatabaseFile(path string, file *os.File) error {
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || opened.Mode().Perm() != 0o600 {
+		return errors.New("database file changed while open")
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !after.Mode().IsRegular() || after.Mode()&os.ModeSymlink != 0 || after.Mode().Perm() != 0o600 || !os.SameFile(opened, after) {
+		return errors.New("database file changed while open")
+	}
+	return nil
+}
+
+func secureExistingSQLiteFile(path string) error {
+	before, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("inspect SQLite sidecar")
+	}
+	if !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 {
+		return errors.New("SQLite sidecar must be a regular file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return errors.New("open SQLite sidecar")
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+		return errors.New("SQLite sidecar changed while opening")
+	}
+	if err := file.Chmod(0o600); err != nil {
+		return errors.New("secure SQLite sidecar")
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !after.Mode().IsRegular() || after.Mode()&os.ModeSymlink != 0 || after.Mode().Perm() != 0o600 || !os.SameFile(opened, after) {
+		return errors.New("SQLite sidecar changed while securing")
+	}
+	return nil
 }
