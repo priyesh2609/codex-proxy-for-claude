@@ -102,6 +102,26 @@ CREATE TABLE encrypted_credentials (
 );
 `,
 	},
+	{
+		version: 3,
+		name:    "subscription_model_catalog",
+		sql: `
+CREATE TABLE subscription_model_catalog (
+    subscription TEXT NOT NULL CHECK (subscription IN ('pro', 'enterprise')),
+    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    max_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_input_tokens >= 0),
+    max_output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_output_tokens >= 0),
+    max_context_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_context_tokens >= 0),
+    default_reasoning_level TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (subscription, model_id),
+    UNIQUE (subscription, position)
+);
+CREATE INDEX subscription_model_catalog_fetched_at
+    ON subscription_model_catalog(subscription, fetched_at);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

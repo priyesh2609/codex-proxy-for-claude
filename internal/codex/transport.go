@@ -1,0 +1,633 @@
+package codex
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/oauth"
+)
+
+const (
+	ResponsesURL = "https://chatgpt.com/backend-api/codex/responses"
+	CatalogURL   = "https://chatgpt.com/backend-api/codex/models?client_version=0.152.1"
+	Originator   = "codex_cli_rs"
+	UserAgent    = "codex_cli_rs/0.152.1"
+	Version      = "0.152.1"
+
+	MaxLineBytes  = 1 << 20
+	MaxFrameBytes = 2 << 20
+	MaxBodyBytes  = 16 << 20
+
+	ErrorAuth            = "auth"
+	ErrorRateLimit       = "rate_limit"
+	ErrorUpstream4xx     = "upstream_4xx"
+	ErrorUpstream5xx     = "upstream_5xx"
+	ErrorMalformedStream = "malformed_stream"
+	ErrorTransport       = "transport"
+
+	maxErrorBodyBytes = 64 << 10
+)
+
+type Frame struct {
+	Event string
+	Data  []byte
+}
+
+type ProviderError struct {
+	StatusCode int
+	Kind       string
+	RetryAfter time.Duration
+}
+
+func (e *ProviderError) Error() string {
+	if e == nil {
+		return "provider error"
+	}
+	if e.StatusCode != 0 {
+		return fmt.Sprintf("provider %s error (status %d)", e.Kind, e.StatusCode)
+	}
+	return fmt.Sprintf("provider %s error", e.Kind)
+}
+
+type ResponsesRequest struct {
+	SessionID string
+	Body      []byte
+}
+
+type ClientOptions struct {
+	HTTPClient *http.Client
+	Catalog    *Catalog
+	SessionID  func() string
+	Now        func() time.Time
+}
+
+type Client struct {
+	subscription credentials.Subscription
+	refresher    *oauth.Refresher
+	httpClient   *http.Client
+	catalog      *Catalog
+	sessionID    func() string
+	now          func() time.Time
+}
+
+func NewClient(subscription credentials.Subscription, refresher *oauth.Refresher, options ClientOptions) (*Client, error) {
+	if !validSubscription(subscription) {
+		return nil, errors.New("unsupported client subscription")
+	}
+	if refresher == nil {
+		return nil, errors.New("OAuth refresher unavailable")
+	}
+	httpClient, err := isolatedHTTPClient(options.HTTPClient)
+	if err != nil {
+		return nil, err
+	}
+	sessionID := options.SessionID
+	if sessionID == nil {
+		sessionID = generatedSessionID
+	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Client{
+		subscription: subscription,
+		refresher:    refresher,
+		httpClient:   httpClient,
+		catalog:      options.Catalog,
+		sessionID:    sessionID,
+		now:          now,
+	}, nil
+}
+
+func isolatedHTTPClient(source *http.Client) (*http.Client, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, errors.New("create subscription cookie jar")
+	}
+	client := &http.Client{Jar: jar}
+	var transport http.RoundTripper
+	if source != nil {
+		client.CheckRedirect = source.CheckRedirect
+		client.Timeout = source.Timeout
+		transport = source.Transport
+	}
+	if transport == nil {
+		defaultTransport, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, errors.New("default HTTP transport is not cloneable")
+		}
+		transport = defaultTransport.Clone()
+	}
+	client.Transport = cookieStrippingTransport{next: transport}
+	return client, nil
+}
+
+type cookieStrippingTransport struct{ next http.RoundTripper }
+
+func (transport cookieStrippingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	requestCopy := request.Clone(request.Context())
+	requestCopy.Header = request.Header.Clone()
+	requestCopy.Header.Del("Cookie")
+	return transport.next.RoundTrip(requestCopy)
+}
+
+func (transport cookieStrippingTransport) CloseIdleConnections() {
+	if closer, ok := transport.next.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) (*Stream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	body := append([]byte(nil), request.Body...)
+	if len(body) == 0 || !json.Valid(body) {
+		return nil, errors.New("responses request body must be valid JSON")
+	}
+	sessionID := request.SessionID
+	if sessionID == "" {
+		sessionID = c.sessionID()
+	}
+	response, err := c.refresher.Do(ctx, c.subscription, func(attemptCtx context.Context, credential *credentials.Credential) (*http.Response, error) {
+		return c.do(attemptCtx, http.MethodPost, ResponsesURL, sessionID, body, credential, true)
+	})
+	zero(body)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, classifyOperationError(err)
+	}
+	if response == nil {
+		return nil, &ProviderError{Kind: ErrorTransport}
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		discardBounded(response.Body)
+		return nil, classifyResponseError(response.StatusCode, response.Header, c.now())
+	}
+	return newStream(ctx, response.Body)
+}
+
+func (c *Client) RefreshCatalog(ctx context.Context) ([]Model, error) {
+	sessionID := c.sessionID()
+	response, err := c.refresher.Do(ctx, c.subscription, func(attemptCtx context.Context, credential *credentials.Credential) (*http.Response, error) {
+		return c.do(attemptCtx, http.MethodGet, CatalogURL, sessionID, nil, credential, false)
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, classifyOperationError(err)
+	}
+	if response == nil {
+		return nil, &ProviderError{Kind: ErrorTransport}
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		discardBounded(response.Body)
+		return nil, classifyResponseError(response.StatusCode, response.Header, c.now())
+	}
+	defer response.Body.Close()
+	models, err := ParseCatalog(response.Body)
+	if err != nil {
+		return nil, &ProviderError{Kind: ErrorMalformedStream}
+	}
+	if c.catalog != nil {
+		if err := c.catalog.Replace(ctx, c.subscription, models, c.now()); err != nil {
+			return nil, errors.New("persist model catalog")
+		}
+	}
+	return append([]Model(nil), models...), nil
+}
+
+func (c *Client) Catalog() []Model {
+	if c.catalog == nil {
+		return nil
+	}
+	return c.catalog.Models(c.subscription)
+}
+
+func (c *Client) CloseIdleConnections() {
+	c.httpClient.CloseIdleConnections()
+}
+
+func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, body []byte, credential *credentials.Credential, contentType bool) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return nil, errors.New("build upstream request")
+	}
+	request.Header.Set("Accept-Encoding", "identity")
+	request.Header.Set("Authorization", "Bearer "+string(credential.AccessToken))
+	request.Header.Set("chatgpt-account-id", string(credential.AccountID))
+	request.Header.Set("originator", Originator)
+	request.Header.Set("session-id", sessionID)
+	request.Header.Set("thread-id", sessionID)
+	request.Header.Set("User-Agent", UserAgent)
+	request.Header.Set("version", Version)
+	if contentType {
+		request.Header.Set("Accept", "text/event-stream")
+		request.Header.Set("Content-Type", "application/json")
+	} else {
+		request.Header.Set("Accept", "application/json")
+	}
+	response, err := c.httpClient.Do(request)
+	scrubIdentityHeaders(request.Header)
+	if response != nil && response.Request != nil {
+		scrubIdentityHeaders(response.Request.Header)
+	}
+	if err != nil {
+		if response != nil {
+			discardBounded(response.Body)
+		}
+		return nil, errors.New("upstream transport failed")
+	}
+	return response, nil
+}
+
+func scrubIdentityHeaders(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	headers.Del("Authorization")
+	headers.Del("chatgpt-account-id")
+}
+
+func generatedSessionID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("session-%d", time.Now().UnixNano())
+	}
+	raw[6] = raw[6]&0x0f | 0x40
+	raw[8] = raw[8]&0x3f | 0x80
+	encoded := hex.EncodeToString(raw[:])
+	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32]
+}
+
+func classifyResponseError(status int, headers http.Header, now time.Time) error {
+	kind := ErrorUpstream4xx
+	switch {
+	case status == http.StatusUnauthorized:
+		kind = ErrorAuth
+	case status == http.StatusTooManyRequests:
+		kind = ErrorRateLimit
+	case status >= 500:
+		kind = ErrorUpstream5xx
+	case status < 400:
+		kind = ErrorTransport
+	}
+	errorValue := &ProviderError{StatusCode: status, Kind: kind}
+	if status == http.StatusTooManyRequests {
+		errorValue.RetryAfter = retryAfter(headers, now)
+	}
+	return errorValue
+}
+
+func classifyOperationError(err error) error {
+	if errors.Is(err, oauth.ErrPermanentRefresh) || errors.Is(err, credentials.ErrNotImported) {
+		return &ProviderError{StatusCode: http.StatusUnauthorized, Kind: ErrorAuth}
+	}
+	return &ProviderError{Kind: ErrorTransport}
+}
+
+func retryAfter(headers http.Header, now time.Time) time.Duration {
+	if value := strings.TrimSpace(headers.Get("Retry-After")); value != "" {
+		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
+			return time.Duration(seconds) * time.Second
+		}
+		if when, err := http.ParseTime(value); err == nil && when.After(now) {
+			return when.Sub(now)
+		}
+	}
+	var earliest time.Duration
+	for name, values := range headers {
+		lower := strings.ToLower(name)
+		if !strings.HasPrefix(lower, "x-codex-") || !strings.HasSuffix(lower, "-reset-at") {
+			continue
+		}
+		for _, value := range values {
+			seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+			if err != nil {
+				continue
+			}
+			delta := time.Unix(seconds, 0).Sub(now)
+			if delta > 0 && (earliest == 0 || delta < earliest) {
+				earliest = delta
+			}
+		}
+	}
+	if earliest > 0 {
+		return earliest
+	}
+	return 5 * time.Second
+}
+
+func discardBounded(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxErrorBodyBytes))
+	_ = body.Close()
+}
+
+type Stream struct {
+	ctx        context.Context
+	body       io.ReadCloser
+	reader     *bufio.Reader
+	stopCancel func() bool
+	closeOnce  sync.Once
+	closed     atomic.Bool
+	terminal   bool
+	totalBytes int
+	frameBytes int
+	event      string
+	data       []string
+	seenItems  map[string]struct{}
+}
+
+func newStream(ctx context.Context, body io.ReadCloser) (*Stream, error) {
+	if body == nil {
+		return nil, &ProviderError{Kind: ErrorTransport}
+	}
+	stream := &Stream{
+		ctx:       ctx,
+		body:      body,
+		reader:    bufio.NewReaderSize(body, 64<<10),
+		seenItems: make(map[string]struct{}),
+	}
+	stream.stopCancel = context.AfterFunc(ctx, func() { _ = stream.Close() })
+	return stream, nil
+}
+
+func (s *Stream) Next() (Frame, error) {
+	if s.terminal || s.closed.Load() {
+		if err := s.ctx.Err(); err != nil {
+			return Frame{}, err
+		}
+		return Frame{}, io.EOF
+	}
+	for {
+		if err := s.ctx.Err(); err != nil {
+			_ = s.Close()
+			return Frame{}, err
+		}
+		line, eof, err := s.readLine()
+		if err != nil {
+			if contextErr := s.ctx.Err(); contextErr != nil {
+				return Frame{}, contextErr
+			}
+			_ = s.Close()
+			return Frame{}, err
+		}
+		if eof && len(line) == 0 {
+			if len(s.data) != 0 || s.event != "" || s.frameBytes != 0 {
+				frame, frameErr := s.dispatch()
+				if frameErr != nil {
+					return Frame{}, frameErr
+				}
+				return frame, nil
+			}
+			_ = s.Close()
+			return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+		}
+		content := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+		if content == "" {
+			if len(s.data) == 0 {
+				s.event = ""
+				s.frameBytes = 0
+				if eof {
+					_ = s.Close()
+					return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+				}
+				continue
+			}
+			frame, frameErr := s.dispatch()
+			if frameErr != nil {
+				return Frame{}, frameErr
+			}
+			return frame, nil
+		}
+		if strings.HasPrefix(content, ":") {
+			if eof {
+				_ = s.Close()
+				return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+			}
+			continue
+		}
+		key, value, found := strings.Cut(content, ":")
+		if !found {
+			_ = s.Close()
+			return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+		}
+		value = strings.TrimPrefix(value, " ")
+		switch key {
+		case "event":
+			if s.event != "" {
+				_ = s.Close()
+				return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+			}
+			s.event = value
+		case "data":
+			s.data = append(s.data, value)
+		case "id", "retry":
+		default:
+			_ = s.Close()
+			return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+		}
+		if eof {
+			if len(s.data) == 0 {
+				_ = s.Close()
+				return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+			}
+			frame, frameErr := s.dispatch()
+			if frameErr != nil {
+				return Frame{}, frameErr
+			}
+			return frame, nil
+		}
+	}
+}
+
+func (s *Stream) readLine() ([]byte, bool, error) {
+	line := make([]byte, 0, 256)
+	for {
+		part, err := s.reader.ReadSlice('\n')
+		line = append(line, part...)
+		s.totalBytes += len(part)
+		s.frameBytes += len(part)
+		if s.totalBytes > MaxBodyBytes || len(line) > MaxLineBytes || s.frameBytes > MaxFrameBytes {
+			return nil, false, &ProviderError{Kind: ErrorMalformedStream}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return line, true, nil
+		}
+		if err != nil {
+			return nil, false, &ProviderError{Kind: ErrorTransport}
+		}
+		return line, false, nil
+	}
+}
+
+func (s *Stream) dispatch() (Frame, error) {
+	payload := []byte(strings.Join(s.data, "\n"))
+	event := s.event
+	s.data = nil
+	s.event = ""
+	s.frameBytes = 0
+	if bytes.Equal(payload, []byte("[DONE]")) {
+		_ = s.Close()
+		return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+	}
+	var shape struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(payload, &shape) != nil || shape.Type == "" || (event != "" && event != shape.Type) {
+		_ = s.Close()
+		return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+	}
+	if event == "" {
+		event = shape.Type
+	}
+	if err := s.validateIdentities(shape.Type, payload); err != nil {
+		_ = s.Close()
+		return Frame{}, err
+	}
+	if usageLimited(payload) {
+		_ = s.Close()
+		return Frame{}, &ProviderError{StatusCode: http.StatusTooManyRequests, Kind: ErrorRateLimit, RetryAfter: 5 * time.Second}
+	}
+	frame := Frame{Event: event, Data: append([]byte(nil), payload...)}
+	if terminalEvent(shape.Type) {
+		s.terminal = true
+		_ = s.Close()
+	}
+	return frame, nil
+}
+
+func (s *Stream) validateIdentities(event string, payload []byte) error {
+	if event == "response.output_item.done" {
+		var envelope struct {
+			Item struct {
+				ID string `json:"id"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(payload, &envelope) != nil {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		if envelope.Item.ID != "" {
+			if _, duplicate := s.seenItems[envelope.Item.ID]; duplicate {
+				return &ProviderError{Kind: ErrorMalformedStream}
+			}
+			s.seenItems[envelope.Item.ID] = struct{}{}
+		}
+	}
+	if terminalEvent(event) {
+		var envelope struct {
+			Response struct {
+				Output json.RawMessage `json:"output"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(payload, &envelope) != nil {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		if len(envelope.Response.Output) > 0 {
+			if bytes.Equal(bytes.TrimSpace(envelope.Response.Output), []byte("null")) {
+				return &ProviderError{Kind: ErrorMalformedStream}
+			}
+			var items []struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(envelope.Response.Output, &items) != nil {
+				return &ProviderError{Kind: ErrorMalformedStream}
+			}
+			seen := make(map[string]struct{}, len(items))
+			for _, item := range items {
+				if item.ID == "" {
+					continue
+				}
+				if _, duplicate := seen[item.ID]; duplicate {
+					return &ProviderError{Kind: ErrorMalformedStream}
+				}
+				seen[item.ID] = struct{}{}
+			}
+		}
+	}
+	return nil
+}
+
+func terminalEvent(event string) bool {
+	return event == "response.completed" || event == "response.failed" || event == "response.incomplete"
+}
+
+func usageLimited(payload []byte) bool {
+	var value any
+	if json.Unmarshal(payload, &value) != nil {
+		return false
+	}
+	return findUsageLimit(value)
+}
+
+func findUsageLimit(value any) bool {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, nested := range typed {
+			if key == "code" || key == "type" || key == "reason" {
+				if text, ok := nested.(string); ok {
+					normalized := strings.ToLower(strings.ReplaceAll(text, "-", "_"))
+					if strings.Contains(normalized, "usage_limit") {
+						return true
+					}
+				}
+			}
+			if findUsageLimit(nested) {
+				return true
+			}
+		}
+	case []any:
+		for _, nested := range typed {
+			if findUsageLimit(nested) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Stream) Close() error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		if s.stopCancel != nil {
+			s.stopCancel()
+		}
+		closeErr = s.body.Close()
+	})
+	return closeErr
+}
+
+func zero(value []byte) {
+	for index := range value {
+		value[index] = 0
+	}
+}

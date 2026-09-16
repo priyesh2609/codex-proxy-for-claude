@@ -200,12 +200,20 @@ FROM encrypted_credentials WHERE subscription = ?`, subscription).Scan(
 }
 
 func (m *Manager) MarkNeedsReauth(ctx context.Context, subscription Subscription) error {
+	return m.markStatus(ctx, subscription, StatusNeedsReauth)
+}
+
+func (m *Manager) MarkOK(ctx context.Context, subscription Subscription) error {
+	return m.markStatus(ctx, subscription, StatusOK)
+}
+
+func (m *Manager) markStatus(ctx context.Context, subscription Subscription, status string) error {
 	if err := validateSubscription(subscription); err != nil {
 		return err
 	}
 	result, err := m.database.ExecContext(ctx, `
 UPDATE encrypted_credentials SET status = ?, updated_at = ? WHERE subscription = ?`,
-		StatusNeedsReauth, time.Now().UTC().Format(time.RFC3339Nano), subscription)
+		status, time.Now().UTC().Format(time.RFC3339Nano), subscription)
 	if err != nil {
 		return errors.New("update credential status")
 	}

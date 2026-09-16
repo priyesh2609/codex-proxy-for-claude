@@ -1,0 +1,108 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"codex-proxy-for-claude/internal/cli"
+	"codex-proxy-for-claude/internal/credentials"
+)
+
+func TestServeBootProbesImportedSubscriptionEvenWhenKeepaliveDisabled(t *testing.T) {
+	dataDir := secureDataDir(t)
+	document, secrets := cliAuthDocument(t, "pro")
+	source := filepath.Join(t.TempDir(), "pro.json")
+	if err := os.WriteFile(source, document, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	configBody := `model_namespace_separator: ":"
+subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    plan: pro
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+aliases: {}
+denylist: []
+settings:
+  keepalive_interval: "0"
+  models_refresh: "0"
+`
+	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	baseOptions := cli.Options{DataDir: dataDir, ConfigPath: configPath}
+	if code := cli.RunWithOptions(context.Background(), []string{"auth", "import", "--subscription", "pro", "--auth-file", source}, &stdout, &stderr, baseOptions); code != 0 {
+		t.Fatalf("auth import failed: code=%d stderr=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootCalled := make(chan struct{})
+	upstream := &http.Client{Transport: cliRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		select {
+		case <-bootCalled:
+		default:
+			close(bootCalled)
+		}
+		if request.Method != http.MethodGet || request.URL.String() != "https://chatgpt.com/backend-api/codex/models?client_version=0.152.1" {
+			t.Fatalf("boot probe request = %s %s", request.Method, request.URL)
+		}
+		if request.Header.Get("Authorization") != "Bearer "+secrets[0] {
+			t.Fatal("boot probe did not use imported Pro credential")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-5.5","context_window":272000,"max_context_window":272000}]}`)),
+		}, nil
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.RunWithOptions(ctx, []string{"serve"}, &stdout, &stderr, cli.Options{
+			DataDir: dataDir, ConfigPath: configPath, Listener: listener,
+			UpstreamClients: map[credentials.Subscription]*http.Client{credentials.Pro: upstream},
+		})
+	}()
+	select {
+	case <-bootCalled:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("serve did not run immediate boot probe")
+	}
+	response, err := http.Get("http://" + listener.Addr().String() + "/ready")
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("ready status = %d, want 200", response.StatusCode)
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve code=%d stderr=%q", code, stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve lifecycle did not stop after cancellation")
+	}
+}

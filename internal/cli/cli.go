@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"codex-proxy-for-claude/internal/clientkeys"
+	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/health"
@@ -34,9 +36,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 type Options struct {
-	DataDir       string
-	HTTPClient    *http.Client
-	OAuthEndpoint string
+	DataDir         string
+	ConfigPath      string
+	HTTPClient      *http.Client
+	OAuthEndpoint   string
+	Listener        net.Listener
+	UpstreamClients map[credentials.Subscription]*http.Client
 }
 
 func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
@@ -49,7 +54,7 @@ func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintf(stdout, "%s dev\n", binaryName)
 		return 0
 	case "serve":
-		if err := serve(ctx, options); err != nil {
+		if err := serve(ctx, options, stderr); err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 			return 1
 		}
@@ -68,8 +73,11 @@ func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 }
 
-func serve(ctx context.Context, options Options) error {
-	configPath := envOrDefault("CONFIG_PATH", "./config.yaml")
+func serve(ctx context.Context, options Options, stderr io.Writer) error {
+	configPath := options.ConfigPath
+	if configPath == "" {
+		configPath = envOrDefault("CONFIG_PATH", "./config.yaml")
+	}
 	dataDir := options.DataDir
 	if dataDir == "" {
 		dataDir = envOrDefault("DATA_DIR", "./data")
@@ -102,11 +110,70 @@ func serve(ctx context.Context, options Options) error {
 			return err
 		}
 	}
-	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+	catalog, err := codex.NewCatalog(ctx, database)
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		return err
 	}
-	return httpserver.Serve(ctx, listener, httpserver.NewHandlerWithKeys(statuses, cfg.Settings.MaxRequestBody, clientkeys.New(database)), 10*time.Second)
+	refresher := oauth.New(credentialStore, options.HTTPClient, options.OAuthEndpoint)
+	clients := make(map[credentials.Subscription]codex.CatalogRefresher, len(cfg.Subscriptions))
+	var providedClient *http.Client
+	for _, subscriptionConfig := range cfg.Subscriptions {
+		subscription := credentials.Subscription(subscriptionConfig.Name)
+		upstreamClient := options.UpstreamClients[subscription]
+		if upstreamClient != nil {
+			if providedClient != nil && providedClient == upstreamClient {
+				return errors.New("subscriptions must not share an HTTP client")
+			}
+			providedClient = upstreamClient
+		}
+		client, err := codex.NewClient(subscription, refresher, codex.ClientOptions{HTTPClient: upstreamClient, Catalog: catalog})
+		if err != nil {
+			return err
+		}
+		clients[subscription] = client
+	}
+	keepalive, err := config.ParseDuration(cfg.Settings.KeepaliveInterval)
+	if err != nil {
+		return fmt.Errorf("keepalive interval: %w", err)
+	}
+	modelsRefresh, err := config.ParseDuration(cfg.Settings.ModelsRefresh)
+	if err != nil {
+		return fmt.Errorf("models refresh: %w", err)
+	}
+	lifecycle, err := codex.NewLifecycle(credentialStore, statuses, clients, codex.LifecycleOptions{
+		KeepaliveInterval: keepalive,
+		ModelsRefresh:     modelsRefresh,
+		Warn: func(message string) {
+			fmt.Fprintf(stderr, "%s: warning: %s\n", binaryName, message)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	runtimeContext, stopRuntime := context.WithCancel(ctx)
+	defer stopRuntime()
+	if err := lifecycle.Boot(runtimeContext); err != nil {
+		return err
+	}
+	lifecycleDone := make(chan error, 1)
+	go func() { lifecycleDone <- lifecycle.Run(runtimeContext) }()
+
+	listener := options.Listener
+	if listener == nil {
+		listener, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+		if err != nil {
+			stopRuntime()
+			<-lifecycleDone
+			return fmt.Errorf("listen: %w", err)
+		}
+	}
+	serveErr := httpserver.Serve(runtimeContext, listener, httpserver.NewHandlerWithKeys(statuses, cfg.Settings.MaxRequestBody, clientkeys.New(database)), 10*time.Second)
+	stopRuntime()
+	lifecycleErr := <-lifecycleDone
+	if serveErr != nil {
+		return serveErr
+	}
+	return lifecycleErr
 }
 
 func runAuth(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {

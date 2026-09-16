@@ -19,7 +19,7 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = database.Close() })
 
-	for _, table := range []string{"schema_migrations", "api_keys", "usage_records", "request_log", "subscription_state", "encrypted_credentials"} {
+	for _, table := range []string{"schema_migrations", "api_keys", "usage_records", "request_log", "subscription_state", "encrypted_credentials", "subscription_model_catalog"} {
 		if !tableExists(t, database, table) {
 			t.Errorf("table %q was not created", table)
 		}
@@ -128,25 +128,28 @@ ORDER BY name`)
 // not bearer credentials. Keep this allowlist exact so similarly named future
 // columns still fail the scan.
 var approvedApplicationSchemaColumns = map[string]struct{}{
-	"encrypted_credentials.subscription":        {},
-	"encrypted_credentials.envelope_version":    {},
-	"encrypted_credentials.schema_version":      {},
-	"encrypted_credentials.nonce":               {},
-	"encrypted_credentials.ciphertext":          {},
-	"encrypted_credentials.source_digest":       {},
-	"encrypted_credentials.account_fingerprint": {},
-	"encrypted_credentials.plan":                {},
-	"encrypted_credentials.status":              {},
-	"encrypted_credentials.generation":          {},
-	"encrypted_credentials.created_at":          {},
-	"encrypted_credentials.updated_at":          {},
-	"usage_records.input_tokens":                {},
-	"usage_records.output_tokens":               {},
-	"usage_records.cache_read_tokens":           {},
-	"usage_records.cache_write_tokens":          {},
-	"usage_records.reasoning_tokens":            {},
-	"request_log.cache_read_tokens":             {},
-	"request_log.cache_write_tokens":            {},
+	"encrypted_credentials.subscription":            {},
+	"encrypted_credentials.envelope_version":        {},
+	"encrypted_credentials.schema_version":          {},
+	"encrypted_credentials.nonce":                   {},
+	"encrypted_credentials.ciphertext":              {},
+	"encrypted_credentials.source_digest":           {},
+	"encrypted_credentials.account_fingerprint":     {},
+	"encrypted_credentials.plan":                    {},
+	"encrypted_credentials.status":                  {},
+	"encrypted_credentials.generation":              {},
+	"encrypted_credentials.created_at":              {},
+	"encrypted_credentials.updated_at":              {},
+	"usage_records.input_tokens":                    {},
+	"usage_records.output_tokens":                   {},
+	"usage_records.cache_read_tokens":               {},
+	"usage_records.cache_write_tokens":              {},
+	"usage_records.reasoning_tokens":                {},
+	"request_log.cache_read_tokens":                 {},
+	"request_log.cache_write_tokens":                {},
+	"subscription_model_catalog.max_input_tokens":   {},
+	"subscription_model_catalog.max_output_tokens":  {},
+	"subscription_model_catalog.max_context_tokens": {},
 }
 
 func forbiddenApplicationColumn(column string) bool {
