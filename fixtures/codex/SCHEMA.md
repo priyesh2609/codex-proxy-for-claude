@@ -29,7 +29,15 @@ The HTTP fixtures contain:
   name (empty when omitted); `data` is the joined data lines; `raw` retains frame
   line endings, field order, and comments after redaction. Comment-only heartbeat
   frames are ignored. `[DONE]` is accepted only after a terminal response.
-- `completion`: the completed Responses response, including output and usage.
+- `completion`: the observed completed Responses response, including output
+  and usage when supplied. Missing or empty output is not filled in here.
+- `completed_output_json`: the replay output array **JSON encoded as a string**,
+  preserving item bytes except redaction. Completed `response.output_item.done`
+  items supply this array when present; a nonempty terminal output must match
+  them structurally and in order. Otherwise the terminal array supplies it.
+- `completed_output_source`: `output_item_done`,
+  `output_item_done_and_terminal`, `terminal`, or `absent`. The last means neither
+  source provided items or a terminal array; the replay array is then `[]`.
 - `usage`: the upstream usage object unchanged in shape, including nested cached
   token details. Missing usage is omitted; zero cache hits stay zero.
 - `nonempty_encrypted_continuity_observed`: whether that response's SSE contained
@@ -52,7 +60,15 @@ the controller and must not expose the source identifiers.
 
 The helper replays the completed turn-one output, including real encrypted
 reasoning held only in memory, between the initial input and supplied follow-up
-items. The follow-up file is a nonempty JSON input array; a tool result may use
+items. Unindexed done items retain arrival order; fully indexed items require
+unique nonnegative contiguous indexes and replay in index order. Mixed streams
+are accepted only if every supplied index agrees with its arrival position.
+Duplicate indexes, gaps, malformed items, and terminal conflicts fail closed
+before turn two. Structural comparison ignores JSON object-key order and string
+escaping but treats different numeric lexical forms as a conflict, avoiding
+rounding of large numbers. An explicit null terminal output is malformed, not
+equivalent to an omitted or empty array. The follow-up file is a nonempty JSON
+input array; a tool result may use
 `"call_id":"${CALL_ID}"`, which requires exactly one completed function call.
 Only the request's top-level `input` value is replaced for turn two, retaining
 the other bytes and the same reasoning effort/session. No token is accepted in

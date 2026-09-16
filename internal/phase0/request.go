@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 )
 
 // BuildSecondTurn replaces only input; every other byte of the supplied request survives.
@@ -28,23 +29,25 @@ func BuildSecondTurn(first []byte, output json.RawMessage, followup []byte) ([]b
 	}
 	var calls []string
 	for _, item := range completed {
-		var call struct {
-			Type   string `json:"type"`
-			CallID string `json:"call_id"`
-			Name   string `json:"name"`
+		var shape struct {
+			Type string `json:"type"`
 		}
-		if json.Unmarshal(item, &call) != nil {
+		if json.Unmarshal(item, &shape) != nil {
 			return nil, errors.New("invalid output item")
 		}
-		if call.Type == "function_call" {
-			if call.CallID == "" || call.Name == "" {
-				return nil, errors.New("completed function call requires name and call ID")
+		if shape.Type == "function_call" {
+			var call struct {
+				CallID string `json:"call_id"`
+				Name   string `json:"name"`
+			}
+			if json.Unmarshal(item, &call) != nil || call.CallID == "" || call.Name == "" {
+				return nil, errors.New("malformed completed function call")
 			}
 			calls = append(calls, call.CallID)
 		}
 	}
 	if len(calls) > 1 {
-		return nil, errors.New("tool follow-up requires exactly one completed function call")
+		return nil, fmt.Errorf("tool follow-up requires exactly one completed function call; count=%d", len(calls))
 	}
 	results := 0
 	for i, item := range follow {
@@ -59,7 +62,10 @@ func BuildSecondTurn(first []byte, output json.RawMessage, followup []byte) ([]b
 			continue
 		}
 		results++
-		if len(calls) != 1 || results != 1 || tool.CallID == "" || (tool.CallID != "${CALL_ID}" && tool.CallID != calls[0]) {
+		if len(calls) != 1 {
+			return nil, fmt.Errorf("tool follow-up requires exactly one completed function call; count=%d", len(calls))
+		}
+		if results != 1 || tool.CallID == "" || (tool.CallID != "${CALL_ID}" && tool.CallID != calls[0]) {
 			return nil, errors.New("tool result must uniquely match the completed function call")
 		}
 		if tool.CallID == "${CALL_ID}" {

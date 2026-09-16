@@ -16,7 +16,7 @@ func (result *Result) redact(r *Redactor) error {
 	for _, f := range fixtures {
 		discoverHeaders(r, f.Request.Headers)
 		discoverHeaders(r, f.ResponseHeaders)
-		for _, b := range []string{f.Request.BodyJSON, f.BodyJSON} {
+		for _, b := range []string{f.Request.BodyJSON, f.BodyJSON, f.CompletedOutputJSON} {
 			if b != "" {
 				if err := r.DiscoverJSON([]byte(b)); err != nil {
 					return err
@@ -42,7 +42,7 @@ func (result *Result) redact(r *Redactor) error {
 				}
 			}
 		}
-		for _, p := range []*string{&f.Request.BodyJSON, &f.BodyJSON} {
+		for _, p := range []*string{&f.Request.BodyJSON, &f.BodyJSON, &f.CompletedOutputJSON} {
 			if *p != "" {
 				b, err := r.JSON([]byte(*p))
 				if err != nil {

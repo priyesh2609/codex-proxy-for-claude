@@ -43,6 +43,8 @@ type Fixture struct {
 	SSE                         []Frame           `json:"sse,omitempty"`
 	Usage                       json.RawMessage   `json:"usage,omitempty"`
 	Completion                  json.RawMessage   `json:"completion,omitempty"`
+	CompletedOutputJSON         string            `json:"completed_output_json,omitempty"`
+	CompletedOutputSource       string            `json:"completed_output_source,omitempty"`
 	NonemptyEncryptedContinuity bool              `json:"nonempty_encrypted_continuity_observed"`
 }
 type Result struct {
@@ -181,13 +183,7 @@ func Capture(ctx context.Context, o Options) (*Result, error) {
 		}
 		result.Turns = append(result.Turns, fixture)
 		if turn == 0 {
-			var response struct {
-				Output json.RawMessage `json:"output"`
-			}
-			if json.Unmarshal(fixture.Completion, &response) != nil {
-				return nil, errors.New("invalid completed response")
-			}
-			body, err = BuildSecondTurn(o.Request, response.Output, o.Followup)
+			body, err = BuildSecondTurn(o.Request, []byte(fixture.CompletedOutputJSON), o.Followup)
 			if err != nil {
 				return nil, err
 			}
@@ -269,7 +265,11 @@ func captureRequest(ctx context.Context, client *http.Client, o Options, r *Reda
 	if err != nil {
 		return fixture, invalidResponseStream(response, prefix.body, err)
 	}
+	var output completedOutput
 	for _, frame := range fixture.SSE {
+		if ctx.Err() != nil {
+			return fixture, ctx.Err()
+		}
 		if frame.Data == "[DONE]" {
 			continue
 		}
@@ -286,21 +286,32 @@ func captureRequest(ctx context.Context, client *http.Client, o Options, r *Reda
 			}
 		}
 		var event struct {
-			Type     string          `json:"type"`
-			Response json.RawMessage `json:"response"`
+			Type        string          `json:"type"`
+			Response    json.RawMessage `json:"response"`
+			Item        json.RawMessage `json:"item"`
+			OutputIndex json.RawMessage `json:"output_index"`
 		}
 		_ = json.Unmarshal([]byte(frame.Data), &event)
 		if event.Type == "response.failed" || event.Type == "response.incomplete" {
 			return fixture, errors.New("Responses did not complete successfully")
 		}
+		if event.Type == "response.output_item.done" {
+			if err := output.add(event.Item, event.OutputIndex, o.Limits.Events); err != nil {
+				return fixture, err
+			}
+		}
 		if event.Type == "response.completed" {
 			var completed struct {
-				Status string            `json:"status"`
-				Output []json.RawMessage `json:"output"`
-				Usage  json.RawMessage   `json:"usage"`
+				Status string          `json:"status"`
+				Output json.RawMessage `json:"output"`
+				Usage  json.RawMessage `json:"usage"`
 			}
-			if json.Unmarshal(event.Response, &completed) != nil || completed.Status != "completed" || completed.Output == nil {
+			if json.Unmarshal(event.Response, &completed) != nil || completed.Status != "completed" {
 				return fixture, errors.New("malformed completed response")
+			}
+			fixture.CompletedOutputJSON, fixture.CompletedOutputSource, err = output.finish(completed.Output)
+			if err != nil {
+				return fixture, err
 			}
 			fixture.Completion = event.Response
 			fixture.Usage = completed.Usage
