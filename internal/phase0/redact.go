@@ -28,7 +28,7 @@ func (r *Redactor) Add(value, placeholder string) {
 func secretClass(key string) string {
 	k := strings.ToLower(strings.NewReplacer("-", "", "_", "", ".", "").Replace(key))
 	switch {
-	case strings.Contains(k, "encryptedcontent"):
+	case strings.Contains(k, "encryptedcontent") || k == "xcodexturnstate":
 		return "[REDACTED_ENCRYPTED_CONTENT]"
 	case k == "sessionid" || k == "threadid" || k == "promptcachekey":
 		return "[REDACTED_SESSION_ID]"

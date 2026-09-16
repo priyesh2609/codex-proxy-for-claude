@@ -83,3 +83,18 @@ func TestRedactionPreservesEmptyNullAndStructuralTypes(t *testing.T) {
 		t.Fatalf("fabricated continuity or altered structure: %s", got)
 	}
 }
+
+func TestRedactorTreatsCodexTurnStateAsEncryptedContinuity(t *testing.T) {
+	r := NewRedactor(nil)
+	raw := []byte(`{"x-codex-turn-state":"opaque-live-state","other":"safe"}`)
+	redacted, err := r.JSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(redacted), "opaque-live-state") {
+		t.Fatal("turn state leaked")
+	}
+	if !strings.Contains(string(redacted), `"x-codex-turn-state":"[REDACTED_ENCRYPTED_CONTENT]"`) {
+		t.Fatalf("turn state placeholder missing: %s", redacted)
+	}
+}
