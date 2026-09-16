@@ -80,6 +80,7 @@ func (t *AliasTarget) UnmarshalYAML(node *yaml.Node) error {
 		return errors.New("alias target must be a string or mapping")
 	}
 	seenTarget := false
+	seenWeight := false
 	for i := 0; i < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
 		switch key {
@@ -92,12 +93,16 @@ func (t *AliasTarget) UnmarshalYAML(node *yaml.Node) error {
 			if err := value.Decode(&t.Weight); err != nil {
 				return fmt.Errorf("alias weight: %w", err)
 			}
+			seenWeight = true
 		default:
 			return fmt.Errorf("field %q not found in alias target", key)
 		}
 	}
 	if !seenTarget || t.Target == "" {
 		return errors.New("alias target mapping requires target")
+	}
+	if !seenWeight {
+		return errors.New("alias target mapping requires weight")
 	}
 	return nil
 }
@@ -232,6 +237,15 @@ func (cfg Config) validate() error {
 	}
 	if cfg.Settings.MaxRequestBody <= 0 {
 		return errors.New("settings.max_request_body must be positive")
+	}
+	if cfg.Settings.RateLimits.GlobalConcurrency < 0 {
+		return errors.New("settings.rate_limits.global_concurrency must be non-negative")
+	}
+	if cfg.Settings.RateLimits.GlobalRPM < 0 {
+		return errors.New("settings.rate_limits.global_rpm must be non-negative")
+	}
+	if cfg.Settings.Budget.Action != "block" && cfg.Settings.Budget.Action != "warn" {
+		return errors.New("settings.budget.action must be block or warn")
 	}
 	for name, value := range map[string]string{
 		"keepalive_interval": cfg.Settings.KeepaliveInterval,

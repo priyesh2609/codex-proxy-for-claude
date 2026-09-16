@@ -64,6 +64,28 @@ settings:
 	}
 }
 
+func TestLoadRequiresWeightForMappingAliasTarget(t *testing.T) {
+	path := writeConfig(t, `
+subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+aliases:
+  gpt-pro:
+    targets:
+      - target: "pro:gpt-5.5"
+denylist: []
+settings: {}
+`)
+
+	_, err := config.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "weight") {
+		t.Fatalf("Load error = %v, want missing mapping weight error", err)
+	}
+}
+
 func TestLoadRejectsUnknownAndDiscardedKeys(t *testing.T) {
 	cases := map[string]string{
 		"root subscription_aliases": `subscriptions: []
@@ -126,6 +148,65 @@ settings: {}
 	_, err := config.Load(path)
 	if err == nil || !strings.Contains(err.Error(), "anthropic") {
 		t.Fatalf("Load error = %v, want rejected non-Anthropic surface", err)
+	}
+}
+
+func TestLoadRejectsInvalidRateLimitsAndBudgetAction(t *testing.T) {
+	cases := map[string]struct {
+		settings string
+		want     string
+	}{
+		"negative global concurrency": {
+			settings: "rate_limits: { global_concurrency: -1, global_rpm: 0 }",
+			want:     "rate_limits.global_concurrency",
+		},
+		"negative global rpm": {
+			settings: "rate_limits: { global_concurrency: 0, global_rpm: -1 }",
+			want:     "rate_limits.global_rpm",
+		},
+		"misspelled global concurrent": {
+			settings: "rate_limits: { global_concurrent: -1 }",
+			want:     "global_concurrent",
+		},
+		"discarded global tpm": {
+			settings: "rate_limits: { global_tpm: -1 }",
+			want:     "global_tpm",
+		},
+		"unsupported budget action": {
+			settings: "budget: { action: throttle }",
+			want:     "budget.action",
+		},
+	}
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, `
+subscriptions: []
+aliases: {}
+denylist: []
+settings:
+  `+test.settings+"\n")
+			_, err := config.Load(path)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Load error = %v, want error containing %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestLoadAcceptsSupportedBudgetActions(t *testing.T) {
+	for _, action := range []string{"block", "warn"} {
+		t.Run(action, func(t *testing.T) {
+			path := writeConfig(t, `
+subscriptions: []
+aliases: {}
+denylist: []
+settings:
+  budget: { action: `+action+` }
+`)
+			if _, err := config.Load(path); err != nil {
+				t.Fatalf("Load budget action %q: %v", action, err)
+			}
+		})
 	}
 }
 
