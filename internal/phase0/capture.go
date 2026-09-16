@@ -261,12 +261,13 @@ func captureRequest(ctx context.Context, client *http.Client, o Options, r *Reda
 		}
 		return fixture, nil
 	}
-	if diagnosticMediaType(response.Header.Get("Content-Type")) != "text/event-stream" {
-		return fixture, unexpectedResponse(ctx, response, o.Limits.BodyBytes, true)
-	}
-	fixture.SSE, err = CaptureSSE(ctx, response.Body, o.Limits)
+	// Codex consumes successful Responses bodies as SSE without a media-type
+	// gate. The strict parser and completed response, not an optional header,
+	// establish the transport contract. Retain only a bounded diagnostic prefix.
+	var prefix diagnosticPrefix
+	fixture.SSE, err = CaptureSSE(ctx, io.TeeReader(response.Body, &prefix), o.Limits)
 	if err != nil {
-		return fixture, err
+		return fixture, invalidResponseStream(response, prefix.body, err)
 	}
 	for _, frame := range fixture.SSE {
 		if frame.Data == "[DONE]" {

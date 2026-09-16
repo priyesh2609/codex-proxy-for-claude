@@ -3,6 +3,7 @@ package phase0
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -136,5 +137,88 @@ func TestSSEMediaTypeParametersRemainSupported(t *testing.T) {
 	defer server.Close()
 	if _, err := Capture(context.Background(), testOptions(server)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestResponsesParsesStrictSSERegardlessOfMediaType(t *testing.T) {
+	for _, media := range []string{"", "application/octet-stream", "application/json"} {
+		t.Run(media, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" {
+					io.WriteString(w, `{"models":[]}`)
+					return
+				}
+				posts.Add(1)
+				if media == "" {
+					w.Header()["Content-Type"] = nil
+				} else {
+					w.Header().Set("Content-Type", media)
+				}
+				// Larger than the diagnostic prefix limit: parser must own the stream,
+				// and diagnostic capture must neither pre-read nor truncate it.
+				delta, _ := json.Marshal(map[string]string{"type": "response.output_text.delta", "delta": strings.Repeat("x", 70<<10)})
+				io.WriteString(w, "data: "+string(delta)+"\n\n"+toolSSE)
+			}))
+			defer server.Close()
+			result, err := Capture(context.Background(), testOptions(server))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if posts.Load() != 2 || len(result.Turns) != 2 {
+				t.Fatal("SSE trace not completed")
+			}
+			for _, turn := range result.Turns {
+				actual, present := turn.ResponseHeaders["content-type"]
+				if media == "" && present || media != "" && actual != media {
+					t.Fatal("actual response media type was fabricated or lost")
+				}
+				if len(turn.SSE) != 2 {
+					t.Fatal("diagnostic capture consumed SSE bytes")
+				}
+			}
+		})
+	}
+}
+
+func TestResponsesRejectsNonSSEWithoutMediaTypeBeforeSecondPOST(t *testing.T) {
+	for _, body := range []string{`{"status":"completed","output":[]}`, `<html>synthetic-secret</html>`, `synthetic-garbage`, "data: {\"type\":\"response.created\"}\n\n"} {
+		t.Run(body, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" {
+					io.WriteString(w, `{"models":[]}`)
+					return
+				}
+				posts.Add(1)
+				w.Header()["Content-Type"] = nil
+				io.WriteString(w, body)
+			}))
+			defer server.Close()
+			result, err := Capture(context.Background(), testOptions(server))
+			if err == nil || result != nil || posts.Load() != 1 {
+				t.Fatal("invalid stream reached second POST")
+			}
+			if !strings.Contains(err.Error(), "diagnostic_scope=prefix") || !strings.Contains(err.Error(), "media_type=missing") {
+				t.Fatal("safe parser diagnostic missing")
+			}
+			if strings.Contains(err.Error(), "synthetic") {
+				t.Fatal("parse failure leaked a value")
+			}
+		})
+	}
+}
+
+func TestDiagnosticPrefixIsBoundedWithoutShortWrites(t *testing.T) {
+	var prefix diagnosticPrefix
+	chunk := bytes.Repeat([]byte("x"), 1024)
+	for range 256 {
+		n, err := prefix.Write(chunk)
+		if err != nil || n != len(chunk) {
+			t.Fatal("diagnostic capture truncated parser input")
+		}
+	}
+	if len(prefix.body) != 64<<10 {
+		t.Fatal("diagnostic prefix storage is not capped")
 	}
 }

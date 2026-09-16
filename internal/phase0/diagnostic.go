@@ -59,6 +59,26 @@ func unexpectedResponse(ctx context.Context, response *http.Response, limit int,
 	if err != nil {
 		return fmt.Errorf("%s; diagnostic=%w", prefix, err)
 	}
+	return fmt.Errorf("%s; %s", prefix, diagnosticShape(body))
+}
+
+// diagnosticPrefix never consumes the response itself: TeeReader records only
+// bytes already requested by the strict SSE parser, retaining at most 64 KiB.
+type diagnosticPrefix struct{ body []byte }
+
+func (p *diagnosticPrefix) Write(b []byte) (int, error) {
+	remaining := (64 << 10) - len(p.body)
+	if remaining > 0 {
+		p.body = append(p.body, b[:min(len(b), remaining)]...)
+	}
+	return len(b), nil
+}
+
+func invalidResponseStream(response *http.Response, prefix []byte, cause error) error {
+	return fmt.Errorf("HTTP status %d: invalid Responses SSE; media_type=%s; diagnostic_scope=prefix; %s; stream_error=%w", response.StatusCode, diagnosticMediaType(response.Header.Get("Content-Type")), diagnosticShape(prefix), cause)
+}
+
+func diagnosticShape(body []byte) string {
 	kind := "non_json"
 	fields := []string{}
 	if _, _, err := walkJSON(body); err == nil {
@@ -79,5 +99,5 @@ func unexpectedResponse(ctx context.Context, response *http.Response, limit int,
 	if len(fields) > 0 {
 		fieldList = strings.Join(fields, ",")
 	}
-	return fmt.Errorf("%s; json_kind=%s; fields=%s", prefix, kind, fieldList)
+	return fmt.Sprintf("json_kind=%s; fields=%s", kind, fieldList)
 }

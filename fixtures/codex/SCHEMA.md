@@ -79,12 +79,18 @@ paths, decoded body strings, or headers before output or network activity.
 Every tool result must link uniquely to the one completed function call;
 literal IDs and JSON-escaped IDs receive the same validation as placeholders.
 
-Unexpected HTTP statuses and non-SSE Responses replies produce classification
-diagnostics only: HTTP status, an allowlisted normalized media type, JSON root
-kind, and allowlisted top-level field names with type labels. No body values,
-arbitrary field names, header parameters, error messages/codes, or identifiers
-are emitted. Diagnostic bodies are bounded to the smaller of the response limit
-and 64 KiB and remain under the capture deadline. Non-SSE success responses are
-rejected; a JSON object is never substituted for an observed SSE trace.
+Successful Responses bodies always pass through the strict bounded SSE parser,
+regardless of Content-Type. The response header map preserves missing or generic
+media types exactly as observed. A valid completed SSE event is still required;
+a JSON response object is never substituted for the stream.
+
+HTTP errors and SSE parse failures produce classification diagnostics only:
+HTTP status, an allowlisted normalized media type, JSON root kind, and allowed
+top-level field names with type labels. No body values, arbitrary field names,
+header parameters, error messages/codes, or identifiers are emitted. HTTP error
+bodies are bounded to the smaller of the response limit and 64 KiB. SSE errors
+classify only a prefix captured during the parser's own reads, capped at 64 KiB
+and labeled `diagnostic_scope=prefix`. No diagnostic pre-read occurs; the
+original body/frame/line/event limits and capture cancellation still apply.
 The required endpoint URLs and ordered input files must be based on the
 controller's observed contract, not on assumptions built into this command.
