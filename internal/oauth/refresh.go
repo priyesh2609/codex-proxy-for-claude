@@ -19,8 +19,9 @@ const (
 )
 
 var (
-	ErrPermanentRefresh = errors.New("OAuth refresh permanently rejected")
-	ErrTransientRefresh = errors.New("OAuth refresh temporarily unavailable")
+	ErrPermanentRefresh     = errors.New("OAuth refresh permanently rejected")
+	ErrTransientRefresh     = errors.New("OAuth refresh temporarily unavailable")
+	ErrAuthStatePersistence = errors.New("persist authentication state")
 )
 
 type Refresher struct {
@@ -33,8 +34,9 @@ type Refresher struct {
 }
 
 type refreshCall struct {
-	done chan struct{}
-	err  error
+	done           chan struct{}
+	err            error
+	leaderCanceled bool
 }
 
 func New(manager *credentials.Manager, client *http.Client, endpoint string) *Refresher {
@@ -53,16 +55,25 @@ func New(manager *credentials.Manager, client *http.Client, endpoint string) *Re
 }
 
 func (r *Refresher) Refresh(ctx context.Context, subscription credentials.Subscription) (*credentials.Credential, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	r.mu.Lock()
-	if call := r.inflight[subscription]; call != nil {
-		r.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-call.done:
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		call := r.inflight[subscription]
+		if call == nil {
+			call = &refreshCall{done: make(chan struct{})}
+			r.inflight[subscription] = call
+			r.mu.Unlock()
+
+			call.err = r.refreshOnce(ctx, subscription)
+			if call.err != nil && ctx.Err() != nil && errors.Is(call.err, ctx.Err()) {
+				call.leaderCanceled = true
+			}
+			r.mu.Lock()
+			delete(r.inflight, subscription)
+			close(call.done)
+			r.mu.Unlock()
 			if call.err != nil {
 				return nil, call.err
 			}
@@ -71,23 +82,23 @@ func (r *Refresher) Refresh(ctx context.Context, subscription credentials.Subscr
 			}
 			return r.credentials.Snapshot(ctx, subscription)
 		}
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			if call.err != nil {
+				if call.leaderCanceled {
+					continue
+				}
+				return nil, call.err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return r.credentials.Snapshot(ctx, subscription)
+		}
 	}
-	call := &refreshCall{done: make(chan struct{})}
-	r.inflight[subscription] = call
-	r.mu.Unlock()
-
-	call.err = r.refreshOnce(ctx, subscription)
-	r.mu.Lock()
-	delete(r.inflight, subscription)
-	close(call.done)
-	r.mu.Unlock()
-	if call.err != nil {
-		return nil, call.err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return r.credentials.Snapshot(ctx, subscription)
 }
 
 func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Subscription) error {
@@ -133,26 +144,50 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 	defer zero(responseBody)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if permanentResponse(response.StatusCode, responseBody) {
-			_ = r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription)
+			if err := r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription); err != nil {
+				return errors.Join(ErrPermanentRefresh, ErrAuthStatePersistence)
+			}
 			return ErrPermanentRefresh
 		}
 		return ErrTransientRefresh
 	}
-	var payload struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
+	var payload refreshResponse
+	if err := json.Unmarshal(responseBody, &payload); err != nil {
+		return ErrTransientRefresh
 	}
-	if err := json.Unmarshal(responseBody, &payload); err != nil || payload.AccessToken == "" || payload.RefreshToken == "" || payload.IDToken == "" {
+	if !payload.AccessToken.present && !payload.RefreshToken.present && !payload.IDToken.present {
+		return ErrTransientRefresh
+	}
+	access := append([]byte(nil), current.AccessToken...)
+	refresh := append([]byte(nil), current.RefreshToken...)
+	id := append([]byte(nil), current.IDToken...)
+	defer func() {
+		zero(access)
+		zero(refresh)
+		zero(id)
+	}()
+	if payload.AccessToken.present {
+		zero(access)
+		access = []byte(payload.AccessToken.value)
+	}
+	if payload.RefreshToken.present {
+		zero(refresh)
+		refresh = []byte(payload.RefreshToken.value)
+	}
+	if payload.IDToken.present {
+		zero(id)
+		id = []byte(payload.IDToken.value)
+	}
+	if len(access) == 0 || len(refresh) == 0 || len(id) == 0 {
 		return ErrTransientRefresh
 	}
 	updated, err := r.credentials.UpdateTokens(
 		context.WithoutCancel(ctx),
 		subscription,
 		current.Generation,
-		[]byte(payload.AccessToken),
-		[]byte(payload.RefreshToken),
-		[]byte(payload.IDToken),
+		access,
+		refresh,
+		id,
 	)
 	if err != nil {
 		return err
@@ -161,21 +196,59 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 	return nil
 }
 
-func permanentResponse(status int, body []byte) bool {
-	if status == http.StatusUnauthorized {
-		return true
+type refreshResponse struct {
+	AccessToken  optionalToken `json:"access_token"`
+	RefreshToken optionalToken `json:"refresh_token"`
+	IDToken      optionalToken `json:"id_token"`
+}
+
+type optionalToken struct {
+	present bool
+	value   string
+}
+
+func (token *optionalToken) UnmarshalJSON(data []byte) error {
+	token.present = true
+	if err := json.Unmarshal(data, &token.value); err != nil || token.value == "" {
+		return errors.New("invalid OAuth token field")
 	}
-	if status != http.StatusBadRequest {
+	return nil
+}
+
+func permanentResponse(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnauthorized {
 		return false
 	}
-	normalized := bytes.ToLower(body)
-	defer zero(normalized)
-	for _, marker := range [][]byte{[]byte("invalid_grant"), []byte("expired"), []byte("reused"), []byte("revoked")} {
-		if bytes.Contains(normalized, marker) {
-			return true
-		}
+	var envelope struct {
+		Code  string          `json:"code"`
+		Error json.RawMessage `json:"error"`
 	}
-	return false
+	if json.Unmarshal(body, &envelope) != nil {
+		return false
+	}
+	if permanentCode(envelope.Code) {
+		return true
+	}
+	if len(envelope.Error) == 0 {
+		return false
+	}
+	var errorCode string
+	if json.Unmarshal(envelope.Error, &errorCode) == nil {
+		return permanentCode(errorCode)
+	}
+	var nested struct {
+		Code string `json:"code"`
+	}
+	return json.Unmarshal(envelope.Error, &nested) == nil && permanentCode(nested.Code)
+}
+
+func permanentCode(code string) bool {
+	switch code {
+	case "invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated":
+		return true
+	default:
+		return false
+	}
 }
 
 type SendFunc func(context.Context, *credentials.Credential) (*http.Response, error)
@@ -210,7 +283,10 @@ func (r *Refresher) Do(ctx context.Context, subscription credentials.Subscriptio
 		return response, err
 	}
 	if response != nil && response.StatusCode == http.StatusUnauthorized {
-		_ = r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription)
+		if err := r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription); err != nil {
+			discardAndClose(response.Body)
+			return nil, ErrAuthStatePersistence
+		}
 	}
 	return response, nil
 }

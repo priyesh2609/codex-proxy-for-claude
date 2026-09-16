@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -54,6 +56,35 @@ func TestCredentialSchemaHasEnvelopeOnlyAndNoForbiddenApplicationColumns(t *test
 		}
 	}
 
+	for _, violation := range forbiddenApplicationColumns(t, database) {
+		t.Errorf("application schema contains forbidden column %q", violation)
+	}
+}
+
+func TestForbiddenApplicationColumnScanRejectsEmbeddedSecretNames(t *testing.T) {
+	for _, column := range []string{"oauth_refresh_token", "client_secret_value", "raw_request_body"} {
+		t.Run(column, func(t *testing.T) {
+			database, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = database.Close() })
+
+			if _, err := database.ExecContext(context.Background(), fmt.Sprintf("CREATE TABLE unsafe_schema (%s TEXT)", column)); err != nil {
+				t.Fatal(err)
+			}
+
+			violations := forbiddenApplicationColumns(t, database)
+			want := "unsafe_schema." + column
+			if !containsString(violations, want) {
+				t.Fatalf("forbidden columns = %v, want %q", violations, want)
+			}
+		})
+	}
+}
+
+func forbiddenApplicationColumns(t *testing.T, database *store.Store) []string {
+	t.Helper()
 	rows, err := database.QueryContext(context.Background(), `
 SELECT name FROM sqlite_master
 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'
@@ -74,19 +105,68 @@ ORDER BY name`)
 		t.Fatal(err)
 	}
 
+	var violations []string
 	for _, table := range tables {
 		for column := range tableColumns(t, database, table) {
-			normalized := strings.ToLower(column)
-			for _, forbidden := range []string{
-				"access_token", "refresh_token", "id_token", "account_id", "authorization",
-				"bearer", "plaintext", "secret", "raw_body", "request_body", "response_body",
-			} {
-				if normalized == forbidden {
-					t.Errorf("application table %q contains forbidden column %q", table, column)
-				}
+			qualified := strings.ToLower(table + "." + column)
+			if _, approved := approvedApplicationSchemaColumns[qualified]; approved {
+				continue
+			}
+			if forbiddenApplicationColumn(column) {
+				violations = append(violations, table+"."+column)
 			}
 		}
 	}
+	sort.Strings(violations)
+	return violations
+}
+
+// The encrypted credential table contains only authenticated-encryption
+// envelope fields and non-secret metadata. Token counters are aggregate usage,
+// not bearer credentials. Keep this allowlist exact so similarly named future
+// columns still fail the scan.
+var approvedApplicationSchemaColumns = map[string]struct{}{
+	"encrypted_credentials.subscription":        {},
+	"encrypted_credentials.envelope_version":    {},
+	"encrypted_credentials.schema_version":      {},
+	"encrypted_credentials.nonce":               {},
+	"encrypted_credentials.ciphertext":          {},
+	"encrypted_credentials.source_digest":       {},
+	"encrypted_credentials.account_fingerprint": {},
+	"encrypted_credentials.plan":                {},
+	"encrypted_credentials.status":              {},
+	"encrypted_credentials.generation":          {},
+	"encrypted_credentials.created_at":          {},
+	"encrypted_credentials.updated_at":          {},
+	"usage_records.input_tokens":                {},
+	"usage_records.output_tokens":               {},
+	"usage_records.cache_read_tokens":           {},
+	"usage_records.cache_write_tokens":          {},
+	"usage_records.reasoning_tokens":            {},
+	"request_log.cache_read_tokens":             {},
+	"request_log.cache_write_tokens":            {},
+}
+
+func forbiddenApplicationColumn(column string) bool {
+	normalized := strings.ToLower(column)
+	for _, forbidden := range []string{
+		"token", "secret", "body", "authorization", "bearer", "plaintext",
+		"encrypted_content", "thinking_signature", "account_id", "workspace_id",
+	} {
+		if strings.Contains(normalized, forbidden) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestOpenAppliesSQLiteSafetyPragmasAndIsIdempotent(t *testing.T) {

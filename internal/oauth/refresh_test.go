@@ -73,6 +73,85 @@ func TestRefreshPostsExactContractAndPersistsRotation(t *testing.T) {
 	}
 }
 
+func TestRefreshPreservesOmittedIDToken(t *testing.T) {
+	manager, _, before := credentialManager(t, credentials.Pro)
+	defer before.Destroy()
+	rotatedAccess := token(t)
+	rotatedRefresh := token(t)
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, map[string]string{
+			"access_token": rotatedAccess, "refresh_token": rotatedRefresh,
+		}), nil
+	})}
+	after, err := New(manager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Destroy()
+	if !bytes.Equal(after.AccessToken, []byte(rotatedAccess)) ||
+		!bytes.Equal(after.RefreshToken, []byte(rotatedRefresh)) ||
+		!bytes.Equal(after.IDToken, before.IDToken) {
+		t.Fatal("omitted ID token was not preserved while returned tokens rotated")
+	}
+}
+
+func TestRefreshPreservesOmittedRefreshToken(t *testing.T) {
+	manager, _, before := credentialManager(t, credentials.Pro)
+	defer before.Destroy()
+	rotatedAccess := token(t)
+	rotatedID := token(t)
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, map[string]string{
+			"access_token": rotatedAccess, "id_token": rotatedID,
+		}), nil
+	})}
+	after, err := New(manager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Destroy()
+	if !bytes.Equal(after.AccessToken, []byte(rotatedAccess)) ||
+		!bytes.Equal(after.RefreshToken, before.RefreshToken) ||
+		!bytes.Equal(after.IDToken, []byte(rotatedID)) {
+		t.Fatal("omitted refresh token was not preserved while returned tokens rotated")
+	}
+}
+
+func TestRefreshRejectsExplicitlyEmptyAndFullyEmptyTokenResponses(t *testing.T) {
+	for name, payload := range map[string]map[string]any{
+		"empty access":  {"access_token": ""},
+		"empty refresh": {"refresh_token": ""},
+		"empty id":      {"id_token": ""},
+		"fully empty":   {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager, _, before := credentialManager(t, credentials.Pro)
+			defer before.Destroy()
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return jsonResponse(http.StatusOK, payload), nil
+			})}
+			credential, err := New(manager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+			if credential != nil {
+				credential.Destroy()
+			}
+			if !errors.Is(err, ErrTransientRefresh) {
+				t.Fatalf("invalid success response error = %v, want transient refresh", err)
+			}
+			after, err := manager.Snapshot(context.Background(), credentials.Pro)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer after.Destroy()
+			if after.Generation != before.Generation ||
+				!bytes.Equal(after.AccessToken, before.AccessToken) ||
+				!bytes.Equal(after.RefreshToken, before.RefreshToken) ||
+				!bytes.Equal(after.IDToken, before.IDToken) {
+				t.Fatal("invalid refresh response changed stored credentials")
+			}
+		})
+	}
+}
+
 func TestRefreshSingleflightCollapsesPerSubscriptionWithoutCrossBlocking(t *testing.T) {
 	manager, _, pro := credentialManager(t, credentials.Pro, credentials.Enterprise)
 	defer pro.Destroy()
@@ -142,6 +221,53 @@ func TestRefreshSingleflightCollapsesPerSubscriptionWithoutCrossBlocking(t *test
 	}
 	if proCalls.Load() != 1 || enterpriseCalls.Load() != 1 {
 		t.Fatalf("refresh calls pro=%d enterprise=%d, want one each", proCalls.Load(), enterpriseCalls.Load())
+	}
+}
+
+func TestCanceledSingleflightLeaderDoesNotPoisonLiveWaiter(t *testing.T) {
+	manager, _, initial := credentialManager(t, credentials.Pro)
+	initial.Destroy()
+	var calls atomic.Int32
+	firstStarted := make(chan struct{})
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			close(firstStarted)
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		}
+		return successResponse(t), nil
+	})}
+	refresher := New(manager, client, "https://oauth.test/token")
+	leaderContext, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		credential, err := refresher.Refresh(leaderContext, credentials.Pro)
+		if credential != nil {
+			credential.Destroy()
+		}
+		leaderDone <- err
+	}()
+	<-firstStarted
+
+	waiterContext := &observedContext{Context: context.Background(), doneObserved: make(chan struct{})}
+	waiterDone := make(chan error, 1)
+	go func() {
+		credential, err := refresher.Refresh(waiterContext, credentials.Pro)
+		if credential != nil {
+			credential.Destroy()
+		}
+		waiterDone <- err
+	}()
+	<-waiterContext.doneObserved
+	cancelLeader()
+	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader error = %v, want context cancellation", err)
+	}
+	if err := <-waiterDone; err != nil {
+		t.Fatalf("live waiter inherited leader cancellation: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("OAuth calls = %d, want canceled leader plus one waiter retry", calls.Load())
 	}
 }
 
@@ -236,6 +362,42 @@ func TestRefreshClassifiesPermanentAndTransientFailuresPerSubscription(t *testin
 	}
 }
 
+func TestPermanentResponseUsesExactOAuthErrorCodes(t *testing.T) {
+	for name, test := range map[string]struct {
+		status int
+		body   string
+	}{
+		"error string invalid grant":     {http.StatusBadRequest, `{"error":"invalid_grant"}`},
+		"top level expired code":         {http.StatusBadRequest, `{"code":"refresh_token_expired"}`},
+		"nested reused code":             {http.StatusBadRequest, `{"error":{"code":"refresh_token_reused"}}`},
+		"nested invalidated code on 401": {http.StatusUnauthorized, `{"error":{"code":"refresh_token_invalidated"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !permanentResponse(test.status, []byte(test.body)) {
+				t.Fatal("exact permanent OAuth code was classified as transient")
+			}
+		})
+	}
+
+	for name, test := range map[string]struct {
+		status int
+		body   string
+	}{
+		"substring suffix":      {http.StatusBadRequest, `{"error":"invalid_grant_extension"}`},
+		"description only":      {http.StatusBadRequest, `{"error_description":"refresh_token_expired"}`},
+		"nested message only":   {http.StatusBadRequest, `{"error":{"message":"refresh_token_reused"}}`},
+		"malformed JSON":        {http.StatusBadRequest, `not-json invalid_grant`},
+		"unlisted 401 code":     {http.StatusUnauthorized, `{"error":"temporarily_unavailable"}`},
+		"permanent code on 500": {http.StatusInternalServerError, `{"error":"invalid_grant"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if permanentResponse(test.status, []byte(test.body)) {
+				t.Fatal("non-exact OAuth error was classified as permanent")
+			}
+		})
+	}
+}
+
 func TestDoRetriesOne401OnceAndDoesNotRefreshOtherStatuses(t *testing.T) {
 	manager, _, initial := credentialManager(t, credentials.Pro)
 	initial.Destroy()
@@ -288,20 +450,97 @@ func TestDoSecond401MarksOnlySelectedSubscriptionNeedsReauth(t *testing.T) {
 	})}
 	refresher := New(manager, client, "https://oauth.test/token")
 	var sends atomic.Int32
+	secondBody := &trackingBody{Reader: bytes.NewReader(nil)}
 	response, err := refresher.Do(context.Background(), credentials.Enterprise, func(context.Context, *credentials.Credential) (*http.Response, error) {
-		sends.Add(1)
-		return emptyResponse(http.StatusUnauthorized), nil
+		if sends.Add(1) == 1 {
+			return emptyResponse(http.StatusUnauthorized), nil
+		}
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: secondBody}, nil
 	})
 	if err != nil || response.StatusCode != http.StatusUnauthorized || sends.Load() != 2 {
 		t.Fatalf("second 401 result status=%v sends=%d err=%v", responseStatus(response), sends.Load(), err)
 	}
+	if secondBody.closed.Load() {
+		t.Fatal("returned second-401 response body was closed before its caller owned it")
+	}
 	_ = response.Body.Close()
+	if !secondBody.closed.Load() {
+		t.Fatal("caller could not close returned second-401 response body")
+	}
 	statuses, err := manager.Statuses(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if statuses[0].Status != credentials.StatusOK || statuses[1].Status != credentials.StatusNeedsReauth {
 		t.Fatal("second Enterprise 401 changed the wrong subscription")
+	}
+}
+
+func TestPermanentRefreshPropagatesNeedsReauthPersistenceFailure(t *testing.T) {
+	for name, blockStateWrite := range map[string]func(t *testing.T, database *store.Store) func(){
+		"database closed": func(t *testing.T, database *store.Store) func() {
+			if err := database.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return func() {}
+		},
+		"database locked": holdWriteLock,
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager, database, initial := credentialManager(t, credentials.Pro)
+			initial.Destroy()
+			responseMarker := token(t)
+			var release func()
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				release = blockStateWrite(t, database)
+				return jsonResponse(http.StatusBadRequest, map[string]string{
+					"error": "invalid_grant", "diagnostic": responseMarker,
+				}), nil
+			})}
+			_, err := New(manager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+			if release != nil {
+				release()
+			}
+			if !errors.Is(err, ErrPermanentRefresh) || !errors.Is(err, ErrAuthStatePersistence) {
+				t.Fatalf("permanent state-write error = %v", err)
+			}
+			if bytes.Contains([]byte(err.Error()), []byte(responseMarker)) {
+				t.Fatal("state persistence error disclosed OAuth response data")
+			}
+		})
+	}
+}
+
+func TestSecond401ClosesBodyAndPropagatesNeedsReauthPersistenceFailure(t *testing.T) {
+	manager, database, initial := credentialManager(t, credentials.Pro)
+	initial.Destroy()
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return successResponse(t), nil
+	})}
+	refresher := New(manager, client, "https://oauth.test/token")
+	responseMarker := token(t)
+	secondBody := &trackingBody{Reader: bytes.NewBufferString(responseMarker)}
+	var sends atomic.Int32
+	response, err := refresher.Do(context.Background(), credentials.Pro, func(context.Context, *credentials.Credential) (*http.Response, error) {
+		if sends.Add(1) == 1 {
+			return emptyResponse(http.StatusUnauthorized), nil
+		}
+		if err := database.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: secondBody}, nil
+	})
+	if response != nil {
+		t.Fatal("second-401 response was returned together with a state persistence error")
+	}
+	if !errors.Is(err, ErrAuthStatePersistence) {
+		t.Fatalf("second-401 state-write error = %v", err)
+	}
+	if !secondBody.closed.Load() {
+		t.Fatal("second-401 body was not closed when returning a persistence error")
+	}
+	if bytes.Contains([]byte(err.Error()), []byte(responseMarker)) {
+		t.Fatal("second-401 persistence error disclosed response data")
 	}
 }
 
@@ -371,6 +610,62 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return function(request)
+}
+
+type trackingBody struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+type observedContext struct {
+	context.Context
+	doneObserved chan struct{}
+	once         sync.Once
+}
+
+func (ctx *observedContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.doneObserved) })
+	return ctx.Context.Done()
+}
+
+func (body *trackingBody) Close() error {
+	body.closed.Store(true)
+	return nil
+}
+
+func holdWriteLock(t *testing.T, database *store.Store) func() {
+	t.Helper()
+	database.SetMaxOpenConns(2)
+	locker, err := database.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.ExecContext(context.Background(), "PRAGMA busy_timeout = 10"); err != nil {
+		_ = locker.Close()
+		t.Fatal(err)
+	}
+	worker, err := database.Conn(context.Background())
+	if err != nil {
+		_ = locker.Close()
+		t.Fatal(err)
+	}
+	if _, err := worker.ExecContext(context.Background(), "PRAGMA busy_timeout = 10"); err != nil {
+		_ = worker.Close()
+		_ = locker.Close()
+		t.Fatal(err)
+	}
+	if err := worker.Close(); err != nil {
+		_ = locker.Close()
+		t.Fatal(err)
+	}
+	if _, err := locker.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		_ = locker.Close()
+		t.Fatal(err)
+	}
+	return func() {
+		_, _ = locker.ExecContext(context.Background(), "ROLLBACK")
+		_ = locker.Close()
+	}
 }
 
 func credentialManager(t *testing.T, subscriptions ...credentials.Subscription) (*credentials.Manager, *store.Store, *credentials.Credential) {
@@ -456,5 +751,3 @@ func responseStatus(response *http.Response) int {
 	}
 	return response.StatusCode
 }
-
-var _ sync.Locker
