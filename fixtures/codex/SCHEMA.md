@@ -1,0 +1,71 @@
+# Phase 0 capture schema (version 1)
+
+This is scaffolding for captures produced by `cmd/phase0-capture`. It contains no
+live observations or preconstructed subscription fixtures. A controller reviews
+the generated artifacts before committing them and makes the Phase 0 decision.
+
+Each capture directory contains `model-catalog.http.json`,
+`responses-turn1.http.json`, `responses-turn2.http.json`, and
+`capture-summary.json`. Existing output directories are refused. Files are 0600,
+the final directory is 0700, and the directory is published by one atomic rename
+after every file has been written and synced. Symlink path components are refused.
+Use canonical paths (for example, a symlink such as `/tmp` may be rejected).
+
+The HTTP fixtures contain:
+
+- `schema_version`: `1`.
+- `subscription`: independently selected `pro` or `enterprise`.
+- `captured_at`: UTC timestamp recorded once for that request.
+- `transport`: observed HTTP protocol, such as `HTTP/2.0`.
+- `request.method`, `request.url`, `request.headers`: exact method, URL and
+  lowercase header names; sensitive values have deterministic placeholders.
+- `request.body_json`: **JSON encoded as a string**. Decoding this string gives
+  the exact submitted JSON bytes and field order, except explicit secret
+  replacements. Do not parse/remarshal it when testing wire order or cache
+  prefixes. A JSON object would lose lexical fidelity through serializers.
+- `status` and `response_headers`: observed status and response headers.
+- `body_json`: the exact model-catalog response JSON, represented the same way.
+- `sse`: ordered `{event, data, raw}` frames. `event` is the supplied SSE event
+  name (empty when omitted); `data` is the joined data lines; `raw` retains frame
+  line endings, field order, and comments after redaction. Comment-only heartbeat
+  frames are ignored. `[DONE]` is accepted only after a terminal response.
+- `completion`: the completed Responses response, including output and usage.
+- `usage`: the upstream usage object unchanged in shape, including nested cached
+  token details. Missing usage is omitted; zero cache hits stay zero.
+
+The request and catalog fields provide the evidence for model identifiers,
+context windows, `store`, `include`, reasoning effort/summary, temperature
+presence, `prompt_cache_key`, and `prompt_cache_options`. The helper records
+observations; it does not choose or normalize those contract fields.
+
+Secret replacement applies recursively to access, refresh and ID tokens,
+bearer values, cookies, account/workspace/organization identifiers, session/thread
+identifiers, cache keys, and encrypted reasoning content. Known values are also
+removed from echoed text. JWT-shaped strings are removed. Encrypted reasoning
+uses `[REDACTED_ENCRYPTED_CONTENT]`; session/thread/cache fields use
+`[REDACTED_SESSION_ID]`; other secrets use `[REDACTED]`. Placeholders deliberately
+do not fingerprint identities. Cross-subscription identity comparison belongs to
+the controller and must not expose the source identifiers.
+
+The helper replays the completed turn-one output, including real encrypted
+reasoning held only in memory, between the initial input and supplied follow-up
+items. The follow-up file is a nonempty JSON input array; a tool result may use
+`"call_id":"${CALL_ID}"`, which requires exactly one completed function call.
+Only the request's top-level `input` value is replaced for turn two, retaining
+the other bytes and the same reasoning effort/session. No token is accepted in
+custom headers; Authorization and account identity come only from the auth file.
+
+The summary reports `refresh: "not_attempted/source_immutable"`. Refresh is
+intentionally deferred until credentials have been atomically imported into the
+encrypted credential store; rotating a token here could invalidate the source.
+There are no automatic retries, CLI/SDK subprocesses, API-key fallback, raw
+capture files, tokenizer decisions, or GO/NO-GO conclusions in this helper.
+
+The summary also records `prompt_cache_key_relation`: `absent`, `same_session`,
+`subscription_prefixed_session`, or `other`. This evidence is computed before
+redaction, so identical placeholders cannot falsely imply that an arbitrary
+cache key equaled the session ID on the wire.
+
+Run `mise exec -- go run ./cmd/phase0-capture --help` for the command contract.
+The required endpoint URLs and ordered input files must be based on the
+controller's observed contract, not on assumptions built into this command.
