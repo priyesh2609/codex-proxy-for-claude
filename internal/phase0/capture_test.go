@@ -123,12 +123,16 @@ func TestCaptureStopsOnHTTPFailureAndRedactsDiagnostics(t *testing.T) {
 
 func TestCaptureBoundsBodiesAndCancelsBlockedNetwork(t *testing.T) {
 	t.Run("oversized_catalog", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, strings.Repeat("x", 128)) }))
+		var fetched atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fetched.Store(true)
+			io.WriteString(w, strings.Repeat("x", 4097))
+		}))
 		defer server.Close()
 		o := testOptions(server)
-		o.Limits.BodyBytes = 64
-		if _, err := Capture(context.Background(), o); err == nil {
-			t.Fatal("accepted oversized catalog")
+		o.Limits.BodyBytes = 4096
+		if _, err := Capture(context.Background(), o); err == nil || !strings.Contains(err.Error(), "HTTP body exceeds byte limit") || !fetched.Load() {
+			t.Fatalf("catalog bound was not exercised: fetched=%t error=%v", fetched.Load(), err)
 		}
 	})
 	for _, mode := range []string{"deadline", "cancellation", "SSE_deadline"} {
@@ -244,5 +248,127 @@ func TestCacheKeyRelationshipSurvivesRedaction(t *testing.T) {
 	}
 	if !bytes.Contains(files["capture-summary.json"], []byte(`"prompt_cache_key_relation": "subscription_prefixed_session"`)) {
 		t.Fatal("redaction erased cache-key relationship")
+	}
+}
+
+func TestCaptureRedactsSecretKeysInCatalogAndSSE(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			io.WriteString(w, `{"models":[],"synthetic\u002daccess":"catalog"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, strings.Replace(toolSSE, `"status":"completed"`, `"status":"completed","synthetic-account":"sse"`, 1))
+	}))
+	defer server.Close()
+	result, err := Capture(context.Background(), testOptions(server))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := result.Files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"model-catalog.http.json", "responses-turn1.http.json", "responses-turn2.http.json"} {
+		if bytes.Contains(files[name], []byte("synthetic-account")) || bytes.Contains(files[name], []byte("synthetic"+`\\u002daccess`)) {
+			t.Fatalf("secret key escaped capture: %s", name)
+		}
+	}
+}
+
+func TestCaptureRecordsNonemptyContinuityEvidence(t *testing.T) {
+	for _, value := range []string{`null`, `""`, `"synthetic-continuity"`} {
+		t.Run(value, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" {
+					io.WriteString(w, `{"models":[]}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, strings.ReplaceAll(toolSSE, `"synthetic-continuity"`, value))
+			}))
+			defer server.Close()
+			result, err := Capture(context.Background(), testOptions(server))
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, err := result.Files()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"capture-summary.json", "responses-turn1.http.json", "responses-turn2.http.json"} {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(files[name], &fields); err != nil {
+					t.Fatal(err)
+				}
+				got, ok := fields["nonempty_encrypted_continuity_observed"]
+				want := "false"
+				if value == `"synthetic-continuity"` {
+					want = "true"
+				}
+				if !ok || string(got) != want {
+					t.Fatalf("missing/wrong continuity evidence in %s", name)
+				}
+			}
+		})
+	}
+}
+
+func TestSecondTurnValidatesAllToolResultLinkage(t *testing.T) {
+	output := json.RawMessage(`[{"type":"function_call","name":"lookup","call_id":"call_one","arguments":"{}"}]`)
+	for name, followup := range map[string]string{
+		"missing_result":     `[{"role":"user","content":"continue"}]`,
+		"missing_id":         `[{"type":"function_call_output","output":"done"}]`,
+		"unknown_id":         `[{"type":"function_call_output","call_id":"call_other","output":"done"}]`,
+		"escaped_unknown_id": `[{"type":"function_call_output","call_id":"call_\u006fther","output":"done"}]`,
+		"duplicate_results":  `[{"type":"function_call_output","call_id":"call_one","output":"done"},{"type":"function_call_output","call_id":"${CALL_ID}","output":"again"}]`,
+		"duplicate_field":    `[{"type":"function_call_output","call_id":"wrong","call_id":"call_one","output":"done"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := BuildSecondTurn([]byte(orderedRequest), output, []byte(followup)); err == nil {
+				t.Fatal("accepted invalid tool linkage")
+			}
+		})
+	}
+	for _, id := range []string{`"call_one"`, `"call_\u006fne"`, `"${CALL_ID}"`, `"\u0024{CALL_ID}"`} {
+		followup := `[{ "type":"function_call_output", "call_id":` + id + `, "output":"done" }]`
+		got, err := BuildSecondTurn([]byte(orderedRequest), output, []byte(followup))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantID := id
+		if strings.Contains(id, "CALL_ID") {
+			wantID = `"call_one"`
+		}
+		if !bytes.Contains(got, []byte(`{ "type":"function_call_output", "call_id":`+wantID+`, "output":"done" }`)) {
+			t.Fatal("substitution did not preserve decoded linkage/lexical bytes")
+		}
+	}
+	got, err := BuildSecondTurn([]byte(orderedRequest), output, []byte(`[{"type":"function_call_output","call_\u0069d":"\u0024{CALL_ID}","output":"done"}]`))
+	if err != nil || !bytes.Contains(got, []byte(`"call_\u0069d":"call_one"`)) {
+		t.Fatal("decoded field-name span was not substituted")
+	}
+}
+
+func TestCaptureInvalidToolResultStopsBeforeSecondPOST(t *testing.T) {
+	for _, follow := range []string{`[{"type":"function_call_output","call_id":"other","output":"done"}]`, `[{"type":"function_call_output","call_id":"call_\u006fther","output":"done"}]`, `[{"role":"user","content":"continue"}]`, `[{"type":"function_call_output","call_id":"${CALL_ID}","output":"done"},{"type":"function_call_output","call_id":"${CALL_ID}","output":"again"}]`} {
+		t.Run(follow, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" {
+					io.WriteString(w, `{"models":[]}`)
+					return
+				}
+				posts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, toolSSE)
+			}))
+			defer server.Close()
+			o := testOptions(server)
+			o.Followup = []byte(follow)
+			if _, err := Capture(context.Background(), o); err == nil || posts.Load() != 1 {
+				t.Fatalf("invalid linkage reached turn two: posts=%d error=%v", posts.Load(), err)
+			}
+		})
 	}
 }

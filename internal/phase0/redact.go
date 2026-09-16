@@ -3,6 +3,7 @@ package phase0
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"sort"
 	"strings"
@@ -69,7 +70,9 @@ func (r *Redactor) DiscoverJSON(b []byte) error {
 				return e
 			}
 			for _, v := range values {
-				r.Add(v.value, class)
+				if !v.isKey {
+					r.Add(v.value, class)
+				}
 			}
 		}
 	}
@@ -79,7 +82,7 @@ func (r *Redactor) JSON(b []byte) ([]byte, error) {
 	if err := r.DiscoverJSON(b); err != nil {
 		return nil, err
 	}
-	fields, values, err := walkJSON(b)
+	_, values, err := walkJSON(b)
 	if err != nil {
 		return nil, err
 	}
@@ -88,14 +91,19 @@ func (r *Redactor) JSON(b []byte) ([]byte, error) {
 		value      []byte
 	}
 	var edits []replacement
-	for _, f := range fields {
-		if class := secretClass(f.key); class != "" {
-			v, _ := json.Marshal(class)
-			edits = append(edits, replacement{f.start, f.end, v})
-		}
-	}
+	keys := map[int]map[string]bool{}
 	for _, v := range values {
-		if next := r.Text(v.value); next != v.value {
+		next := r.Text(v.value)
+		if v.isKey {
+			if keys[v.object] == nil {
+				keys[v.object] = map[string]bool{}
+			}
+			if keys[v.object][next] {
+				return nil, errors.New("redaction would create duplicate JSON keys")
+			}
+			keys[v.object][next] = true
+		}
+		if next != v.value {
 			encoded, _ := json.Marshal(next)
 			edits = append(edits, replacement{v.start, v.end, encoded})
 		}

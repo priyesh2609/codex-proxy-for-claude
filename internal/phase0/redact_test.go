@@ -49,3 +49,37 @@ func TestRedactionEscapedSecretsAndJWT(t *testing.T) {
 		t.Fatal("escaped secret or JWT leaked")
 	}
 }
+
+func TestRedactionHandlesDecodedObjectKeysAndCollisions(t *testing.T) {
+	auth, _ := ParseAuth([]byte(syntheticAuth))
+	r := NewRedactor(auth)
+	input := []byte(`{ "synthetic\u002daccess":"invalid", "nested":{"synthetic-account":"invalid"}, "unchanged": 2 }`)
+	got, err := r.JSON(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{ "[REDACTED]":"invalid", "nested":{"[REDACTED]":"invalid"}, "unchanged": 2 }`
+	if string(got) != want {
+		t.Fatalf("decoded key redaction or lexical preservation failed: %s", got)
+	}
+	for _, input := range []string{`{"synthetic-access":1,"synthetic-account":2}`, `{"[REDACTED]":1,"synthetic-access":2}`} {
+		if got, err := r.JSON([]byte(input)); err == nil || got != nil {
+			t.Fatal("accepted redaction key collision")
+		} else if strings.Contains(err.Error(), "synthetic-") {
+			t.Fatal("collision diagnostic leaks")
+		}
+	}
+}
+
+func TestRedactionPreservesEmptyNullAndStructuralTypes(t *testing.T) {
+	r := NewRedactor(nil)
+	input := []byte(`{ "encrypted_content":null, "a":{"encrypted_content":""}, "b":{"encrypted_content":[]}, "c":{"encrypted_content":{}}, "d":{"encrypted_content":[null,"",{"payload":"ciphertext"}]}, "account_id":null, "workspace_id":"" }`)
+	got, err := r.JSON(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(string(input), `"ciphertext"`, `"[REDACTED_ENCRYPTED_CONTENT]"`, 1)
+	if string(got) != want {
+		t.Fatalf("fabricated continuity or altered structure: %s", got)
+	}
+}

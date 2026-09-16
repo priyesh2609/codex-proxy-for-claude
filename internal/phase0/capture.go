@@ -33,17 +33,18 @@ type Request struct {
 	BodyJSON string            `json:"body_json,omitempty"`
 }
 type Fixture struct {
-	SchemaVersion   int               `json:"schema_version"`
-	Subscription    string            `json:"subscription"`
-	CapturedAt      string            `json:"captured_at"`
-	Transport       string            `json:"transport"`
-	Request         Request           `json:"request"`
-	Status          int               `json:"status"`
-	ResponseHeaders map[string]string `json:"response_headers"`
-	BodyJSON        string            `json:"body_json,omitempty"`
-	SSE             []Frame           `json:"sse,omitempty"`
-	Usage           json.RawMessage   `json:"usage,omitempty"`
-	Completion      json.RawMessage   `json:"completion,omitempty"`
+	SchemaVersion               int               `json:"schema_version"`
+	Subscription                string            `json:"subscription"`
+	CapturedAt                  string            `json:"captured_at"`
+	Transport                   string            `json:"transport"`
+	Request                     Request           `json:"request"`
+	Status                      int               `json:"status"`
+	ResponseHeaders             map[string]string `json:"response_headers"`
+	BodyJSON                    string            `json:"body_json,omitempty"`
+	SSE                         []Frame           `json:"sse,omitempty"`
+	Usage                       json.RawMessage   `json:"usage,omitempty"`
+	Completion                  json.RawMessage   `json:"completion,omitempty"`
+	NonemptyEncryptedContinuity bool              `json:"nonempty_encrypted_continuity_observed"`
 }
 type Result struct {
 	Turns            []Fixture
@@ -58,6 +59,25 @@ func validateOptions(o Options) error {
 	}
 	if o.Auth == nil || o.Auth.access == "" || o.Auth.account == "" {
 		return errors.New("auth input required")
+	}
+	if len(o.Request) > o.Limits.BodyBytes || len(o.Followup) > o.Limits.BodyBytes {
+		return errors.New("request input exceeds byte limit")
+	}
+	inputs := []string{o.Subscription, o.SessionID, o.CatalogURL, o.ResponsesURL, string(o.Request), string(o.Followup)}
+	for key, values := range o.Headers {
+		inputs = append(inputs, key)
+		inputs = append(inputs, values...)
+	}
+	for _, body := range [][]byte{o.Request, o.Followup} {
+		_, spans, err := walkJSON(body)
+		if err == nil {
+			for _, span := range spans {
+				inputs = append(inputs, span.value)
+			}
+		}
+	}
+	if err := rejectCredentialMaterial(o.Auth, inputs...); err != nil {
+		return err
 	}
 	if o.Timeout <= 0 || o.Timeout > 10*time.Minute {
 		return errors.New("timeout must be positive and at most 10 minutes")
@@ -92,9 +112,6 @@ func validateOptions(o Options) error {
 		if len(values) != 1 || strings.ContainsAny(values[0], "\r\n") || bearerPattern.MatchString(values[0]) || jwtPattern.MatchString(values[0]) {
 			return errors.New("invalid custom capture header")
 		}
-	}
-	if len(o.Request) > o.Limits.BodyBytes || len(o.Followup) > o.Limits.BodyBytes {
-		return errors.New("request input exceeds byte limit")
 	}
 	if _, _, err := walkJSON(o.Request); err != nil {
 		return errors.New("invalid ordered request JSON")
@@ -266,6 +283,15 @@ func captureRequest(ctx context.Context, client *http.Client, o Options, r *Reda
 		}
 		if err := r.DiscoverJSON([]byte(frame.Data)); err != nil {
 			return fixture, errors.New("invalid SSE redaction input")
+		}
+		fields, _, _ := walkJSON([]byte(frame.Data))
+		for _, field := range fields {
+			if secretClass(field.key) == "[REDACTED_ENCRYPTED_CONTENT]" {
+				var value string
+				if json.Unmarshal([]byte(frame.Data)[field.start:field.end], &value) == nil && value != "" {
+					fixture.NonemptyEncryptedContinuity = true
+				}
+			}
 		}
 		var event struct {
 			Type     string          `json:"type"`

@@ -85,12 +85,14 @@ func RunCLI(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 		}
 		o.Headers.Set(key, value)
 	}
-	// Preflight output before any network activity so an unusable destination costs no inference.
-	root, _, err := outputRoot(outputPath)
+	var err error
+	o.Auth, err = ReadAuthFile(authPath)
 	if err != nil {
 		return fail(err)
 	}
-	root.Close()
+	if err := rejectCredentialMaterial(o.Auth, authPath, requestPath, followPath, outputPath); err != nil {
+		return fail(err)
+	}
 	o.Request, err = readInputFile(requestPath, o.Limits.BodyBytes)
 	if err != nil {
 		return fail(err)
@@ -99,10 +101,16 @@ func RunCLI(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	o.Auth, err = ReadAuthFile(authPath)
+	if err := validateOptions(o); err != nil {
+		return fail(err)
+	}
+	// Preflight output only after all credential-bearing noncredential inputs have
+	// been rejected, and before network activity so unusable output costs no inference.
+	root, _, err := outputRoot(outputPath)
 	if err != nil {
 		return fail(err)
 	}
+	root.Close()
 	result, err := Capture(ctx, o)
 	if err != nil {
 		return fail(err)

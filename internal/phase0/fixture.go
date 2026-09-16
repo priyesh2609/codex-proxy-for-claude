@@ -122,12 +122,16 @@ func (result *Result) Files() (map[string][]byte, error) {
 		}
 	}
 	summary := struct {
-		SchemaVersion    int    `json:"schema_version"`
-		Subscription     string `json:"subscription"`
-		Refresh          string `json:"refresh"`
-		Turns            int    `json:"turns"`
-		CacheKeyRelation string `json:"prompt_cache_key_relation"`
-	}{1, result.Catalog.Subscription, result.Refresh, len(result.Turns), result.CacheKeyRelation}
+		SchemaVersion               int    `json:"schema_version"`
+		Subscription                string `json:"subscription"`
+		Refresh                     string `json:"refresh"`
+		Turns                       int    `json:"turns"`
+		CacheKeyRelation            string `json:"prompt_cache_key_relation"`
+		NonemptyEncryptedContinuity bool   `json:"nonempty_encrypted_continuity_observed"`
+	}{SchemaVersion: 1, Subscription: result.Catalog.Subscription, Refresh: result.Refresh, Turns: len(result.Turns), CacheKeyRelation: result.CacheKeyRelation}
+	for _, turn := range result.Turns {
+		summary.NonemptyEncryptedContinuity = summary.NonemptyEncryptedContinuity || turn.NonemptyEncryptedContinuity
+	}
 	if err := add("capture-summary.json", summary); err != nil {
 		return nil, err
 	}

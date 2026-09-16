@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -20,6 +21,24 @@ type Auth struct {
 func (*Auth) String() string               { return "[REDACTED_AUTH]" }
 func (*Auth) GoString() string             { return "[REDACTED_AUTH]" }
 func (*Auth) MarshalJSON() ([]byte, error) { return []byte(`"[REDACTED_AUTH]"`), nil }
+
+// Reject credential occurrences in all noncredential inputs before filesystem
+// output or network activity. URL decoding covers percent-escaped option values.
+func rejectCredentialMaterial(a *Auth, values ...string) error {
+	if a == nil {
+		return errors.New("auth input required")
+	}
+	secrets := append([]string{a.access, a.refresh, a.id, a.account}, a.extraSecrets...)
+	for _, value := range values {
+		decoded, _ := url.QueryUnescape(value)
+		for _, secret := range secrets {
+			if secret != "" && (strings.Contains(value, secret) || strings.Contains(decoded, secret)) {
+				return errors.New("credential material is prohibited in capture options")
+			}
+		}
+	}
+	return nil
+}
 
 func ParseAuth(b []byte) (*Auth, error) {
 	invalid := errors.New("invalid ChatGPT auth input")

@@ -18,6 +18,11 @@ func BuildSecondTurn(first []byte, output json.RawMessage, followup []byte) ([]b
 		return nil, errors.New("invalid first request object")
 	}
 	var initial, completed, follow []json.RawMessage
+	for _, input := range [][]byte{output, followup} {
+		if _, _, err := walkJSON(input); err != nil {
+			return nil, errors.New("invalid turn input JSON")
+		}
+	}
 	if json.Unmarshal(top["input"], &initial) != nil || initial == nil || json.Unmarshal(output, &completed) != nil || completed == nil || json.Unmarshal(followup, &follow) != nil || len(follow) == 0 {
 		return nil, errors.New("turn inputs must be arrays")
 	}
@@ -32,22 +37,41 @@ func BuildSecondTurn(first []byte, output json.RawMessage, followup []byte) ([]b
 			return nil, errors.New("invalid output item")
 		}
 		if call.Type == "function_call" {
+			if call.CallID == "" || call.Name == "" {
+				return nil, errors.New("completed function call requires name and call ID")
+			}
 			calls = append(calls, call.CallID)
 		}
 	}
+	if len(calls) > 1 {
+		return nil, errors.New("tool follow-up requires exactly one completed function call")
+	}
+	results := 0
 	for i, item := range follow {
-		if !bytes.Contains(item, []byte("${CALL_ID}")) {
-			continue
-		}
 		var tool struct {
 			Type   string `json:"type"`
 			CallID string `json:"call_id"`
 		}
-		if json.Unmarshal(item, &tool) != nil || tool.Type != "function_call_output" || tool.CallID != "${CALL_ID}" || bytes.Count(item, []byte("${CALL_ID}")) != 1 || len(calls) != 1 || calls[0] == "" {
-			return nil, errors.New("tool follow-up requires exactly one function call and call-ID placeholder")
+		if json.Unmarshal(item, &tool) != nil || len(item) == 0 || item[0] != '{' {
+			return nil, errors.New("follow-up items must be JSON objects")
 		}
-		encoded, _ := json.Marshal(calls[0])
-		follow[i] = bytes.Replace(item, []byte(`"${CALL_ID}"`), encoded, 1)
+		if tool.Type != "function_call_output" {
+			continue
+		}
+		results++
+		if len(calls) != 1 || results != 1 || tool.CallID == "" || (tool.CallID != "${CALL_ID}" && tool.CallID != calls[0]) {
+			return nil, errors.New("tool result must uniquely match the completed function call")
+		}
+		if tool.CallID == "${CALL_ID}" {
+			encoded, _ := json.Marshal(calls[0])
+			follow[i], err = replaceTopLevelValue(item, "call_id", encoded)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(calls) != results {
+		return nil, errors.New("completed function call requires exactly one tool result")
 	}
 	all := append(append(initial, completed...), follow...)
 	parts := make([][]byte, len(all))
@@ -56,9 +80,13 @@ func BuildSecondTurn(first []byte, output json.RawMessage, followup []byte) ([]b
 	}
 	joined := bytes.Join(parts, []byte(","))
 	replacement := append(append([]byte("["), joined...), ']')
-	// Only the top-level input field may be changed. walkJSON includes nested fields;
-	// identify it by the exact top-level raw value's byte range via a decoder offset.
-	d := json.NewDecoder(bytes.NewReader(first))
+	return replaceTopLevelValue(first, "input", replacement)
+}
+
+// The decoder exposes a decoded field name and the original value byte range,
+// including when either the name or the placeholder uses JSON escape sequences.
+func replaceTopLevelValue(object []byte, field string, replacement []byte) ([]byte, error) {
+	d := json.NewDecoder(bytes.NewReader(object))
 	_, _ = d.Token()
 	for d.More() {
 		key, _ := d.Token()
@@ -66,14 +94,14 @@ func BuildSecondTurn(first []byte, output json.RawMessage, followup []byte) ([]b
 		if d.Decode(&value) != nil {
 			return nil, errors.New("invalid request JSON")
 		}
-		if key == "input" {
+		if key == field {
 			end := int(d.InputOffset())
 			start := end - len(value)
-			out := append([]byte(nil), first[:start]...)
+			out := append([]byte(nil), object[:start]...)
 			out = append(out, replacement...)
-			out = append(out, first[end:]...)
+			out = append(out, object[end:]...)
 			return out, nil
 		}
 	}
-	return nil, errors.New("request input absent")
+	return nil, errors.New("required request field absent")
 }

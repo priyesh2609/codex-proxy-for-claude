@@ -8,6 +8,8 @@ import (
 type jsonSpan struct {
 	start, end int
 	key, value string
+	isKey      bool
+	object     int
 }
 
 // walkJSON records byte ranges without remarshal so field order and whitespace survive.
@@ -41,11 +43,16 @@ func walkJSON(b []byte) (fields, strings []jsonSpan, err error) {
 		space()
 		switch b[i] {
 		case '{':
+			object := i
 			i++
 			space()
 			seen := map[string]bool{}
 			for b[i] != '}' {
-				key := readString().value
+				keySpan := readString()
+				keySpan.isKey = true
+				keySpan.object = object
+				strings = append(strings, keySpan)
+				key := keySpan.value
 				if seen[key] {
 					return errors.New("duplicate JSON field")
 				}

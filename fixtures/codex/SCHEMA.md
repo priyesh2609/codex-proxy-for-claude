@@ -32,6 +32,9 @@ The HTTP fixtures contain:
 - `completion`: the completed Responses response, including output and usage.
 - `usage`: the upstream usage object unchanged in shape, including nested cached
   token details. Missing usage is omitted; zero cache hits stay zero.
+- `nonempty_encrypted_continuity_observed`: whether that response's SSE contained
+  a nonempty encrypted-content string before redaction. The summary reports the
+  logical OR of the two turn values. Null, empty, and absent content stay false.
 
 The request and catalog fields provide the evidence for model identifiers,
 context windows, `store`, `include`, reasoning effort/summary, temperature
@@ -67,5 +70,13 @@ redaction, so identical placeholders cannot falsely imply that an arbitrary
 cache key equaled the session ID on the wire.
 
 Run `mise exec -- go run ./cmd/phase0-capture --help` for the command contract.
+
+Redaction covers known secrets in decoded JSON object keys as well as values.
+It fails closed if replacements would create duplicate keys in one object.
+Null, empty strings, and container shapes are retained; only nonempty secret
+strings are replaced. Loaded auth secrets are rejected in other CLI values,
+paths, decoded body strings, or headers before output or network activity.
+Every tool result must link uniquely to the one completed function call;
+literal IDs and JSON-escaped IDs receive the same validation as placeholders.
 The required endpoint URLs and ordered input files must be based on the
 controller's observed contract, not on assumptions built into this command.
