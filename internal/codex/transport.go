@@ -606,16 +606,20 @@ func (s *Stream) validateIdentities(event string, payload []byte) error {
 		if json.Unmarshal(response, &completed) != nil || !jsonArray(completed.Output) {
 			return &ProviderError{Kind: ErrorMalformedStream}
 		}
-		var items []struct {
-			ID string `json:"id"`
-		}
+		var items []json.RawMessage
 		if json.Unmarshal(completed.Output, &items) != nil {
 			return &ProviderError{Kind: ErrorMalformedStream}
 		}
 		seen := make(map[string]struct{}, len(items))
-		for _, item := range items {
-			if item.ID == "" {
-				continue
+		for _, rawItem := range items {
+			if !jsonObject(rawItem) {
+				return &ProviderError{Kind: ErrorMalformedStream}
+			}
+			var item struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(rawItem, &item) != nil || strings.TrimSpace(item.ID) == "" {
+				return &ProviderError{Kind: ErrorMalformedStream}
 			}
 			if _, duplicate := seen[item.ID]; duplicate {
 				return &ProviderError{Kind: ErrorMalformedStream}

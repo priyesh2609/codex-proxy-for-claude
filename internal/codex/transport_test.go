@@ -499,17 +499,20 @@ func TestStreamRejectsMalformedAndOversizedInput(t *testing.T) {
 
 func TestStreamRejectsInvalidCompletionShapesImmediately(t *testing.T) {
 	tests := map[string]string{
-		"done missing item id":       "data: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n",
-		"done blank item id":         "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"  \"}}\n\n",
-		"completed missing response": "data: {\"type\":\"response.completed\"}\n\n",
-		"completed null response":    "data: {\"type\":\"response.completed\",\"response\":null}\n\n",
-		"completed missing output":   "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
-		"completed null output":      "data: {\"type\":\"response.completed\",\"response\":{\"output\":null}}\n\n",
-		"completed wrong output":     "data: {\"type\":\"response.completed\",\"response\":{\"output\":{}}}\n\n",
-		"failed missing response":    "data: {\"type\":\"response.failed\"}\n\n",
-		"failed null response":       "data: {\"type\":\"response.failed\",\"response\":null}\n\n",
-		"incomplete wrong response":  "data: {\"type\":\"response.incomplete\",\"response\":[]}\n\n",
-		"truncated terminal":         "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]",
+		"done missing item id":        "data: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n",
+		"done blank item id":          "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"  \"}}\n\n",
+		"completed missing response":  "data: {\"type\":\"response.completed\"}\n\n",
+		"completed null response":     "data: {\"type\":\"response.completed\",\"response\":null}\n\n",
+		"completed missing output":    "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+		"completed null output":       "data: {\"type\":\"response.completed\",\"response\":{\"output\":null}}\n\n",
+		"completed wrong output":      "data: {\"type\":\"response.completed\",\"response\":{\"output\":{}}}\n\n",
+		"completed object without id": "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{}]}}\n\n",
+		"completed null item":         "data: {\"type\":\"response.completed\",\"response\":{\"output\":[null]}}\n\n",
+		"completed blank item id":     "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"  \"}]}}\n\n",
+		"failed missing response":     "data: {\"type\":\"response.failed\"}\n\n",
+		"failed null response":        "data: {\"type\":\"response.failed\",\"response\":null}\n\n",
+		"incomplete wrong response":   "data: {\"type\":\"response.incomplete\",\"response\":[]}\n\n",
+		"truncated terminal":          "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]",
 	}
 	for name, input := range tests {
 		t.Run(name, func(t *testing.T) {
