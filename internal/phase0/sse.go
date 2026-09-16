@@ -103,6 +103,11 @@ func CaptureSSE(ctx context.Context, reader io.Reader, limits Limits) ([]Frame, 
 				if len(frames) > limits.Events {
 					return nil, errors.New("SSE exceeds event count limit")
 				}
+				// The Codex backend may keep the HTTP body open after the terminal
+				// event. The event, rather than transport EOF, ends the response.
+				if terminal {
+					return frames, nil
+				}
 			}
 			raw.Reset()
 			data = nil

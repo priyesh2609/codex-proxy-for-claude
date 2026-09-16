@@ -3,8 +3,10 @@ package phase0
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 const completedSSE = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"synthetic-continuity\"}],\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":4}}}}\n\n"
@@ -24,13 +26,43 @@ func TestSSECapturesRawFramesAndRejectsUnsafeStreams(t *testing.T) {
 		"missing_completion":     "data: {\"type\":\"response.created\"}\n\n",
 		"done_before_completion": "data: [DONE]\n\n",
 		"field_without_colon":    "data broken\n\n",
-		"event_after_terminal":   completedSSE + "data: {\"type\":\"response.created\"}\n\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := CaptureSSE(context.Background(), strings.NewReader(input), DefaultLimits()); err == nil {
 				t.Fatal("accepted malformed/truncated SSE")
 			}
 		})
+	}
+}
+
+func TestSSEReturnsAtTerminalWithoutWaitingForEOF(t *testing.T) {
+	reader, writer := io.Pipe()
+	t.Cleanup(func() {
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+	type result struct {
+		frames []Frame
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		frames, err := CaptureSSE(context.Background(), reader, DefaultLimits())
+		done <- result{frames: frames, err: err}
+	}()
+	if _, err := io.WriteString(writer, completedSSE); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if len(got.frames) != 1 || got.frames[0].Event != "response.completed" {
+			t.Fatalf("terminal frames = %#v", got.frames)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("CaptureSSE waited for EOF after terminal response")
 	}
 }
 
