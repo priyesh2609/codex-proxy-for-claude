@@ -367,10 +367,10 @@ func TestPermanentResponseUsesExactOAuthErrorCodes(t *testing.T) {
 		status int
 		body   string
 	}{
-		"error string invalid grant":     {http.StatusBadRequest, `{"error":"invalid_grant"}`},
-		"top level expired code":         {http.StatusBadRequest, `{"code":"refresh_token_expired"}`},
-		"nested reused code":             {http.StatusBadRequest, `{"error":{"code":"refresh_token_reused"}}`},
-		"nested invalidated code on 401": {http.StatusUnauthorized, `{"error":{"code":"refresh_token_invalidated"}}`},
+		"error string invalid grant": {http.StatusBadRequest, `{"error":"invalid_grant"}`},
+		"top level expired code":     {http.StatusBadRequest, `{"code":"refresh_token_expired"}`},
+		"nested reused code":         {http.StatusBadRequest, `{"error":{"code":"refresh_token_reused"}}`},
+		"nested invalidated code":    {http.StatusBadRequest, `{"error":{"code":"refresh_token_invalidated"}}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if !permanentResponse(test.status, []byte(test.body)) {
@@ -387,12 +387,48 @@ func TestPermanentResponseUsesExactOAuthErrorCodes(t *testing.T) {
 		"description only":      {http.StatusBadRequest, `{"error_description":"refresh_token_expired"}`},
 		"nested message only":   {http.StatusBadRequest, `{"error":{"message":"refresh_token_reused"}}`},
 		"malformed JSON":        {http.StatusBadRequest, `not-json invalid_grant`},
-		"unlisted 401 code":     {http.StatusUnauthorized, `{"error":"temporarily_unavailable"}`},
+		"unlisted 400 code":     {http.StatusBadRequest, `{"error":"temporarily_unavailable"}`},
 		"permanent code on 500": {http.StatusInternalServerError, `{"error":"invalid_grant"}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if permanentResponse(test.status, []byte(test.body)) {
 				t.Fatal("non-exact OAuth error was classified as permanent")
+			}
+		})
+	}
+}
+
+func TestRefreshTreatsEveryEndpoint401AsPermanentAndPersistsNeedsReauth(t *testing.T) {
+	for name, body := range map[string][]byte{
+		"bodyless":          nil,
+		"malformed JSON":    []byte(`not-json`),
+		"unrecognized code": []byte(`{"error":"temporarily_unavailable"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager, database, initial := credentialManager(t, credentials.Pro)
+			initial.Destroy()
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			})}
+
+			_, err := New(manager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+			if !errors.Is(err, ErrPermanentRefresh) {
+				t.Fatalf("401 refresh error = %v, want permanent refresh", err)
+			}
+			var persistedStatus string
+			if err := database.QueryRowContext(
+				context.Background(),
+				"SELECT status FROM encrypted_credentials WHERE subscription = ?",
+				credentials.Pro,
+			).Scan(&persistedStatus); err != nil {
+				t.Fatal(err)
+			}
+			if persistedStatus != string(credentials.StatusNeedsReauth) {
+				t.Fatalf("persisted status = %q, want needs-reauth", persistedStatus)
 			}
 		})
 	}

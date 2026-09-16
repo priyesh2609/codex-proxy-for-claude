@@ -216,7 +216,10 @@ func (token *optionalToken) UnmarshalJSON(data []byte) error {
 }
 
 func permanentResponse(status int, body []byte) bool {
-	if status != http.StatusBadRequest && status != http.StatusUnauthorized {
+	if status == http.StatusUnauthorized {
+		return true
+	}
+	if status != http.StatusBadRequest {
 		return false
 	}
 	var envelope struct {
