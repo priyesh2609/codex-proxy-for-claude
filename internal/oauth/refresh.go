@@ -136,6 +136,9 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 		return ErrTransientRefresh
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized {
+		return r.permanentFailure(ctx, subscription)
+	}
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1))
 	if err != nil || len(responseBody) > maxResponseBody {
 		zero(responseBody)
@@ -144,10 +147,7 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 	defer zero(responseBody)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if permanentResponse(response.StatusCode, responseBody) {
-			if err := r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription); err != nil {
-				return errors.Join(ErrPermanentRefresh, ErrAuthStatePersistence)
-			}
-			return ErrPermanentRefresh
+			return r.permanentFailure(ctx, subscription)
 		}
 		return ErrTransientRefresh
 	}
@@ -194,6 +194,13 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 	}
 	updated.Destroy()
 	return nil
+}
+
+func (r *Refresher) permanentFailure(ctx context.Context, subscription credentials.Subscription) error {
+	if err := r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription); err != nil {
+		return errors.Join(ErrPermanentRefresh, ErrAuthStatePersistence)
+	}
+	return ErrPermanentRefresh
 }
 
 type refreshResponse struct {

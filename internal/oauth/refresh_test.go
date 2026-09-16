@@ -434,6 +434,59 @@ func TestRefreshTreatsEveryEndpoint401AsPermanentAndPersistsNeedsReauth(t *testi
 	}
 }
 
+func TestRefreshEndpoint401PersistsNeedsReauthWithoutReadingBody(t *testing.T) {
+	for name, newBody := range map[string]func(string) *guardedBody{
+		"read error": func(marker string) *guardedBody {
+			return &guardedBody{readErr: errors.New("connection reset: " + marker)}
+		},
+		"over limit": func(marker string) *guardedBody {
+			payload := bytes.Repeat([]byte("x"), maxResponseBody+1)
+			copy(payload, marker)
+			return &guardedBody{reader: bytes.NewReader(payload)}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager, database, initial := credentialManager(t, credentials.Pro)
+			initial.Destroy()
+			marker := token(t)
+			body := newBody(marker)
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     make(http.Header),
+					Body:       body,
+				}, nil
+			})}
+
+			_, err := New(manager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+			if !errors.Is(err, ErrPermanentRefresh) {
+				t.Error("401 with unreadable or oversized body did not return permanent refresh")
+			}
+			if err != nil && bytes.Contains([]byte(err.Error()), []byte(marker)) {
+				t.Fatal("401 refresh error disclosed body or read-error data")
+			}
+			if body.reads.Load() != 0 {
+				t.Errorf("401 response body reads = %d, want 0", body.reads.Load())
+			}
+			if !body.closed.Load() {
+				t.Error("401 response body was not closed")
+			}
+
+			var persistedStatus string
+			if err := database.QueryRowContext(
+				context.Background(),
+				"SELECT status FROM encrypted_credentials WHERE subscription = ?",
+				credentials.Pro,
+			).Scan(&persistedStatus); err != nil {
+				t.Fatal(err)
+			}
+			if persistedStatus != string(credentials.StatusNeedsReauth) {
+				t.Fatalf("persisted status = %q, want needs-reauth", persistedStatus)
+			}
+		})
+	}
+}
+
 func TestDoRetriesOne401OnceAndDoesNotRefreshOtherStatuses(t *testing.T) {
 	manager, _, initial := credentialManager(t, credentials.Pro)
 	initial.Destroy()
@@ -653,6 +706,13 @@ type trackingBody struct {
 	closed atomic.Bool
 }
 
+type guardedBody struct {
+	reader  io.Reader
+	readErr error
+	reads   atomic.Int32
+	closed  atomic.Bool
+}
+
 type observedContext struct {
 	context.Context
 	doneObserved chan struct{}
@@ -665,6 +725,19 @@ func (ctx *observedContext) Done() <-chan struct{} {
 }
 
 func (body *trackingBody) Close() error {
+	body.closed.Store(true)
+	return nil
+}
+
+func (body *guardedBody) Read(buffer []byte) (int, error) {
+	body.reads.Add(1)
+	if body.readErr != nil {
+		return 0, body.readErr
+	}
+	return body.reader.Read(buffer)
+}
+
+func (body *guardedBody) Close() error {
 	body.closed.Store(true)
 	return nil
 }
