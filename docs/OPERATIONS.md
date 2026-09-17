@@ -285,11 +285,22 @@ shell variable:
 unset CODEX_PROXY_CLIENT_KEY
 ```
 
-## Enterprise one-shot acceptance guard
+## Enterprise live-acceptance ledger status
 
-The remaining Enterprise-bearing gates require explicit owner approval and must
-not be run as ordinary verification. Their live runner is excluded from normal
-builds by the `liveacceptance` build tag and is documented in
+No Enterprise-bearing acceptance gate remains authorized. The original
+`enterprise-pinned` selector consumed exactly one Enterprise inference, but the
+provider returned text plus tool use without a thinking block and the validator
+rejected it. The `enterprise-pinned-retry` selector was consumed by a local
+`401` before upstream because the running process did not yet see the newly
+issued client key; this was before the later dynamic-key visibility fix, and it
+made no Enterprise inference. The `overflow` selector was consumed after step
+1 made exactly one Pro request and returned signed thinking plus text; the old
+validator rejected that response, so Enterprise was not attempted. None of the
+three scenarios passed acceptance, and no rerun is authorized.
+
+The guard mechanics below are retained for audit history only; they do not
+authorize another live run. The runner is excluded from normal builds by the
+`liveacceptance` build tag and is documented in
 [`internal/acceptance/README.md`](../internal/acceptance/README.md).
 
 The controller fails closed unless the scenario selector is exactly
@@ -331,15 +342,10 @@ two-turn contract uses `00000000-0000-4000-8000-000000000004`. None accepts a
 production Claude session ID. The controller owns a retry-disabled,
 redirect-refusing HTTP client and revokes its in-memory ephemeral key on return.
 
-The immutable original `enterprise-pinned` ledger has already been consumed.
-That attempt stopped after one Enterprise request because its former prompt and
-validator were mismatched; it sent no continuation. Never remove that ledger or
-rerun the original selector. The `enterprise-pinned-retry` selector is permitted
-only as the separately explicit one-shot targeted retry after the exact flow has
-passed on Pro. The guard requires the valid original ledger before it will arm,
-then creates an independent immutable retry ledger. This exception is not a
-general second budget and does not claim the Enterprise retry has succeeded.
-Do not rerun any scenario whose ledger exists.
+All three immutable ledgers are consumed and must never be removed or rerun,
+including the targeted retry that made no upstream request and the overflow
+sequence that never reached its Enterprise step. A local failure or validation
+failure does not reopen an immutable ledger.
 
 ## Subscription credential refresh
 

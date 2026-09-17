@@ -319,8 +319,8 @@ The public connection profiles remain:
 | Profile | Command-scoped base URL | Explicit model | Live-use budget |
 |---|---|---|---|
 | Pro pin | `http://127.0.0.1:10001/s/pro/anthropic` | `gpt-pro` | Routine testing, repeated regression, cancellation, Claude CLI, and Agent SDK. |
-| Enterprise pin | `http://127.0.0.1:10001/s/enterprise/anthropic` | `gpt-ent` | Exactly one controlled final-gate sequence; do not use for routine examples or retries. |
-| Overflow | `http://127.0.0.1:10001/anthropic` | `gpt` | Exactly one controlled final-gate failover sequence. |
+| Enterprise pin | `http://127.0.0.1:10001/s/enterprise/anthropic` | `gpt-ent` | Live budget exhausted; the original and targeted-retry ledgers are consumed, neither scenario passed, and no rerun is authorized. |
+| Overflow | `http://127.0.0.1:10001/anthropic` | `gpt` | Live budget exhausted; the ledger is consumed, Enterprise was not attempted, and no rerun is authorized. |
 
 Load the plaintext-once client key into a non-exported shell variable using a
 hidden prompt. The key itself is not written into shell history:
@@ -528,13 +528,19 @@ make test-race
 git diff --check
 ```
 
-The final live gate is manual, never CI. Obtain explicit owner approval first.
-All repeatable regression, Claude CLI checks, Agent SDK checks, and cancellation
-checks are Pro-pinned. Enterprise inference is limited to the already-consumed
-original pinned attempt, its separately armed targeted retry of at most two
-requests, and the single Enterprise leg of one forced-overflow sequence defined
-below. Claude Code is not used for either Enterprise-bearing path. The targeted
-retry described below is one-shot, not a general retry allowance.
+The final live gate was manual, never CI. Its three immutable ledgers are now
+consumed, none of the scenarios passed live acceptance, and no rerun is
+authorized. All repeatable regression, Claude CLI checks, Agent SDK checks, and
+cancellation checks remain Pro-pinned.
+
+| Selector | Consumed-ledger result | Acceptance |
+|---|---|---|
+| `enterprise-pinned` | Exactly one Enterprise inference was made. The provider returned text plus tool use without a thinking block. | The validator rejected it; did not pass. |
+| `enterprise-pinned-retry` | The run stopped on a local `401` before upstream because the running process did not yet see the newly issued client key. This occurred before the later dynamic-key visibility fix. No Enterprise inference was made. | Did not pass. |
+| `overflow` | Step 1 made exactly one Pro request and returned signed thinking plus text. The old validator rejected it, so the Enterprise step was not attempted. | Did not pass. |
+
+The controller and validator rules below are retained for audit history. They
+do not authorize another live run.
 
 ### Pro-only checks
 
@@ -545,16 +551,14 @@ mid-stream `AbortController` cancellation. For cancellation, confirm the server
 record is client-origin 499, no usage row is added, and both breakers remain
 closed. Any necessary rerun stays on Pro.
 
-### Enterprise pin and one-shot targeted retry
+### Enterprise pin and targeted-retry history
 
 Claude Code `2.1.273` can automatically retry an API failure, so it is forbidden
 for this budgeted check. The owner-run, integration-gated **internal Go
 acceptance controller** and its operating procedure live in
 [`internal/acceptance`](internal/acceptance/README.md); it is not a public
-`codex-proxy` command and is excluded from ordinary builds. Before any remaining
-live use, the integrated checkout must pass its hermetic request-counting tests.
-The targeted retry and overflow gate each require explicit owner approval and a
-separately armed `liveacceptance` run.
+`codex-proxy` command and is excluded from ordinary builds. The consumed runs
+were separately armed and integration-gated.
 
 Each scenario requires a private 256-bit nonce arm file tied to the running
 proxy's startup ID. Before issuing its ephemeral `cdx_` key, the controller
@@ -597,25 +601,21 @@ production Claude session ID. The exact arming schema, tagged commands, and
 stop conditions are in
 [`internal/acceptance/README.md`](internal/acceptance/README.md).
 
-The immutable `enterprise-pinned` ledger already records an original attempt
-that stopped after one Enterprise request because the former prompt and
-validator were mismatched; the continuation was not sent. Do not delete that
-ledger and do not rerun the original selector. After the deterministic contract
-passes on Pro, `enterprise-pinned-retry` may be used only as the explicitly
-approved targeted recovery. Its arming check requires the valid original ledger
-to exist, and it creates a separate immutable ledger before inference. This is
-a one-shot exception for the recorded failure, not a general second Enterprise
-budget, and it does not imply that the retry has passed live acceptance.
+The immutable `enterprise-pinned` ledger records exactly one Enterprise
+inference. The provider returned text plus tool use without a thinking block,
+so the validator rejected the response and no continuation was sent. The
+immutable `enterprise-pinned-retry` ledger was then consumed by a local `401`
+before upstream because the running process did not yet see the newly issued
+client key. This occurred before the later dynamic-key visibility fix, and the
+retry made no Enterprise inference. Neither selector passed acceptance.
 
-For the targeted retry, the integration harness must count both local Messages
-POSTs and the underlying Enterprise upstream POSTs: exactly two of each, with
-no third attempt. Redirects and client retries are disabled. Any `api_retry`
-event/record, retry-classified error, unexpected upstream attempt, missing
-assertion, or ambiguous trace is an immediate stop condition. Do not send the
-continuation after a failed first request. Neither the original selector nor
-the targeted retry may be rerun once its ledger exists.
+The targeted-retry harness was configured to count both local Messages POSTs
+and underlying Enterprise upstream POSTs, disable redirects and client retries,
+and stop on any failed assertion or ambiguous trace. Both pinned ledgers now
+exist and remain authoritative. A pre-upstream local failure does not reopen a
+ledger; neither selector may be rerun.
 
-### Overflow: exactly one controlled failover sequence
+### Overflow ledger and historical failover sequence
 
 1. Copy the reviewed production config to a temporary, separately reviewed
    overflow-test config. Change only Pro `rpm_limit` from `0` to `1`; keep the
@@ -648,11 +648,12 @@ The integration gate must also validate startup and periodic retention pruning,
 `subscriptions health`, and `usage summary` grouping/ratio semantics without
 additional Enterprise inference.
 
-Every live prompt can consume subscription quota and may expose prompt/tool
-content to ChatGPT. Keep the controlled prompts and fixture non-sensitive. The
-already-consumed one-request original pin, at most two requests in its one-shot
-targeted retry, and the single Enterprise overflow leg are the only approved
-Enterprise message requests; do not create any others.
+The overflow ledger is consumed. Step 1 made exactly one Pro request and
+returned signed thinking plus text, but the old validator rejected that
+response; the Enterprise step was never attempted. The original Enterprise
+attempt, targeted retry, and overflow sequence all failed acceptance, all three
+ledgers remain authoritative, and no rerun or additional Enterprise inference
+is authorized.
 
 Deferred and explicitly excluded work is tracked in
 [`docs/DEFERRED.md`](docs/DEFERRED.md).

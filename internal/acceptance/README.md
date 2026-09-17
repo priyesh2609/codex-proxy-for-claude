@@ -10,8 +10,13 @@ The test opens its own SQLite/WAL handle, issues an unpinned key with the
 identity `acceptance/local/controller`, keeps the plaintext only in memory,
 and revokes it on both success and failure.
 
-Before arming, read the startup ID from the loopback `/health` response. Create
-a `0600` JSON arm file containing exactly these fields:
+Current status: `enterprise-pinned`, `enterprise-pinned-retry`, and `overflow`
+all have consumed immutable ledgers. None passed live acceptance, and no rerun
+is authorized. The invocation and guard details below are retained only for
+audit history; they do not authorize a live run.
+
+The historical arming procedure read the startup ID from the loopback `/health`
+response and used a `0600` JSON arm file containing exactly these fields:
 
 ```json
 {"version":1,"scenario":"enterprise-pinned-retry","startup_id":"32-lowercase-hex-characters","nonce":"64-lowercase-hex-characters"}
@@ -26,9 +31,8 @@ ledger. A consumed scenario cannot run again, including under `go test
 -count=N`. The arm file and ledger must never contain a `cdx_` key or auth
 material.
 
-The armed selector accepts only `enterprise-pinned`,
-`enterprise-pinned-retry`, or `overflow`. Run only one selected scenario at a
-time:
+The armed selector accepted only `enterprise-pinned`,
+`enterprise-pinned-retry`, or `overflow`. The historical invocation shape was:
 
 ```sh
 CODEX_PROXY_ACCEPTANCE_SCENARIO=enterprise-pinned-retry \
@@ -47,18 +51,17 @@ continuation preserves their thinking, signature, tool ID, name, and input,
 returns the controlled tool result, disables further tool use, and requires
 final text exactly `PHASE0_OK`.
 
-The original `enterprise-pinned` ledger has already been consumed. That run
-stopped after one Enterprise request because its earlier prompt and validator
-did not agree with the provider response; no continuation was sent. Do not
-delete that immutable ledger or try to rerun the selector. The
-`enterprise-pinned-retry` selector exists only for the separately explicit,
-one-shot targeted retry after this specific failure. Arming it is rejected
-unless the immutable original ledger is present, and its own ledger makes the
-retry single-use. It is not a reusable second budget. The original pin uses
-session `00000000-0000-4000-8000-000000000001`; the targeted retry uses
-`00000000-0000-4000-8000-000000000003`.
+The original `enterprise-pinned` ledger is consumed. It records exactly one
+Enterprise inference; the provider returned text plus tool use without a
+thinking block, so the validator rejected the response and no continuation was
+sent. The `enterprise-pinned-retry` ledger was consumed by a local `401` before
+upstream because the running process did not yet see the newly issued client
+key. This occurred before the later dynamic-key visibility fix, and no
+Enterprise inference was made. Neither scenario passed acceptance. The
+original pin used session `00000000-0000-4000-8000-000000000001`; the targeted
+retry used `00000000-0000-4000-8000-000000000003`.
 
-Before that retry, exercise the exact same two-turn contract on the Pro pin.
+The Pro-only rehearsal used the exact same two-turn contract on the Pro pin.
 This diagnostic is not an armed Enterprise scenario and cannot select another
 route:
 
@@ -73,16 +76,16 @@ It uses fixed session `00000000-0000-4000-8000-000000000004` and an ephemeral
 client key with its controller hardcoded to the Pro-pinned route. A passing Pro
 diagnostic does not authorize or report a successful Enterprise retry.
 
-The overflow scenario requires a newly started proxy whose effective Pro RPM
-limit is exactly `1`. Its loopback preflight must report used count `0`, and
-the startup ID must match the arm file and both inference responses. It uses
-session `00000000-0000-4000-8000-000000000002` and performs exactly one Pro
-POST followed by one Enterprise POST. A pinned scenario performs at most two
-Enterprise POSTs: the deterministic tool request and its result continuation.
+The overflow scenario required a newly started proxy whose effective Pro RPM
+limit was exactly `1`. Its loopback preflight required used count `0`, and the
+startup ID had to match the arm file and inference responses. The consumed run
+used session `00000000-0000-4000-8000-000000000002`; step 1 made exactly one Pro
+request and returned signed thinking plus text, but the old validator rejected
+it. The Enterprise step was not attempted, and the scenario did not pass.
 
 The controller never retries HTTP requests, refuses redirects, requires the
 proxy evidence headers on every response, and stops immediately when any
 evidence or stream validation fails. Do not re-run a consumed scenario merely
 to collect logs; reproduce failures with hermetic tests or the Pro account.
-The targeted retry above is the sole documented exception to the original
-Enterprise scenario budget and remains independently armed and one-shot.
+There is no remaining exception to the no-rerun rule: all three ledgers exist
+and remain authoritative even though none of the scenarios passed.
