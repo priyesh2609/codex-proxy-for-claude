@@ -961,6 +961,45 @@ func TestDynamicExtendedHintUsesLiveCeilingAndRealMillionScaling(t *testing.T) {
 	}
 }
 
+func TestDynamicExtendedStreamScalesMessageStartEstimateLikeCountTokens(t *testing.T) {
+	catalogs := dynamicCatalogs()
+	catalogs[credentials.Pro][0].MaxContextTokens = 1_050_000
+	h := newHarnessWith(t, testConfig(), catalogs, map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: textFrames("scaled", 272_000, 1)}, nil
+		},
+	})
+	model := "gpt-claude-pro-5-6-sol-normal-extended"
+	prompt := `{"model":"` + model + `","messages":[{"role":"user","content":"count this extended-context request"}]}`
+	countResponse := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(prompt))
+	if countResponse.Code != http.StatusOK {
+		t.Fatalf("count=%d body=%s", countResponse.Code, countResponse.Body.String())
+	}
+	var count struct {
+		InputTokens int64 `json:"input_tokens"`
+	}
+	if err := json.Unmarshal(countResponse.Body.Bytes(), &count); err != nil {
+		t.Fatal(err)
+	}
+	streamResponse := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(strings.TrimSuffix(prompt, "}")+`,"stream":true}`))
+	if streamResponse.Code != http.StatusOK {
+		t.Fatalf("stream=%d body=%s", streamResponse.Code, streamResponse.Body.String())
+	}
+	var start struct {
+		Message struct {
+			Usage struct {
+				InputTokens int64 `json:"input_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(sseEventData(t, streamResponse.Body.String(), "message_start"), &start); err != nil {
+		t.Fatal(err)
+	}
+	if start.Message.Usage.InputTokens != count.InputTokens || start.Message.Usage.InputTokens <= 0 {
+		t.Fatalf("message_start input_tokens=%d, count_tokens=%d", start.Message.Usage.InputTokens, count.InputTokens)
+	}
+}
+
 func TestLegacyAliasesRemainCallableWhileUnadvertisedMillionIsRejected(t *testing.T) {
 	clients := map[credentials.Subscription]surface.StreamResponses{
 		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {

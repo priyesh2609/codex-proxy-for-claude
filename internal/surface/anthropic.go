@@ -248,6 +248,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			writeError(w, state.status, state.errorType, "invalid request")
 			return
 		}
+		initialUsage := h.messageStartUsage(request, pipeline)
 		if shape, shapeErr := diagnostics.SummarizeResponses(translation.Body); shapeErr == nil {
 			httpserver.SetRequestShape(r.Context(), shape)
 		}
@@ -316,7 +317,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			return
 		}
 
-		result := h.consumeStream(w, r, request.Stream, stream, pipeline, requestedModel, translation.ToolNames, startedAt, resolution.Subscription, &upstreamAttempts)
+		result := h.consumeStream(w, r, request.Stream, stream, pipeline, requestedModel, translation.ToolNames, initialUsage, startedAt, resolution.Subscription, &upstreamAttempts)
 		for _, diagnostic := range result.diagnostics {
 			state.addDiagnostic(r.Context(), diagnostic)
 		}
@@ -403,10 +404,11 @@ type consumeResult struct {
 	diagnostics  []string
 }
 
-func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streaming bool, stream FrameStream, pipeline canonical.PipelineContext, requestedModel string, names translate.ToolNameMap, started time.Time, subscription credentials.Subscription, upstreamAttempts *atomic.Int64) consumeResult {
+func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streaming bool, stream FrameStream, pipeline canonical.PipelineContext, requestedModel string, names translate.ToolNameMap, initialUsage canonical.Usage, started time.Time, subscription credentials.Subscription, upstreamAttempts *atomic.Int64) consumeResult {
 	result := consumeResult{}
 	translator := translate.NewEventTranslator(pipeline, requestedModel, names, h.deps.SigStore, h.deps.SignatureKey, translate.EventOptions{
 		ScaleDiagnostics: h.deps.Scale,
+		InitialUsage:     initialUsage,
 		UnknownEvent: func(value string) {
 			if value == translate.UnknownEventDiagnostic {
 				result.diagnostics = append(result.diagnostics, meter.DiagnosticUnknownResponseEvent)
@@ -495,6 +497,23 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			}
 		}
 	}
+}
+
+func (h *Handler) messageStartUsage(request canonical.Request, pipeline canonical.PipelineContext) canonical.Usage {
+	// Codex reports exact usage only in its terminal frame, while Anthropic clients
+	// use message_start to initialize live context tracking. Keep this estimate
+	// best-effort so a local tokenizer failure cannot block an inference request;
+	// message_delta and persisted metering remain provider-exact.
+	local, _, err := translate.CountLocalTokensWithDiagnostics(request, pipeline, h.deps.SigStore, h.deps.SignatureKey)
+	if err != nil {
+		return canonical.Usage{}
+	}
+	mapped := translate.MapUsage(canonical.ProviderUsage{InputTokens: local}, translate.ScaleOptions{
+		OneMillion:     pipeline.OneMillionEligible,
+		MaxInputTokens: pipeline.Model.MaxInputTokens,
+		Diagnostics:    h.deps.Scale,
+	})
+	return canonical.Usage{InputTokens: mapped.Client.InputTokens}
 }
 
 func firstOutputEvent(event canonical.Event) bool {

@@ -32,6 +32,29 @@ func eventKinds(events []canonical.Event) []canonical.EventKind {
 	return kinds
 }
 
+func TestMarshalMessageStartIncludesProvisionalInputUsage(t *testing.T) {
+	payload, err := translate.MarshalAnthropicEvent(canonical.Event{
+		Kind:      canonical.EventMessageStart,
+		MessageID: "msg_usage",
+		Model:     "gpt-test",
+		Usage:     canonical.Usage{InputTokens: 321},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Message struct {
+			Usage canonical.Usage `json:"usage"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Message.Usage.InputTokens != 321 || envelope.Message.Usage.OutputTokens != 0 {
+		t.Fatalf("message_start usage=%#v", envelope.Message.Usage)
+	}
+}
+
 func TestEventTranslatorReasoningToolAndUsage(t *testing.T) {
 	store, key := newContinuity(t)
 	unknown := map[string]int{}

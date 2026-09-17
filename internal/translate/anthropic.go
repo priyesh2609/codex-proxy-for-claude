@@ -22,7 +22,7 @@ func MarshalAnthropicEvent(event canonical.Event) ([]byte, error) {
 			StopReason   any             `json:"stop_reason"`
 			StopSequence any             `json:"stop_sequence"`
 			Usage        canonical.Usage `json:"usage"`
-		}{event.MessageID, "message", "assistant", event.Model, []any{}, nil, nil, canonical.Usage{}}})
+		}{event.MessageID, "message", "assistant", event.Model, []any{}, nil, nil, event.Usage}})
 	case canonical.EventBlockStart:
 		var block any
 		switch event.BlockType {

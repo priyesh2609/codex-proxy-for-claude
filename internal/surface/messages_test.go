@@ -267,6 +267,55 @@ func TestMessagesStreamUsesAnthropicSSEOrderAndFlushes(t *testing.T) {
 	}
 }
 
+func TestMessagesStreamStartsWithEstimatedInputAndFinishesWithExactProviderUsage(t *testing.T) {
+	frames := []codex.Frame{
+		{Event: "response.output_item.done", Data: []byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"item_1","type":"message","content":[{"type":"output_text","text":"hello"}]}}`)},
+		{Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":15},"output_tokens":10}}}`)},
+	}
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: frames}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","stream":true,"system":"follow instructions","messages":[{"role":"user","content":"explain the token counter"}]}`))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var start struct {
+		Message struct {
+			Usage canonical.Usage `json:"usage"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(sseEventData(t, response.Body.String(), "message_start"), &start); err != nil {
+		t.Fatal(err)
+	}
+	if start.Message.Usage.InputTokens <= 0 || start.Message.Usage.OutputTokens != 0 {
+		t.Fatalf("message_start usage=%#v", start.Message.Usage)
+	}
+	var terminal struct {
+		Usage canonical.Usage `json:"usage"`
+	}
+	if err := json.Unmarshal(sseEventData(t, response.Body.String(), "message_delta"), &terminal); err != nil {
+		t.Fatal(err)
+	}
+	if terminal.Usage.InputTokens != 45 || terminal.Usage.CacheReadTokens != 40 || terminal.Usage.CacheWriteTokens != 15 || terminal.Usage.OutputTokens != 10 {
+		t.Fatalf("message_delta usage=%#v", terminal.Usage)
+	}
+}
+
+func sseEventData(t *testing.T, stream, event string) []byte {
+	t.Helper()
+	prefix := "event: " + event + "\ndata: "
+	for _, block := range strings.Split(stream, "\n\n") {
+		if strings.HasPrefix(block, prefix) {
+			return []byte(strings.TrimPrefix(block, prefix))
+		}
+	}
+	t.Fatalf("SSE event %q missing from %s", event, stream)
+	return nil
+}
+
 func TestOverflowRebuildsRequestAndDropsCrossSubscriptionContinuity(t *testing.T) {
 	var mu sync.Mutex
 	var proBody, enterpriseBody []byte

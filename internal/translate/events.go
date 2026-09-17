@@ -41,6 +41,7 @@ type EventOptions struct {
 	ID               func() string
 	UnknownEvent     func(string)
 	ScaleDiagnostics *ScaleDiagnostics
+	InitialUsage     canonical.Usage
 }
 
 type blockState struct {
@@ -204,7 +205,7 @@ func (translator *EventTranslator) ensureMessageStart() []canonical.Event {
 	if strings.TrimSpace(translator.messageID) == "" {
 		translator.messageID = generatedMessageID()
 	}
-	return []canonical.Event{{Kind: canonical.EventMessageStart, MessageID: translator.messageID, Model: translator.model}}
+	return []canonical.Event{{Kind: canonical.EventMessageStart, MessageID: translator.messageID, Model: translator.model, Usage: translator.options.InitialUsage}}
 }
 
 func (translator *EventTranslator) addItem(data []byte) ([]canonical.Event, error) {
