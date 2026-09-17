@@ -94,7 +94,7 @@ func ConsumeArm(dataDir, armPath string, scenario Scenario, runtime RuntimeState
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return armingError(scenario)
 	}
-	document, err := readArmDocument(armPath)
+	document, armInfo, err := readArmDocument(armPath)
 	if err != nil || document.Version != 1 || document.Scenario != scenario || document.StartupID != runtime.StartupID {
 		return armingError(scenario)
 	}
@@ -114,6 +114,10 @@ func ConsumeArm(dataDir, armPath string, scenario Scenario, runtime RuntimeState
 		if errors.Is(err, os.ErrExist) {
 			return &AcceptanceError{code: ErrorAlreadyRun, scenario: string(scenario)}
 		}
+		return armingError(scenario)
+	}
+	currentArmInfo, err := os.Lstat(armPath)
+	if err != nil || !os.SameFile(armInfo, currentArmInfo) {
 		return armingError(scenario)
 	}
 	if err := os.Remove(armPath); err != nil {
@@ -145,7 +149,11 @@ func pathWithinDirectory(path, directory string) bool {
 }
 
 func ensurePrivateLedgerDirectory(path string) error {
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(path, 0o700); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	} else if err := os.Chmod(path, 0o700); err != nil {
 		return err
 	}
 	info, err := os.Lstat(path)
@@ -155,17 +163,27 @@ func ensurePrivateLedgerDirectory(path string) error {
 	return nil
 }
 
-func readArmDocument(path string) (armDocument, error) {
+func readArmDocument(path string) (armDocument, os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 || info.Size() <= 0 || info.Size() > 4096 {
-		return armDocument{}, errors.New("invalid arm file")
+		return armDocument{}, nil, errors.New("invalid arm file")
 	}
-	body, err := os.ReadFile(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return armDocument{}, nil, errors.New("invalid arm file")
+	}
+	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil || !os.SameFile(info, openedInfo) || !openedInfo.Mode().IsRegular() || openedInfo.Mode().Perm() != 0o600 || openedInfo.Size() <= 0 || openedInfo.Size() > 4096 {
+		return armDocument{}, nil, errors.New("invalid arm file")
+	}
+	body, err := io.ReadAll(io.LimitReader(file, 4097))
 	if err != nil || len(body) > 4096 {
-		return armDocument{}, errors.New("invalid arm file")
+		return armDocument{}, nil, errors.New("invalid arm file")
 	}
 	defer clear(body)
-	return decodeArmDocument(body)
+	document, err := decodeArmDocument(body)
+	return document, openedInfo, err
 }
 
 func decodeArmDocument(body []byte) (armDocument, error) {
@@ -217,6 +235,15 @@ func createLedger(directory, path string, document ledgerDocument) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
+	}
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		_ = file.Close()
+		return errors.New("invalid ledger file")
 	}
 	writeErr := func() error {
 		if _, err := file.Write(body); err != nil {
