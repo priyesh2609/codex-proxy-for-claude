@@ -7,10 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -105,12 +104,11 @@ func runSubscriptions(ctx context.Context, args []string, stdout, stderr io.Writ
 }
 
 func fetchAuthSnapshot(ctx context.Context) ([]byte, error) {
-	port := envOrDefault("PORT", "10001")
-	parsedPort, err := strconv.Atoi(port)
-	if err != nil || parsedPort < 1 || parsedPort > 65535 {
-		return nil, errors.New("invalid port")
+	address, err := loopbackAddress(os.LookupEnv)
+	if err != nil {
+		return nil, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort("127.0.0.1", port)+"/providers/auth", nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/providers/auth", nil)
 	if err != nil {
 		return nil, err
 	}

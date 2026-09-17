@@ -104,7 +104,14 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	if dataDir == "" {
 		dataDir = envOrDefault("DATA_DIR", "./data")
 	}
-	port := envOrDefault("PORT", "10001")
+	listenAddress := ""
+	if options.Listener == nil {
+		var err error
+		listenAddress, err = loopbackAddress(os.LookupEnv)
+		if err != nil {
+			return err
+		}
+	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
@@ -280,7 +287,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 
 	listener := options.Listener
 	if listener == nil {
-		listener, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+		listener, err = net.Listen("tcp", listenAddress)
 		if err != nil {
 			stopRuntime()
 			<-lifecycleDone
