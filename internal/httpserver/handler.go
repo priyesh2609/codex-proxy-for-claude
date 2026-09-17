@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +33,18 @@ type HandlerOptions struct {
 	Recorder        *meter.Recorder
 	BreakerSnapshot func() map[router.TargetID]router.CircuitSnapshot
 	BreakerTargets  []router.TargetID
+	RequestComplete func(RequestCompletion)
+}
+
+// RequestCompletion is a bounded, secret-free event emitted exactly once for
+// each protected Anthropic request after the handler returns.
+type RequestCompletion struct {
+	RequestID    string   `json:"request_id"`
+	Subscription string   `json:"subscription,omitempty"`
+	Alias        string   `json:"alias,omitempty"`
+	ActualModel  string   `json:"actual_model,omitempty"`
+	Status       int      `json:"status"`
+	Diagnostics  []string `json:"diagnostics,omitempty"`
 }
 
 type keyLookup interface {
@@ -44,6 +59,13 @@ type requestAuditContextKey struct{}
 type requestAudit struct {
 	logged atomic.Bool
 	key    atomic.Pointer[clientkeys.Record]
+
+	mu           sync.Mutex
+	subscription string
+	alias        string
+	actualModel  string
+	status       int
+	diagnostics  map[string]struct{}
 }
 
 func ClientKeyFromContext(ctx context.Context) (*clientkeys.Record, bool) {
@@ -74,6 +96,94 @@ func RequestLogged(ctx context.Context) bool {
 	}
 	audit, ok := ctx.Value(requestAuditContextKey{}).(*requestAudit)
 	return ok && audit != nil && audit.logged.Load()
+}
+
+func SetRequestRoute(ctx context.Context, subscription credentials.Subscription, alias, actualModel string) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.subscription = string(subscription)
+	audit.alias = alias
+	audit.actualModel = actualModel
+	audit.mu.Unlock()
+}
+
+func SetRequestAlias(ctx context.Context, alias string) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.alias = alias
+	audit.mu.Unlock()
+}
+
+func AddRequestDiagnostic(ctx context.Context, diagnostic string) {
+	if !allowedDiagnostic(diagnostic) {
+		return
+	}
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	if audit.diagnostics == nil {
+		audit.diagnostics = make(map[string]struct{})
+	}
+	audit.diagnostics[diagnostic] = struct{}{}
+	audit.mu.Unlock()
+}
+
+func SetRequestOutcome(ctx context.Context, status int) {
+	if status < 100 || status > 599 {
+		return
+	}
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.status = status
+	audit.mu.Unlock()
+}
+
+func requestAuditFromContext(ctx context.Context) *requestAudit {
+	if ctx == nil {
+		return nil
+	}
+	audit, _ := ctx.Value(requestAuditContextKey{}).(*requestAudit)
+	return audit
+}
+
+func allowedDiagnostic(value string) bool {
+	switch value {
+	case meter.DiagnosticDroppedDocument, meter.DiagnosticDroppedRedactedThinking,
+		meter.DiagnosticDroppedCacheControl, meter.DiagnosticThinkingContinuityMiss,
+		meter.DiagnosticUnknownResponseEvent, meter.DiagnosticImageUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+func auditSnapshot(ctx context.Context) RequestCompletion {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return RequestCompletion{}
+	}
+	audit.mu.Lock()
+	defer audit.mu.Unlock()
+	diagnostics := make([]string, 0, len(audit.diagnostics))
+	for value := range audit.diagnostics {
+		diagnostics = append(diagnostics, value)
+	}
+	sort.Strings(diagnostics)
+	return RequestCompletion{
+		Subscription: audit.subscription, Alias: audit.alias, ActualModel: audit.actualModel,
+		Status: audit.status, Diagnostics: diagnostics,
+	}
 }
 
 func NewHandlerWithKeys(statuses *health.Registry, maxRequestBody int64, keys keyLookup) http.Handler {
@@ -123,7 +233,7 @@ func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, opti
 	}
 	chain := withBodyLimit(maxRequestBody, options.Recorder, mux)
 	chain = withClientKey(options.Keys, options.Recorder, chain)
-	chain = withAuditFallback(options.Recorder, chain)
+	chain = withAuditFallback(options.Recorder, options.RequestComplete, chain)
 	return withRequestID(chain)
 }
 
@@ -226,24 +336,44 @@ func withBodyLimit(limit int64, recorder *meter.Recorder, next http.Handler) htt
 		}
 		if r.ContentLength > limit {
 			writeBodyLimitError(w, r)
-			recordAudit(r, recorder, clientKey(r), nil, bodyLimitStatus(r), meter.OriginGateway, "invalid_request_error", nil)
+			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), bodyLimitStatus(r), meter.OriginGateway, "invalid_request_error", nil)
 			return
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 		_ = r.Body.Close()
 		if err != nil {
+			if r.Context().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				zeroBytes(body)
+				writeClientCanceled(w)
+				recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), 499, meter.OriginClient, "client_canceled", nil)
+				return
+			}
+			zeroBytes(body)
 			writeBodyReadError(w, r)
-			recordAudit(r, recorder, clientKey(r), nil, http.StatusBadRequest, meter.OriginGateway, "invalid_request_error", nil)
+			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), http.StatusBadRequest, meter.OriginGateway, "invalid_request_error", nil)
+			return
+		}
+		if r.Context().Err() != nil {
+			zeroBytes(body)
+			writeClientCanceled(w)
+			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), 499, meter.OriginClient, "client_canceled", nil)
 			return
 		}
 		if int64(len(body)) > limit {
+			zeroBytes(body)
 			writeBodyLimitError(w, r)
-			recordAudit(r, recorder, clientKey(r), nil, bodyLimitStatus(r), meter.OriginGateway, "invalid_request_error", nil)
+			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), bodyLimitStatus(r), meter.OriginGateway, "invalid_request_error", nil)
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		next.ServeHTTP(w, r)
 	})
+}
+
+func zeroBytes(value []byte) {
+	for index := range value {
+		value[index] = 0
+	}
 }
 
 func writeBodyLimitError(w http.ResponseWriter, r *http.Request) {
@@ -325,23 +455,39 @@ func (w *auditResponseWriter) FlushError() error {
 	return http.ErrNotSupported
 }
 
-func withAuditFallback(recorder *meter.Recorder, next http.Handler) http.Handler {
+func withAuditFallback(recorder *meter.Recorder, complete func(RequestCompletion), next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isProtectedAnthropicPath(r.URL.Path) || recorder == nil {
+		if !isProtectedAnthropicPath(r.URL.Path) || (recorder == nil && complete == nil) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		capture := &auditResponseWriter{ResponseWriter: w}
 		next.ServeHTTP(capture, r)
-		if RequestLogged(r.Context()) {
-			return
-		}
 		status := capture.status
 		if status == 0 {
 			status = http.StatusOK
 		}
-		errorType := auditErrorType(status)
-		recordAudit(r, recorder, clientKeyOrAudit(r), pathSubscription(r.URL.Path), status, meter.OriginGateway, errorType, nil)
+		if !RequestLogged(r.Context()) {
+			errorType := auditErrorType(status)
+			recordAudit(r, recorder, clientKeyOrAudit(r), pathSubscription(r.URL.Path), status, meter.OriginGateway, errorType, nil)
+		}
+		if complete == nil {
+			return
+		}
+		event := auditSnapshot(r.Context())
+		event.RequestID, _ = RequestIDFromContext(r.Context())
+		if event.Status == 0 {
+			event.Status = status
+		}
+		if event.Subscription == "" {
+			if subscription := pathSubscription(r.URL.Path); subscription != nil {
+				event.Subscription = string(*subscription)
+			}
+		}
+		func() {
+			defer func() { _ = recover() }()
+			complete(event)
+		}()
 	})
 }
 
@@ -407,12 +553,14 @@ func recordAudit(r *http.Request, recorder *meter.Recorder, key *clientkeys.Reco
 		errorPointer = &errorValue
 	}
 	requestID, _ := RequestIDFromContext(r.Context())
+	diagnostics := auditSnapshot(r.Context()).Diagnostics
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
 	defer cancel()
 	recorder.RecordRequestLog(ctx, meter.RequestLogRow{
 		RequestID: requestID, User: user, Device: device, Application: application,
 		Surface: meter.SurfaceAnthropic, Subscription: subscription, Origin: origin,
 		Status: status, ErrorType: errorPointer, IncomingEndpoint: r.URL.Path, UpstreamEndpoint: upstream,
+		Diagnostics: diagnostics,
 	})
 	MarkRequestLogged(r.Context())
 }

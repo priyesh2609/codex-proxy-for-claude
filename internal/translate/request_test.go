@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -179,6 +180,9 @@ func TestTranslateRequestContinuityIsSubscriptionBoundAndPrefixUsesCiphertextNot
 		if bytes.Contains(translated.Body, ciphertext) || bytes.Contains(translated.Body, []byte(`"type":"reasoning"`)) {
 			t.Fatalf("continuity crossed boundary: %s", translated.Body)
 		}
+		if !reflect.DeepEqual(translated.Diagnostics, []string{translate.ThinkingContinuityMissDiagnostic}) {
+			t.Fatalf("continuity diagnostics = %#v", translated.Diagnostics)
+		}
 	}
 
 	tampered := request
@@ -189,6 +193,9 @@ func TestTranslateRequestContinuityIsSubscriptionBoundAndPrefixUsesCiphertextNot
 	}
 	if bytes.Contains(translated.Body, ciphertext) {
 		t.Fatal("tampered signature restored continuity")
+	}
+	if !reflect.DeepEqual(translated.Diagnostics, []string{translate.ThinkingContinuityMissDiagnostic}) {
+		t.Fatalf("tampered continuity diagnostics = %#v", translated.Diagnostics)
 	}
 
 	changedEffort := request

@@ -2,7 +2,10 @@ package surface_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -90,6 +93,55 @@ func TestPinnedModelAuditRetainsProxySubscriptionIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if subscription != string(credentials.Enterprise) {
+		t.Fatalf("subscription=%q", subscription)
+	}
+}
+
+type cancelingBody struct {
+	cancel context.CancelFunc
+}
+
+func (body *cancelingBody) Read([]byte) (int, error) {
+	body.cancel()
+	return 0, context.Canceled
+}
+
+func (*cancelingBody) Close() error { return nil }
+
+var _ io.ReadCloser = (*cancelingBody)(nil)
+
+func TestCanceledBodyReadIsClient499AndRetainsPinnedSubscription(t *testing.T) {
+	h := newHarness(t, testConfig(), testCatalogs())
+	ctx, cancel := context.WithCancel(context.Background())
+	request := httptest.NewRequest(http.MethodPost, "/s/enterprise/anthropic/v1/messages", nil).WithContext(ctx)
+	request.Body = &cancelingBody{cancel: cancel}
+	request.Header.Set("x-api-key", h.token)
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	if response.Code != 499 || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("response=%d ctx=%v body=%s", response.Code, ctx.Err(), response.Body.String())
+	}
+	var status int
+	var origin, subscription string
+	if err := h.db.QueryRow(`SELECT status,origin,subscription FROM request_log`).Scan(&status, &origin, &subscription); err != nil {
+		t.Fatal(err)
+	}
+	if status != 499 || origin != "client" || subscription != "enterprise" {
+		t.Fatalf("audit status=%d origin=%q subscription=%q", status, origin, subscription)
+	}
+}
+
+func TestPinnedInvalidJSONAuditRetainsPathSubscription(t *testing.T) {
+	h := newHarness(t, testConfig(), testCatalogs())
+	response := h.request(http.MethodPost, "/s/enterprise/anthropic/v1/messages", []byte(`{"model":`))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var subscription string
+	if err := h.db.QueryRow(`SELECT subscription FROM request_log`).Scan(&subscription); err != nil {
+		t.Fatal(err)
+	}
+	if subscription != "enterprise" {
 		t.Fatalf("subscription=%q", subscription)
 	}
 }

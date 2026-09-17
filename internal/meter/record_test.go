@@ -181,21 +181,43 @@ FROM usage_records WHERE request_id = 'req-usage'`).Scan(
 	logRow.AffinityTarget = &affinity
 	logRow.ErrorType = &errorType
 	logRow.UpstreamEndpoint = &upstream
+	logRow.Diagnostics = []string{DiagnosticThinkingContinuityMiss, DiagnosticDroppedDocument}
 	if !recorder.RecordRequestLog(context.Background(), logRow) {
 		t.Fatal("RecordRequestLog reported failure")
 	}
-	var gotSession, gotCache, gotAffinity, gotOrigin, gotError, gotIncoming, gotUpstream string
+	var gotSession, gotCache, gotAffinity, gotOrigin, gotError, gotIncoming, gotUpstream, gotDiagnostics string
 	if err := database.QueryRowContext(context.Background(), `
 SELECT session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens, affinity_target,
-       origin, error_type, incoming_endpoint, upstream_endpoint
+       origin, error_type, incoming_endpoint, upstream_endpoint, diagnostics
 FROM request_log WHERE request_id = 'req-log'`).Scan(
 		&gotSession, &gotCache, &cacheRead, &cacheWrite, &gotAffinity,
-		&gotOrigin, &gotError, &gotIncoming, &gotUpstream,
+		&gotOrigin, &gotError, &gotIncoming, &gotUpstream, &gotDiagnostics,
 	); err != nil {
 		t.Fatalf("SELECT on line after RecordRequestLog: %v", err)
 	}
 	if gotSession != sessionID || gotCache != cacheKey || cacheRead != 40 || cacheWrite != 15 || gotAffinity != affinity || gotOrigin != "provider" || gotError != errorType || gotIncoming != logRow.IncomingEndpoint || gotUpstream != upstream {
 		t.Fatalf("request log attribution mismatch: session=%q cache=%q read=%d write=%d affinity=%q origin=%q error=%q incoming=%q upstream=%q", gotSession, gotCache, cacheRead, cacheWrite, gotAffinity, gotOrigin, gotError, gotIncoming, gotUpstream)
+	}
+	if gotDiagnostics != `["dropped_document","thinking_continuity_miss"]` {
+		t.Fatalf("request diagnostics = %s", gotDiagnostics)
+	}
+}
+
+func TestRecorderRejectsUnknownRequestDiagnosticsWithoutPersistingThem(t *testing.T) {
+	database := openMeterStore(t)
+	var warnings []string
+	recorder := NewRecorder(database, RecorderOptions{Warn: func(message string) { warnings = append(warnings, message) }})
+	row := requestLogRow("unsafe-diagnostic", credentials.Pro)
+	row.Diagnostics = []string{"attacker controlled secret"}
+	if recorder.RecordRequestLog(context.Background(), row) {
+		t.Fatal("unknown request diagnostic was persisted")
+	}
+	if !reflect.DeepEqual(warnings, []string{WarningRequestLog}) {
+		t.Fatalf("warnings=%#v", warnings)
+	}
+	var count int
+	if err := database.QueryRowContext(context.Background(), `SELECT count(*) FROM request_log`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("request logs=%d err=%v", count, err)
 	}
 }
 

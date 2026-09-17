@@ -27,7 +27,7 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 	}
 
 	logColumns := tableColumns(t, database, "request_log")
-	for _, required := range []string{"request_id", "subscription", "session_id", "prompt_cache_key", "cache_read_tokens", "cache_write_tokens", "origin", "incoming_endpoint", "upstream_endpoint", "status"} {
+	for _, required := range []string{"request_id", "subscription", "session_id", "prompt_cache_key", "cache_read_tokens", "cache_write_tokens", "origin", "incoming_endpoint", "upstream_endpoint", "status", "diagnostics"} {
 		if !logColumns[required] {
 			t.Errorf("request_log missing column %q", required)
 		}

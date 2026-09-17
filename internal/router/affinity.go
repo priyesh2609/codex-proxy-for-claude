@@ -72,6 +72,24 @@ func (a *Affinity) Get(sessionID string) (TargetID, bool) {
 	return entry.target, true
 }
 
+// Peek returns the current target without extending its idle lifetime or
+// changing LRU order. It is intended for stateless advisory operations such as
+// token counting.
+func (a *Affinity) Peek(sessionID string) (TargetID, bool) {
+	if a == nil || sessionID == "" {
+		return "", false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	a.pruneExpired(now)
+	element, ok := a.entries[sessionID]
+	if !ok {
+		return "", false
+	}
+	return element.Value.(*affinityEntry).target, true
+}
+
 func (a *Affinity) Set(sessionID string, target TargetID) {
 	if a == nil || sessionID == "" || target == "" {
 		return

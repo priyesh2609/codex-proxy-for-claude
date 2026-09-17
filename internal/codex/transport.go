@@ -57,6 +57,10 @@ type ProviderError struct {
 	// Message is populated only for a small allowlist of bounded provider
 	// capability/context errors. Error deliberately never includes it.
 	Message string
+	// Type and Code are populated only from bounded identifier-shaped provider
+	// fields. Error deliberately never includes them.
+	Type string
+	Code string
 }
 
 func (e *ProviderError) Error() string {
@@ -205,11 +209,13 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 		if response.StatusCode == http.StatusUnauthorized {
 			c.markRuntimeNeedsReauth()
 		}
-		message := readProviderErrorMessage(response.Body)
+		details := readProviderErrorDetails(response.Body)
 		errorValue := classifyResponseError(response.StatusCode, response.Header, c.now())
 		var provider *ProviderError
 		if errors.As(errorValue, &provider) {
-			provider.Message = message
+			provider.Message = details.message
+			provider.Type = details.errorType
+			provider.Code = details.code
 		}
 		return nil, errorValue
 	}
@@ -407,34 +413,72 @@ func discardBounded(body io.ReadCloser) {
 	_ = body.Close()
 }
 
-func readProviderErrorMessage(body io.ReadCloser) string {
+type providerErrorDetails struct {
+	message   string
+	errorType string
+	code      string
+}
+
+func readProviderErrorDetails(body io.ReadCloser) providerErrorDetails {
 	if body == nil {
-		return ""
+		return providerErrorDetails{}
 	}
 	data, err := io.ReadAll(io.LimitReader(body, maxErrorBodyBytes+1))
 	_ = body.Close()
 	if err != nil || len(data) > maxErrorBodyBytes {
 		zero(data)
-		return ""
+		return providerErrorDetails{}
 	}
 	defer zero(data)
 	var envelope struct {
 		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
 		Error   struct {
 			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    string `json:"code"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(data, &envelope) != nil {
-		return ""
+		return providerErrorDetails{}
+	}
+	details := providerErrorDetails{errorType: safeProviderIdentifier(envelope.Error.Type), code: safeProviderIdentifier(envelope.Error.Code)}
+	if details.errorType == "" {
+		details.errorType = safeProviderIdentifier(envelope.Type)
+	}
+	if details.code == "" {
+		details.code = safeProviderIdentifier(envelope.Code)
 	}
 	message := strings.TrimSpace(envelope.Error.Message)
 	if message == "" {
 		message = strings.TrimSpace(envelope.Message)
 	}
-	if !safeProviderDetail(message) {
+	if safeProviderDetail(message) {
+		details.message = message
+	}
+	return details
+}
+
+func safeProviderIdentifier(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 64 {
 		return ""
 	}
-	return message
+	lower := strings.ToLower(value)
+	for _, forbidden := range []string{"bearer", "authorization", "refresh", "access", "id_token", "cdx", "secret", "eyj"} {
+		if strings.Contains(lower, forbidden) {
+			return ""
+		}
+	}
+	for _, character := range value {
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || character == '_' || character == '-' || character == '.' {
+			continue
+		}
+		return ""
+	}
+	return value
 }
 
 func safeProviderDetail(message string) bool {

@@ -3,8 +3,10 @@ package meter
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,6 +18,13 @@ import (
 const (
 	WarningUsageRecord = "meter: usage record write failed"
 	WarningRequestLog  = "meter: request log write failed"
+
+	DiagnosticDroppedDocument         = "dropped_document"
+	DiagnosticDroppedRedactedThinking = "dropped_redacted_thinking"
+	DiagnosticDroppedCacheControl     = "dropped_cache_control"
+	DiagnosticThinkingContinuityMiss  = "thinking_continuity_miss"
+	DiagnosticUnknownResponseEvent    = "unknown_response_event"
+	DiagnosticImageUnsupported        = "image_unsupported"
 )
 
 var (
@@ -72,6 +81,7 @@ type RequestLogRow struct {
 	ErrorType        *string
 	IncomingEndpoint string
 	UpstreamEndpoint *string
+	Diagnostics      []string
 }
 
 type RecorderOptions struct {
@@ -132,6 +142,10 @@ func (r *Recorder) RecordRequestLog(ctx context.Context, row RequestLogRow) bool
 	if r == nil || r.database == nil || !validRequestLogRow(row) {
 		return r.recordFailure(WarningRequestLog)
 	}
+	diagnostics, err := encodeDiagnostics(row.Diagnostics)
+	if err != nil {
+		return r.recordFailure(WarningRequestLog)
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -139,14 +153,15 @@ func (r *Recorder) RecordRequestLog(ctx context.Context, row RequestLogRow) bool
 INSERT INTO request_log(
     request_id, ts, user, device, application, surface, subscription,
     session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
-    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint,
+    diagnostics
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(request_id) DO NOTHING`,
 		row.RequestID, r.now().UTC().Format(time.RFC3339Nano), nullableString(row.User), nullableString(row.Device),
 		nullableString(row.Application), row.Surface, nullableSubscription(row.Subscription), nullableString(row.SessionID),
 		nullableString(row.PromptCacheKey), row.CacheReadTokens, row.CacheWriteTokens,
 		nullableString(row.AffinityTarget), row.Origin, row.Status, nullableString(row.ErrorType),
-		row.IncomingEndpoint, nullableString(row.UpstreamEndpoint),
+		row.IncomingEndpoint, nullableString(row.UpstreamEndpoint), diagnostics,
 	)
 	if err != nil {
 		return r.recordFailure(WarningRequestLog)
@@ -186,7 +201,39 @@ func validRequestLogRow(row RequestLogRow) bool {
 		(row.Subscription == nil || validSubscription(*row.Subscription)))
 	return requiredStrings(row.RequestID, row.IncomingEndpoint) && identityValid &&
 		row.Surface == SurfaceAnthropic && validOrigin(row.Origin) &&
-		validStatus(row.Status) && row.CacheReadTokens >= 0 && row.CacheWriteTokens >= 0
+		validStatus(row.Status) && row.CacheReadTokens >= 0 && row.CacheWriteTokens >= 0 && validDiagnostics(row.Diagnostics)
+}
+
+func validDiagnostics(values []string) bool {
+	for _, value := range values {
+		switch value {
+		case DiagnosticDroppedDocument, DiagnosticDroppedRedactedThinking, DiagnosticDroppedCacheControl,
+			DiagnosticThinkingContinuityMiss, DiagnosticUnknownResponseEvent, DiagnosticImageUnsupported:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func encodeDiagnostics(values []string) (string, error) {
+	if !validDiagnostics(values) {
+		return "", errors.New("invalid request diagnostics")
+	}
+	unique := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		unique[value] = struct{}{}
+	}
+	normalized := make([]string, 0, len(unique))
+	for value := range unique {
+		normalized = append(normalized, value)
+	}
+	sort.Strings(normalized)
+	if normalized == nil {
+		normalized = []string{}
+	}
+	encoded, err := json.Marshal(normalized)
+	return string(encoded), err
 }
 
 func validSubscription(subscription credentials.Subscription) bool {

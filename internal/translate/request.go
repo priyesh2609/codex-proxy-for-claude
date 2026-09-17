@@ -13,6 +13,8 @@ import (
 
 var invalidToolNameCharacters = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 
+const ThinkingContinuityMissDiagnostic = "thinking_continuity_miss"
+
 type ToolNameMap struct {
 	forward map[string]string
 	reverse map[string]string
@@ -45,6 +47,7 @@ type Translation struct {
 	PromptCacheKey string
 	SessionID      string
 	ToolNames      ToolNameMap
+	Diagnostics    []string
 }
 
 func (Translation) String() string   { return "[REDACTED_TRANSLATION]" }
@@ -129,7 +132,7 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 	for _, tool := range request.Tools {
 		tools = append(tools, responseTool{Type: "function", Name: names.forward[tool.Name], Description: tool.Description, Parameters: append(json.RawMessage(nil), tool.InputSchema...), Strict: true})
 	}
-	input, err := responseInput(request, names, context, store, hmacKey)
+	input, continuityMiss, err := responseInput(request, names, context, store, hmacKey)
 	if err != nil {
 		return Translation{}, err
 	}
@@ -173,7 +176,11 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 		return Translation{}, errors.New("encode request prefix")
 	}
 	digest := sha256.Sum256(prefix)
-	return Translation{Body: body, PrefixSHA: hex.EncodeToString(digest[:]), PromptCacheKey: cacheKey, SessionID: cacheKey, ToolNames: names}, nil
+	translation := Translation{Body: body, PrefixSHA: hex.EncodeToString(digest[:]), PromptCacheKey: cacheKey, SessionID: cacheKey, ToolNames: names}
+	if continuityMiss {
+		translation.Diagnostics = []string{ThinkingContinuityMissDiagnostic}
+	}
+	return translation, nil
 }
 
 func marshalPrefix(instructions *string, input []any, tools []responseTool, effort canonical.Effort) ([]byte, error) {
@@ -213,8 +220,9 @@ func buildToolNames(tools []canonical.Tool) (ToolNameMap, error) {
 	return names, nil
 }
 
-func responseInput(request canonical.Request, names ToolNameMap, context canonical.PipelineContext, store *SigStore, hmacKey []byte) ([]any, error) {
+func responseInput(request canonical.Request, names ToolNameMap, context canonical.PipelineContext, store *SigStore, hmacKey []byte) ([]any, bool, error) {
 	input := make([]any, 0, len(request.Messages))
+	continuityMiss := false
 	for _, message := range request.Messages {
 		var content []responseContent
 		flush := func() {
@@ -233,7 +241,7 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 				content = append(content, responseContent{Type: typeName, Text: part.Text})
 			case canonical.PartImage:
 				if message.Role != "user" {
-					return nil, errors.New("invalid request")
+					return nil, false, errors.New("invalid request")
 				}
 				url := part.Image.URL
 				if url == "" {
@@ -244,7 +252,7 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 				flush()
 				name, exists := names.forward[part.ToolName]
 				if !exists {
-					return nil, errors.New("invalid request")
+					return nil, false, errors.New("invalid request")
 				}
 				input = append(input, responseFunctionCall{Type: "function_call", CallID: part.ToolUseID, Name: name, Arguments: string(part.ToolInput), Status: "completed"})
 			case canonical.PartToolResult:
@@ -258,6 +266,7 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 				flush()
 				encrypted, ok := store.Lookup(part.Signature, context.Subscription, hmacKey, context.DropContinuity)
 				if !ok {
+					continuityMiss = true
 					continue
 				}
 				reasoning := responseReasoningInput{Type: "reasoning", EncryptedContent: string(encrypted)}
@@ -267,12 +276,12 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 				}
 				input = append(input, reasoning)
 			default:
-				return nil, errors.New("invalid request")
+				return nil, false, errors.New("invalid request")
 			}
 		}
 		flush()
 	}
-	return input, nil
+	return input, continuityMiss, nil
 }
 
 func responseToolChoice(choice canonical.ToolChoice, names ToolNameMap) any {

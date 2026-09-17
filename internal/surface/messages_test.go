@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -135,7 +136,7 @@ func TestOverflowRebuildsRequestAndDropsCrossSubscriptionContinuity(t *testing.T
 			mu.Lock()
 			enterpriseBody = append([]byte(nil), request.Body...)
 			mu.Unlock()
-			return &sliceStream{frames: textFrames("overflow", 7, 2)}, nil
+			return &sliceStream{frames: textFrames("overflow", 777, 2)}, nil
 		},
 	}
 	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
@@ -183,6 +184,73 @@ func TestOverflowRebuildsRequestAndDropsCrossSubscriptionContinuity(t *testing.T
 	}
 	if !h.breaker.IsOpen("pro:gpt-5.5") {
 		t.Fatal("rate limited Pro target did not open")
+	}
+	var requestID, logSubscription, usageSubscription, requestedModel, actualModel, diagnostics string
+	var cacheRead, cacheWrite, input, output, reasoning int64
+	var ttft *int64
+	var status int
+	if err := h.db.QueryRow(`
+SELECT l.request_id,l.subscription,l.cache_read_tokens,l.cache_write_tokens,l.status,l.diagnostics,
+       u.subscription,u.requested_model,u.actual_model,u.input_tokens,u.output_tokens,u.reasoning_tokens,u.ttft_ms
+FROM request_log l JOIN usage_records u ON u.request_id=l.request_id`).Scan(
+		&requestID, &logSubscription, &cacheRead, &cacheWrite, &status, &diagnostics,
+		&usageSubscription, &requestedModel, &actualModel, &input, &output, &reasoning, &ttft,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if requestID == "" || logSubscription != "enterprise" || usageSubscription != "enterprise" || requestedModel != "gpt" || actualModel != "gpt-5.5" || status != 200 || input != 777 || output != 2 || cacheRead != 0 || cacheWrite != 0 || reasoning != 0 || ttft == nil || *ttft < 0 {
+		t.Fatalf("overflow accounting id=%q logSub=%q usageSub=%q requested=%q actual=%q status=%d input=%d output=%d read=%d write=%d reasoning=%d ttft=%v", requestID, logSubscription, usageSubscription, requestedModel, actualModel, status, input, output, cacheRead, cacheWrite, reasoning, ttft)
+	}
+	if diagnostics != `["thinking_continuity_miss"]` {
+		t.Fatalf("overflow diagnostics=%s", diagnostics)
+	}
+	var logCount, usageCount int
+	_ = h.db.QueryRow(`SELECT count(*) FROM request_log`).Scan(&logCount)
+	_ = h.db.QueryRow(`SELECT count(*) FROM usage_records`).Scan(&usageCount)
+	if logCount != 1 || usageCount != 1 {
+		t.Fatalf("overflow rows log=%d usage=%d", logCount, usageCount)
+	}
+	completed := h.logs.snapshot()
+	if len(completed) != 1 || completed[0].RequestID != requestID || completed[0].Subscription != "enterprise" || completed[0].Alias != "gpt" || completed[0].ActualModel != "gpt-5.5" || completed[0].Status != 200 || !reflect.DeepEqual(completed[0].Diagnostics, []string{"thinking_continuity_miss"}) {
+		t.Fatalf("structured completion=%#v", completed)
+	}
+	affinitySize := h.affinity.Len()
+	countRequest := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages/count_tokens", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"same session"}]}`))
+	countRequest.Header.Set("x-api-key", h.token)
+	countRequest.Header.Set("content-type", "application/json")
+	countRequest.Header.Set("x-claude-code-session-id", "session-1")
+	countResponse := httptest.NewRecorder()
+	h.handler.ServeHTTP(countResponse, countRequest)
+	var count struct {
+		InputTokens int64 `json:"input_tokens"`
+	}
+	if countResponse.Code != http.StatusOK || json.Unmarshal(countResponse.Body.Bytes(), &count) != nil || count.InputTokens != 777 {
+		t.Fatalf("post-overflow count status=%d body=%s count=%d", countResponse.Code, countResponse.Body.String(), count.InputTokens)
+	}
+	if h.affinity.Len() != affinitySize {
+		t.Fatalf("count_tokens mutated affinity size from %d to %d", affinitySize, h.affinity.Len())
+	}
+}
+
+func TestDroppedAndUnknownContentDiagnosticsArePersistedAsAllowlistedFlags(t *testing.T) {
+	frames := append([]codex.Frame{{Event: "response.future_event", Data: []byte(`{"type":"response.future_event","attacker":"not logged"}`)}}, textFrames("ok", 1, 1)...)
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: frames}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	body := []byte(`{"model":"gpt","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}},{"type":"document","title":"drop"},{"type":"redacted_thinking","data":"drop"}]}]}`)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", body)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var diagnostics string
+	if err := h.db.QueryRow(`SELECT diagnostics FROM request_log`).Scan(&diagnostics); err != nil {
+		t.Fatal(err)
+	}
+	if diagnostics != `["dropped_cache_control","dropped_document","dropped_redacted_thinking","unknown_response_event"]` || strings.Contains(diagnostics, "attacker") {
+		t.Fatalf("diagnostics=%s", diagnostics)
 	}
 }
 
@@ -311,6 +379,30 @@ func TestProviderAuthFailureOverflowsBareWithoutStrikeButPinnedReturns401(t *tes
 	}
 }
 
+func TestProviderAttemptExhaustionRetainsProviderOrigin(t *testing.T) {
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return nil, &codex.ProviderError{StatusCode: http.StatusUnauthorized, Kind: codex.ErrorAuth}
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return nil, &codex.ProviderError{StatusCode: http.StatusUnauthorized, Kind: codex.ErrorAuth}
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "2" {
+		t.Fatalf("response=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+	}
+	var origin, subscription string
+	var status int
+	if err := h.db.QueryRow(`SELECT origin,subscription,status FROM request_log`).Scan(&origin, &subscription, &status); err != nil {
+		t.Fatal(err)
+	}
+	if origin != "provider" || subscription != "enterprise" || status != http.StatusServiceUnavailable {
+		t.Fatalf("origin=%q subscription=%q status=%d", origin, subscription, status)
+	}
+}
+
 func TestResponseFailedIsServerFailureAndRetriesOnlyBeforeCommit(t *testing.T) {
 	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"error":{"code":"upstream_error"}}}`)}
 	clients := map[credentials.Subscription]surface.StreamResponses{
@@ -432,7 +524,30 @@ func TestProviderImageAndContextErrorsAreNativeAndNotRetried(t *testing.T) {
 			if response.Code != 400 || calls != 1 || !strings.Contains(response.Body.String(), test.message) || !strings.Contains(response.Body.String(), "invalid_request_error") {
 				t.Fatalf("response=%d calls=%d body=%s", response.Code, calls, response.Body.String())
 			}
+			var diagnostics string
+			if err := h.db.QueryRow(`SELECT diagnostics FROM request_log`).Scan(&diagnostics); err != nil {
+				t.Fatal(err)
+			}
+			if test.name == "image" && diagnostics != `["image_unsupported"]` {
+				t.Fatalf("image diagnostics=%s", diagnostics)
+			}
+			if test.name == "context" && diagnostics != `[]` {
+				t.Fatalf("context diagnostics=%s", diagnostics)
+			}
 		})
+	}
+}
+
+func TestGenericProvider4xxReturnsOnlySanitizedTypeAndCode(t *testing.T) {
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return nil, &codex.ProviderError{StatusCode: 400, Kind: codex.ErrorUpstream4xx, Type: "invalid_request_error", Code: "unsupported_value"}
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "type=invalid_request_error") || !strings.Contains(response.Body.String(), "code=unsupported_value") || strings.Contains(response.Body.String(), "private") {
+		t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
 	}
 }
 

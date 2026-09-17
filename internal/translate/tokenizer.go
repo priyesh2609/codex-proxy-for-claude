@@ -29,7 +29,7 @@ func CountLocalTokensWithContext(request canonical.Request, context canonical.Pi
 	if err != nil {
 		return 0, errors.New("invalid request")
 	}
-	input, err := responseInput(request, names, context, store, hmacKey)
+	input, _, err := responseInput(request, names, context, store, hmacKey)
 	if err != nil {
 		return 0, err
 	}

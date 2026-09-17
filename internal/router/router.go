@@ -378,6 +378,13 @@ func (r *Router) BreakerSnapshot() map[TargetID]CircuitSnapshot {
 	return r.breaker.Snapshot()
 }
 
+func (r *Router) AffinityTarget(sessionID string) (TargetID, bool) {
+	if r == nil {
+		return "", false
+	}
+	return r.affinity.Peek(sessionID)
+}
+
 func (r *Router) attemptUnavailable(target TargetID, attempts []AttemptOutcome) (UnavailableReason, time.Duration, bool) {
 	for _, attempt := range attempts {
 		attemptTarget, kind, retryAfter, valid := r.breaker.classifyOutcome(attempt)

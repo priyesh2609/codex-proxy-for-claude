@@ -109,10 +109,13 @@ type messageState struct {
 	cacheWrite     int64
 	upstream       bool
 	usageRecorded  bool
+	requestedModel string
+	actualModel    string
+	diagnostics    map[string]struct{}
 }
 
 func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientkeys.Record, pin *credentials.Subscription) {
-	state := &messageState{status: http.StatusInternalServerError, origin: meter.OriginGateway, sessionID: r.Header.Get("x-claude-code-session-id")}
+	state := &messageState{status: http.StatusInternalServerError, origin: meter.OriginGateway, sessionID: r.Header.Get("x-claude-code-session-id"), subscription: cloneSubscription(pin)}
 	defer h.recordMessageLog(r, key, state)
 	body, err := readRequestBody(r)
 	if err != nil {
@@ -120,7 +123,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		writeError(w, state.status, state.errorType, "invalid request")
 		return
 	}
-	request, _, err := canonical.ParseAnthropic(body, state.sessionID)
+	request, parseDiagnostics, err := canonical.ParseAnthropic(body, state.sessionID)
 	zero(body)
 	if err != nil {
 		state.status, state.errorType = http.StatusBadRequest, "invalid_request_error"
@@ -128,6 +131,9 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		return
 	}
 	requestedModel := request.Model
+	state.requestedModel = requestedModel
+	httpserver.SetRequestAlias(r.Context(), requestedModel)
+	state.addParseDiagnostics(r.Context(), parseDiagnostics)
 	request.Model = strings.TrimSuffix(request.Model, "[1m]")
 	oneMillion := strings.HasSuffix(requestedModel, "[1m]")
 	catalogs := h.catalogSnapshot()
@@ -152,6 +158,9 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			},
 		})
 		if resolveErr != nil {
+			if upstreamAttempts.Load() > 0 {
+				state.origin = meter.OriginProvider
+			}
 			state.status = resolveStatus(resolveErr, len(attempts) > 0)
 			state.errorType = resolveErrorType(resolveErr, len(attempts) > 0)
 			setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
@@ -160,6 +169,8 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		}
 		state.subscription = subscriptionPointer(resolution.Subscription)
 		state.affinityTarget = string(resolution.TargetID)
+		state.actualModel = resolution.Model
+		httpserver.SetRequestRoute(r.Context(), resolution.Subscription, requestedModel, resolution.Model)
 		lease, decision := h.deps.Limiter.Acquire(resolution.Subscription, h.deps.Limits)
 		if !decision.Allowed {
 			h.deps.Router.Release(resolution.Permit)
@@ -186,6 +197,11 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			return
 		}
 		state.promptCacheKey = translation.PromptCacheKey
+		for _, diagnostic := range translation.Diagnostics {
+			if diagnostic == translate.ThinkingContinuityMissDiagnostic {
+				state.addDiagnostic(r.Context(), meter.DiagnosticThinkingContinuityMiss)
+			}
+		}
 		client := h.deps.Clients[resolution.Subscription]
 		if client == nil {
 			zero(translation.Body)
@@ -217,7 +233,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 				}
 				state.origin = meter.OriginProvider
 				setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
-				h.writeProviderError(w, state, upstreamErr)
+				h.writeProviderError(w, r.Context(), state, upstreamErr)
 				return
 			}
 			outcome, retry := h.settleFailure(resolution.Permit, upstreamErr)
@@ -227,11 +243,14 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			}
 			state.origin = meter.OriginProvider
 			setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
-			h.writeProviderError(w, state, upstreamErr)
+			h.writeProviderError(w, r.Context(), state, upstreamErr)
 			return
 		}
 
 		result := h.consumeStream(w, r, request.Stream, stream, pipeline, requestedModel, translation.ToolNames, startedAt, resolution.Subscription, &upstreamAttempts)
+		for _, diagnostic := range result.diagnostics {
+			state.addDiagnostic(r.Context(), diagnostic)
+		}
 		_ = stream.Close()
 		lease.Release()
 		if result.err != nil {
@@ -291,17 +310,25 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 }
 
 type consumeResult struct {
-	raw        canonical.ProviderUsage
-	ttft       *int64
-	err        error
-	committed  bool
-	downstream bool
+	raw         canonical.ProviderUsage
+	ttft        *int64
+	err         error
+	committed   bool
+	downstream  bool
+	diagnostics []string
 }
 
 func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streaming bool, stream FrameStream, pipeline canonical.PipelineContext, requestedModel string, names translate.ToolNameMap, started time.Time, subscription credentials.Subscription, upstreamAttempts *atomic.Int64) consumeResult {
-	translator := translate.NewEventTranslator(pipeline, requestedModel, names, h.deps.SigStore, h.deps.SignatureKey, translate.EventOptions{ScaleDiagnostics: h.deps.Scale})
-	events := make([]canonical.Event, 0, 16)
 	result := consumeResult{}
+	translator := translate.NewEventTranslator(pipeline, requestedModel, names, h.deps.SigStore, h.deps.SignatureKey, translate.EventOptions{
+		ScaleDiagnostics: h.deps.Scale,
+		UnknownEvent: func(value string) {
+			if value == translate.UnknownEventDiagnostic {
+				result.diagnostics = append(result.diagnostics, meter.DiagnosticUnknownResponseEvent)
+			}
+		},
+	})
+	events := make([]canonical.Event, 0, 16)
 	for {
 		frame, err := stream.Next()
 		if err != nil {
@@ -420,7 +447,7 @@ func (h *Handler) settleFailure(permit router.Permit, err error) (router.Attempt
 	}
 }
 
-func (h *Handler) writeProviderError(w http.ResponseWriter, state *messageState, err error) {
+func (h *Handler) writeProviderError(w http.ResponseWriter, ctx context.Context, state *messageState, err error) {
 	var provider *codex.ProviderError
 	if !errors.As(err, &provider) {
 		state.status, state.errorType = http.StatusBadGateway, "api_error"
@@ -439,13 +466,30 @@ func (h *Handler) writeProviderError(w http.ResponseWriter, state *messageState,
 		state.status, state.errorType = http.StatusBadRequest, "invalid_request_error"
 		message := provider.Message
 		if message == "" {
-			message = "upstream rejected request"
+			message = sanitizedProviderRejection(provider)
 		}
 		writeError(w, state.status, state.errorType, message)
+		if imageUnsupported(message) {
+			state.addDiagnostic(ctx, meter.DiagnosticImageUnsupported)
+		}
 	default:
 		state.status, state.errorType = http.StatusBadGateway, "api_error"
 		writeError(w, state.status, state.errorType, "upstream request failed")
 	}
+}
+
+func sanitizedProviderRejection(provider *codex.ProviderError) string {
+	parts := make([]string, 0, 2)
+	if provider != nil && provider.Type != "" {
+		parts = append(parts, "type="+provider.Type)
+	}
+	if provider != nil && provider.Code != "" {
+		parts = append(parts, "code="+provider.Code)
+	}
+	if len(parts) == 0 {
+		return "upstream rejected request"
+	}
+	return "upstream rejected request (" + strings.Join(parts, ", ") + ")"
 }
 
 func (h *Handler) aliasAttemptLimit(alias string) int {
@@ -474,6 +518,7 @@ func (h *Handler) recordMessageLog(r *http.Request, key *clientkeys.Record, stat
 		value := codex.ResponsesURL
 		upstream = &value
 	}
+	httpserver.SetRequestOutcome(r.Context(), state.status)
 	recordContext, cancelRecord := detachedContext(r.Context())
 	h.deps.Recorder.RecordRequestLog(recordContext, meter.RequestLogRow{
 		RequestID: requestID(r), User: &user, Device: &device, Application: &application,
@@ -481,9 +526,45 @@ func (h *Handler) recordMessageLog(r *http.Request, key *clientkeys.Record, stat
 		PromptCacheKey: promptCacheKey, CacheReadTokens: state.cacheRead, CacheWriteTokens: state.cacheWrite,
 		AffinityTarget: affinity, Origin: state.origin, Status: state.status, ErrorType: errorType,
 		IncomingEndpoint: r.URL.Path, UpstreamEndpoint: upstream,
+		Diagnostics: state.diagnosticList(),
 	})
 	cancelRecord()
 	httpserver.MarkRequestLogged(r.Context())
+}
+
+func (state *messageState) addParseDiagnostics(ctx context.Context, diagnostics canonical.Diagnostics) {
+	if diagnostics.DroppedDocument {
+		state.addDiagnostic(ctx, meter.DiagnosticDroppedDocument)
+	}
+	if diagnostics.DroppedRedactedThinking {
+		state.addDiagnostic(ctx, meter.DiagnosticDroppedRedactedThinking)
+	}
+	if diagnostics.DroppedCacheControl {
+		state.addDiagnostic(ctx, meter.DiagnosticDroppedCacheControl)
+	}
+}
+
+func (state *messageState) addDiagnostic(ctx context.Context, diagnostic string) {
+	if state.diagnostics == nil {
+		state.diagnostics = make(map[string]struct{})
+	}
+	state.diagnostics[diagnostic] = struct{}{}
+	httpserver.AddRequestDiagnostic(ctx, diagnostic)
+}
+
+func (state *messageState) diagnosticList() []string {
+	values := make([]string, 0, len(state.diagnostics))
+	for value := range state.diagnostics {
+		values = append(values, value)
+	}
+	sort.Strings(values)
+	return values
+}
+
+func imageUnsupported(message string) bool {
+	lower := strings.ToLower(message)
+	return (strings.Contains(lower, "image input") || strings.Contains(lower, "images")) &&
+		(strings.Contains(lower, "not supported") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "does not support"))
 }
 
 func detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -526,6 +607,14 @@ func classifiedStreamFailure(err error) error {
 
 func subscriptionPointer(value credentials.Subscription) *credentials.Subscription {
 	copy := value
+	return &copy
+}
+
+func cloneSubscription(value *credentials.Subscription) *credentials.Subscription {
+	if value == nil {
+		return nil
+	}
+	copy := *value
 	return &copy
 }
 
@@ -678,6 +767,7 @@ func (h *Handler) models(pin *credentials.Subscription, catalogs map[credentials
 
 type filteredTarget struct {
 	target router.Target
+	id     router.TargetID
 	model  codex.Model
 	weight int
 }
@@ -709,7 +799,7 @@ func (h *Handler) filteredAliasTargets(alias config.Alias, pin *credentials.Subs
 		}
 		for _, live := range catalogs[target.Subscription] {
 			if live.ID == target.Model {
-				result = append(result, filteredTarget{target: target, model: live, weight: candidate.Weight})
+				result = append(result, filteredTarget{target: target, id: target.ID(h.deps.Config.ModelNamespaceSeparator), model: live, weight: candidate.Weight})
 				break
 			}
 		}
@@ -741,12 +831,14 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	}
 	defer zero(data)
 	sessionID := r.Header.Get("x-claude-code-session-id")
-	request, _, err := canonical.ParseAnthropic(data, sessionID)
+	request, diagnostics, err := canonical.ParseAnthropic(data, sessionID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid request")
 		return
 	}
 	requestedModel := request.Model
+	httpserver.SetRequestAlias(r.Context(), requestedModel)
+	addCountDiagnostics(r.Context(), diagnostics)
 	request.Model = strings.TrimSuffix(request.Model, "[1m]")
 	catalogs := h.catalogSnapshot()
 	alias, exists := h.deps.Config.Aliases[request.Model]
@@ -755,12 +847,14 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 		return
 	}
 	targets := h.filteredAliasTargets(alias, pin, catalogs)
-	chosen, ok := statelessTarget(targets)
+	preferred, _ := h.deps.Router.AffinityTarget(sessionID)
+	chosen, ok := statelessTarget(targets, preferred)
 	if !ok {
 		writeError(w, http.StatusNotFound, "not_found_error", "model not found")
 		return
 	}
 	resolution := router.Resolution{Subscription: chosen.target.Subscription, Model: chosen.target.Model}
+	httpserver.SetRequestRoute(r.Context(), resolution.Subscription, requestedModel, resolution.Model)
 	metadata := modelMetadata(catalogs[resolution.Subscription], resolution.Model)
 	context := pipelineContext(resolution, key.ID, sessionID, strings.HasSuffix(requestedModel, "[1m]"), metadata)
 	local, err := translate.CountLocalTokensWithContext(request, context, h.deps.SigStore, h.deps.SignatureKey)
@@ -774,7 +868,26 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	}{InputTokens: count})
 }
 
-func statelessTarget(targets []filteredTarget) (filteredTarget, bool) {
+func addCountDiagnostics(ctx context.Context, diagnostics canonical.Diagnostics) {
+	if diagnostics.DroppedDocument {
+		httpserver.AddRequestDiagnostic(ctx, meter.DiagnosticDroppedDocument)
+	}
+	if diagnostics.DroppedRedactedThinking {
+		httpserver.AddRequestDiagnostic(ctx, meter.DiagnosticDroppedRedactedThinking)
+	}
+	if diagnostics.DroppedCacheControl {
+		httpserver.AddRequestDiagnostic(ctx, meter.DiagnosticDroppedCacheControl)
+	}
+}
+
+func statelessTarget(targets []filteredTarget, preferred router.TargetID) (filteredTarget, bool) {
+	if preferred != "" {
+		for _, target := range targets {
+			if target.id == preferred {
+				return target, true
+			}
+		}
+	}
 	for _, target := range targets {
 		if target.weight > 0 {
 			return target, true

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +38,24 @@ type harness struct {
 	limiter  surface.LocalLimiter
 	sigStore *translate.SigStore
 	sigKey   []byte
+	logs     *completionLog
+}
+
+type completionLog struct {
+	mu     sync.Mutex
+	events []httpserver.RequestCompletion
+}
+
+func (log *completionLog) add(event httpserver.RequestCompletion) {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	log.events = append(log.events, event)
+}
+
+func (log *completionLog) snapshot() []httpserver.RequestCompletion {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	return append([]httpserver.RequestCompletion(nil), log.events...)
 }
 
 func newHarness(t *testing.T, cfg config.Config, catalogs map[credentials.Subscription][]codex.Model) harness {
@@ -116,6 +135,7 @@ func newHarnessWithCatalogLookup(t *testing.T, cfg config.Config, lookup surface
 	}
 	sigKey := make([]byte, 32)
 	recorder := meter.NewRecorder(database, meter.RecorderOptions{})
+	completions := &completionLog{}
 	wrappedClients := make(map[credentials.Subscription]surface.StreamResponses, len(clients))
 	for subscription := range clients {
 		subscription := subscription
@@ -136,9 +156,9 @@ func newHarnessWithCatalogLookup(t *testing.T, cfg config.Config, lookup surface
 		t.Fatal(err)
 	}
 	handler := httpserver.NewHandlerWithOptions(statuses, cfg.Settings.MaxRequestBody, httpserver.HandlerOptions{
-		Keys: clientkeys.New(database), Anthropic: anthropic, Recorder: recorder,
+		Keys: clientkeys.New(database), Anthropic: anthropic, Recorder: recorder, RequestComplete: completions.add,
 	})
-	return harness{t: t, handler: handler, token: issued.Plaintext, db: database, breaker: breaker, affinity: affinity, limiter: limiter, sigStore: sigStore, sigKey: sigKey}
+	return harness{t: t, handler: handler, token: issued.Plaintext, db: database, breaker: breaker, affinity: affinity, limiter: limiter, sigStore: sigStore, sigKey: sigKey, logs: completions}
 }
 
 type acquireRaceLimiter struct {

@@ -245,6 +245,14 @@ ALTER TABLE subscription_model_catalog
     ADD COLUMN supports_image INTEGER NOT NULL DEFAULT 0 CHECK (supports_image IN (0, 1));
 `,
 	},
+	{
+		version: 8,
+		name:    "request_log_diagnostics",
+		sql: `
+ALTER TABLE request_log
+    ADD COLUMN diagnostics TEXT NOT NULL DEFAULT '[]';
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

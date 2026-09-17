@@ -55,6 +55,23 @@ func TestAffinityIdleTTLRefreshesOnRead(t *testing.T) {
 	}
 }
 
+func TestAffinityPeekDoesNotRefreshIdleTTL(t *testing.T) {
+	clock := newFakeClock()
+	affinity, err := router.NewAffinity(router.AffinityOptions{TTL: 10 * time.Second, Capacity: 2, Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	affinity.Set("session", "enterprise:gpt-5.5")
+	clock.Advance(9 * time.Second)
+	if got, ok := affinity.Peek("session"); !ok || got != "enterprise:gpt-5.5" {
+		t.Fatalf("Peek()=%q,%v", got, ok)
+	}
+	clock.Advance(2 * time.Second)
+	if _, ok := affinity.Peek("session"); ok {
+		t.Fatal("Peek refreshed the idle TTL")
+	}
+}
+
 func TestAffinityEvictsLeastRecentlyUsedAndRemainsBounded(t *testing.T) {
 	clock := newFakeClock()
 	affinity, err := router.NewAffinity(router.AffinityOptions{

@@ -304,15 +304,19 @@ func TestResponses401RetryRebuildsHeadersAndBodyFromRefreshedSnapshot(t *testing
 
 func TestProviderErrorDetailsAllowOnlyBoundedRecognizedMessages(t *testing.T) {
 	tests := []struct {
-		name string
-		body string
-		want string
+		name     string
+		body     string
+		want     string
+		wantType string
+		wantCode string
 	}{
-		{"context", `{"error":{"message":"request exceeds the context window"}}`, "request exceeds the context window"},
-		{"image", `{"error":{"message":"image input is not supported"}}`, "image input is not supported"},
-		{"arbitrary", `{"error":{"message":"internal details should stay private"}}`, ""},
-		{"token-like", `{"error":{"message":"image input is not supported Bearer secret"}}`, ""},
-		{"oversized", `{"error":{"message":"image input is not supported ` + strings.Repeat("x", 1024) + `"}}`, ""},
+		{"context", `{"error":{"message":"request exceeds the context window"}}`, "request exceeds the context window", "", ""},
+		{"image", `{"error":{"message":"image input is not supported"}}`, "image input is not supported", "", ""},
+		{"sanitized type code", `{"error":{"type":"invalid_request_error","code":"unsupported_value","message":"internal details should stay private"}}`, "", "invalid_request_error", "unsupported_value"},
+		{"top level type code", `{"type":"invalid_request_error","code":"bad.model"}`, "", "invalid_request_error", "bad.model"},
+		{"arbitrary", `{"error":{"message":"internal details should stay private"}}`, "", "", ""},
+		{"token-like", `{"error":{"type":"Bearer_secret","code":"cdx_secret","message":"image input is not supported Bearer secret"}}`, "", "", ""},
+		{"oversized", `{"error":{"type":"` + strings.Repeat("x", 80) + `","message":"image input is not supported ` + strings.Repeat("x", 1024) + `"}}`, "", "", ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -328,8 +332,8 @@ func TestProviderErrorDetailsAllowOnlyBoundedRecognizedMessages(t *testing.T) {
 			}
 			_, err = client.StreamResponses(context.Background(), ResponsesRequest{Body: []byte(`{}`)})
 			var provider *ProviderError
-			if !errors.As(err, &provider) || provider.Message != test.want {
-				t.Fatalf("provider error=%#v, want message %q", provider, test.want)
+			if !errors.As(err, &provider) || provider.Message != test.want || provider.Type != test.wantType || provider.Code != test.wantCode {
+				t.Fatalf("provider error=%#v, want message/type/code %q/%q/%q", provider, test.want, test.wantType, test.wantCode)
 			}
 			if strings.Contains(provider.Error(), test.want) && test.want != "" {
 				t.Fatalf("safe detail leaked through generic Error(): %q", provider.Error())

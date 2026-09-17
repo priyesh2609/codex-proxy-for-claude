@@ -127,9 +127,8 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 		return err
 	}
 	defer closeStore(database, options)
-	warn := func(message string) {
-		fmt.Fprintf(stderr, "%s: warning: %s\n", binaryName, message)
-	}
+	runtimeLog := newRuntimeLogger(stderr)
+	warn := runtimeLog.warning
 	prune := options.RetentionPrune
 	if prune == nil {
 		prune = meter.NewRecorder(database, meter.RecorderOptions{}).Prune
@@ -287,6 +286,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	serveErr := httpserver.Serve(runtimeContext, listener, httpserver.NewHandlerWithOptions(statuses, cfg.Settings.MaxRequestBody, httpserver.HandlerOptions{
 		Keys: clientkeys.New(database), Anthropic: anthropicSurface, Recorder: recorder,
 		BreakerSnapshot: routes.BreakerSnapshot, BreakerTargets: breakerTargets,
+		RequestComplete: runtimeLog.request,
 	}), 10*time.Second)
 	stopRuntime()
 	lifecycleErr := <-lifecycleDone
