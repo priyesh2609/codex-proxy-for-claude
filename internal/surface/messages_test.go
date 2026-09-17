@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/meter"
@@ -662,6 +663,95 @@ func TestCommittedResponseFailedRequestRejectionEmitsNativeSSEErrorWithoutOverfl
 	}
 	if status != http.StatusBadRequest {
 		t.Fatalf("request log status=%d want=%d", status, http.StatusBadRequest)
+	}
+}
+
+func TestFailedResponseWithUsageIsMeteredAtMappedStatus(t *testing.T) {
+	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"message":"image input is not supported"},"usage":{"input_tokens":5,"output_tokens":0}}}`)}
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: []codex.Frame{failed}}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var subscription string
+	var input, output int64
+	var status int
+	if err := h.db.QueryRow(`SELECT subscription,input_tokens,output_tokens,status FROM usage_records`).Scan(&subscription, &input, &output, &status); err != nil {
+		t.Fatal(err)
+	}
+	if subscription != "pro" || input != 5 || output != 0 || status != http.StatusBadRequest {
+		t.Fatalf("usage=%s/%d/%d status=%d", subscription, input, output, status)
+	}
+}
+
+func TestHTTPProviderRejectionWithUsageIsMetered(t *testing.T) {
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return nil, &codex.ProviderError{
+				StatusCode: http.StatusBadRequest, Kind: codex.ErrorUpstream4xx,
+				Message: "image input is not supported", UsagePresent: true,
+				Usage: canonical.ProviderUsage{InputTokens: 4, OutputTokens: 1},
+			}
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var input int64
+	var status int
+	if err := h.db.QueryRow(`SELECT input_tokens,status FROM usage_records`).Scan(&input, &status); err != nil {
+		t.Fatal(err)
+	}
+	if input != 4 || status != http.StatusBadRequest {
+		t.Fatalf("usage input=%d status=%d", input, status)
+	}
+}
+
+func TestRetryableFailedResponseUsageAndOverflowSuccessAreBothMetered(t *testing.T) {
+	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"upstream_error"},"usage":{"input_tokens":7,"output_tokens":1}}}`)}
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: []codex.Frame{failed}}, nil
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	rows, err := h.db.Query(`SELECT request_id,subscription,input_tokens,status FROM usage_records ORDER BY subscription`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type usageRow struct {
+		requestID, subscription string
+		input                   int64
+		status                  int
+	}
+	var got []usageRow
+	for rows.Next() {
+		var row usageRow
+		if err := rows.Scan(&row.requestID, &row.subscription, &row.input, &row.status); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].subscription != "enterprise" || got[0].input != 2 || got[0].status != http.StatusOK || got[1].subscription != "pro" || got[1].input != 7 || got[1].status != http.StatusBadGateway || got[0].requestID == got[1].requestID {
+		t.Fatalf("usage rows=%#v", got)
 	}
 }
 

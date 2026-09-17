@@ -277,7 +277,21 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 				return
 			}
 			outcome, retry := h.settleFailure(resolution.Permit, upstreamErr)
-			if retry && pin == nil {
+			willRetry := retry && pin == nil
+			if usage, present := failedProviderUsage(upstreamErr); present {
+				usageStatus, _, _ := providerResponse(upstreamErr)
+				usageRequestID := requestID(r)
+				if willRetry {
+					usageRequestID = attemptUsageRequestID(usageRequestID, upstreamAttempts.Load())
+				}
+				if h.recordProviderUsage(r.Context(), usageRequestID, key, resolution.Subscription, requestedModel, resolution.Model, usage, nil, usageStatus) {
+					state.usageRecorded = true
+				}
+				if !willRetry {
+					state.cacheRead, state.cacheWrite = usage.CacheReadTokens, usage.CacheWriteTokens
+				}
+			}
+			if willRetry {
 				attempts = append(attempts, outcome)
 				continue
 			}
@@ -314,7 +328,21 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			}
 			failure := classifiedStreamFailure(result.err)
 			outcome, retry := h.settleFailure(resolution.Permit, failure)
-			if retry && pin == nil && !result.committed {
+			willRetry := retry && pin == nil && !result.committed
+			if usage, present := failedProviderUsage(failure); present {
+				usageStatus, _, _ := providerResponse(failure)
+				usageRequestID := requestID(r)
+				if willRetry {
+					usageRequestID = attemptUsageRequestID(usageRequestID, upstreamAttempts.Load())
+				}
+				if h.recordProviderUsage(r.Context(), usageRequestID, key, resolution.Subscription, requestedModel, resolution.Model, usage, result.ttft, usageStatus) {
+					state.usageRecorded = true
+				}
+				if !willRetry {
+					state.cacheRead, state.cacheWrite = usage.CacheReadTokens, usage.CacheWriteTokens
+				}
+			}
+			if willRetry {
 				attempts = append(attempts, outcome)
 				continue
 			}
@@ -338,16 +366,9 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		state.cacheRead, state.cacheWrite = result.raw.CacheReadTokens, result.raw.CacheWriteTokens
 		if result.usagePresent {
 			h.deps.ProviderTotals.Remember(pipeline, result.raw.InputTokens)
-			recordContext, cancelRecord := detachedContext(r.Context())
-			if h.deps.Recorder.RecordUsage(recordContext, meter.UsageRow{
-				RequestID: requestID(r), User: key.User, Device: key.Device, Application: key.Application,
-				Surface: meter.SurfaceAnthropic, Subscription: resolution.Subscription,
-				RequestedModel: requestedModel, ActualModel: resolution.Model, ProviderUsage: result.raw,
-				TTFTMillis: result.ttft, Status: http.StatusOK,
-			}) {
+			if h.recordProviderUsage(r.Context(), requestID(r), key, resolution.Subscription, requestedModel, resolution.Model, result.raw, result.ttft, http.StatusOK) {
 				state.usageRecorded = true
 			}
-			cancelRecord()
 		}
 		return
 	}
@@ -528,6 +549,32 @@ func providerResponse(err error) (status int, errorType, message string) {
 	default:
 		return http.StatusBadGateway, "api_error", "upstream request failed"
 	}
+}
+
+func failedProviderUsage(err error) (canonical.ProviderUsage, bool) {
+	var provider *codex.ProviderError
+	if !errors.As(err, &provider) || !provider.UsagePresent {
+		return canonical.ProviderUsage{}, false
+	}
+	return provider.Usage, true
+}
+
+func attemptUsageRequestID(base string, attempt int64) string {
+	if attempt < 1 {
+		attempt = 1
+	}
+	return base + ":attempt:" + strconv.FormatInt(attempt, 10)
+}
+
+func (h *Handler) recordProviderUsage(ctx context.Context, usageRequestID string, key *clientkeys.Record, subscription credentials.Subscription, requestedModel, actualModel string, usage canonical.ProviderUsage, ttft *int64, status int) bool {
+	recordContext, cancelRecord := detachedContext(ctx)
+	defer cancelRecord()
+	return h.deps.Recorder.RecordUsage(recordContext, meter.UsageRow{
+		RequestID: usageRequestID, User: key.User, Device: key.Device, Application: key.Application,
+		Surface: meter.SurfaceAnthropic, Subscription: subscription,
+		RequestedModel: requestedModel, ActualModel: actualModel, ProviderUsage: usage,
+		TTFTMillis: ttft, Status: status,
+	})
 }
 
 func sanitizedProviderRejection(provider *codex.ProviderError) string {

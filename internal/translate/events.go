@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"math"
-	"math/big"
 	"reflect"
 	"strings"
 
@@ -793,11 +791,10 @@ func (translator *EventTranslator) completeResponse(data []byte, incomplete, req
 	} else if response.Status != "" && response.Status != "completed" {
 		return nil, streamError("terminal")
 	}
-	raw, err := parseProviderUsage(response.Usage)
+	raw, usagePresent, err := canonical.ParseProviderUsage(response.Usage)
 	if err != nil {
 		return nil, streamError("usage")
 	}
-	usagePresent := providerUsagePresent(response.Usage)
 	mapped := MapUsage(raw, ScaleOptions{
 		RequestedModel: translator.model,
 		Eligible:       translator.context.OneMillionEligible,
@@ -817,11 +814,6 @@ func (translator *EventTranslator) completeResponse(data []byte, incomplete, req
 	)
 	translator.terminal = true
 	return events, nil
-}
-
-func providerUsagePresent(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func equalJSON(left, right json.RawMessage) bool {
@@ -849,67 +841,6 @@ func validItemKind(value string) bool {
 func validJSONObject(value string) bool {
 	var object map[string]json.RawMessage
 	return json.Unmarshal([]byte(value), &object) == nil && object != nil
-}
-
-func parseProviderUsage(raw json.RawMessage) (canonical.ProviderUsage, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return canonical.ProviderUsage{}, nil
-	}
-	var wire struct {
-		InputTokens  json.RawMessage `json:"input_tokens"`
-		OutputTokens json.RawMessage `json:"output_tokens"`
-		CachedTokens json.RawMessage `json:"cached_tokens"`
-		CacheWrite   json.RawMessage `json:"cache_write_tokens"`
-		InputDetails struct {
-			CachedTokens json.RawMessage `json:"cached_tokens"`
-			CacheWrite   json.RawMessage `json:"cache_write_tokens"`
-		} `json:"input_tokens_details"`
-		OutputDetails struct {
-			Reasoning json.RawMessage `json:"reasoning_tokens"`
-		} `json:"output_tokens_details"`
-	}
-	if json.Unmarshal(raw, &wire) != nil {
-		return canonical.ProviderUsage{}, errors.New("invalid usage")
-	}
-	values := []*json.RawMessage{&wire.InputTokens, &wire.OutputTokens, &wire.CachedTokens, &wire.CacheWrite, &wire.InputDetails.CachedTokens, &wire.InputDetails.CacheWrite, &wire.OutputDetails.Reasoning}
-	parsed := make([]int64, len(values))
-	for index, value := range values {
-		number, err := safeUsageNumber(*value)
-		if err != nil {
-			return canonical.ProviderUsage{}, err
-		}
-		parsed[index] = number
-	}
-	read := parsed[2]
-	if len(wire.InputDetails.CachedTokens) != 0 {
-		read = parsed[4]
-	}
-	write := parsed[3]
-	if len(wire.InputDetails.CacheWrite) != 0 {
-		write = parsed[5]
-	}
-	return canonical.ProviderUsage{InputTokens: parsed[0], OutputTokens: parsed[1], CacheReadTokens: read, CacheWriteTokens: write, ReasoningTokens: parsed[6]}, nil
-}
-
-func safeUsageNumber(raw json.RawMessage) (int64, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return 0, nil
-	}
-	text := string(raw)
-	if strings.ContainsAny(text, ".eE") {
-		return 0, errors.New("invalid usage number")
-	}
-	value, ok := new(big.Int).SetString(text, 10)
-	if !ok {
-		return 0, errors.New("invalid usage number")
-	}
-	if value.Sign() < 0 {
-		return 0, nil
-	}
-	if !value.IsInt64() {
-		return math.MaxInt64, nil
-	}
-	return value.Int64(), nil
 }
 
 func generatedMessageID() string {

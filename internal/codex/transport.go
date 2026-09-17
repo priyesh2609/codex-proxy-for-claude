@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/oauth"
@@ -69,6 +70,10 @@ type ProviderError struct {
 	// fields. Error deliberately never includes them.
 	Type string
 	Code string
+	// Usage contains only validated numeric provider accounting. It is set
+	// when a failed response includes a non-null usage object.
+	Usage        canonical.ProviderUsage
+	UsagePresent bool
 }
 
 func (e *ProviderError) Error() string {
@@ -254,6 +259,8 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 			provider.Message = details.message
 			provider.Type = details.errorType
 			provider.Code = details.code
+			provider.Usage = details.usage
+			provider.UsagePresent = details.usagePresent
 		}
 		return nil, errorValue
 	}
@@ -452,9 +459,11 @@ func discardBounded(body io.ReadCloser) {
 }
 
 type providerErrorDetails struct {
-	message   string
-	errorType string
-	code      string
+	message      string
+	errorType    string
+	code         string
+	usage        canonical.ProviderUsage
+	usagePresent bool
 }
 
 func readProviderErrorDetails(body io.ReadCloser) providerErrorDetails {
@@ -477,10 +486,12 @@ func parseProviderErrorDetails(data []byte) providerErrorDetails {
 		Type    string `json:"type"`
 		Code    string `json:"code"`
 		Error   struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    string `json:"code"`
+			Message string          `json:"message"`
+			Type    string          `json:"type"`
+			Code    string          `json:"code"`
+			Usage   json.RawMessage `json:"usage"`
 		} `json:"error"`
+		Usage json.RawMessage `json:"usage"`
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		return providerErrorDetails{}
@@ -499,7 +510,19 @@ func parseProviderErrorDetails(data []byte) providerErrorDetails {
 	if safeProviderDetail(message) {
 		details.message = message
 	}
+	usage := envelope.Usage
+	if !providerUsageSupplied(usage) {
+		usage = envelope.Error.Usage
+	}
+	if parsed, present, err := canonical.ParseProviderUsage(usage); err == nil {
+		details.usage, details.usagePresent = parsed, present
+	}
 	return details
+}
+
+func providerUsageSupplied(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 // ClassifyFailureEvent maps a provider failure delivered inside an HTTP 200
@@ -510,17 +533,15 @@ func ClassifyFailureEvent(event string, payload []byte) error {
 	if event != "response.failed" && event != "error" {
 		return nil
 	}
-	if usageLimitEvent(event, payload) {
-		return &ProviderError{StatusCode: http.StatusTooManyRequests, Kind: ErrorRateLimit, RetryAfter: 5 * time.Second}
-	}
 
 	var envelope struct {
 		Error json.RawMessage `json:"error"`
+		Usage json.RawMessage `json:"usage"`
 	}
 	if json.Unmarshal(payload, &envelope) != nil {
 		return &ProviderError{Kind: ErrorMalformedStream}
 	}
-	var errorPayload json.RawMessage
+	var errorPayload, usagePayload json.RawMessage
 	if event == "response.failed" {
 		response, err := terminalResponse(payload)
 		if err != nil {
@@ -528,28 +549,46 @@ func ClassifyFailureEvent(event string, payload []byte) error {
 		}
 		var failed struct {
 			Error json.RawMessage `json:"error"`
+			Usage json.RawMessage `json:"usage"`
 		}
 		if json.Unmarshal(response, &failed) != nil {
 			return &ProviderError{Kind: ErrorMalformedStream}
 		}
 		errorPayload = failed.Error
+		usagePayload = failed.Usage
 	} else {
 		errorPayload = envelope.Error
+		usagePayload = envelope.Usage
 		if !jsonObject(errorPayload) {
 			errorPayload = payload
 		}
 	}
 	details := parseProviderErrorDetails(errorPayload)
+	usage, usagePresent, usageErr := canonical.ParseProviderUsage(usagePayload)
+	if usageErr != nil {
+		usage, usagePresent = canonical.ProviderUsage{}, false
+	}
+	if !usagePresent && details.usagePresent {
+		usage, usagePresent = details.usage, true
+	}
+	if usageLimitEvent(event, payload) {
+		return &ProviderError{
+			StatusCode: http.StatusTooManyRequests, Kind: ErrorRateLimit, RetryAfter: 5 * time.Second,
+			Usage: usage, UsagePresent: usagePresent,
+		}
+	}
 	status, kind := http.StatusBadRequest, ErrorUpstream4xx
 	if retryableStreamFailure(details.errorType, details.code) {
 		status, kind = http.StatusBadGateway, ErrorUpstream5xx
 	}
 	return &ProviderError{
-		StatusCode: status,
-		Kind:       kind,
-		Message:    details.message,
-		Type:       details.errorType,
-		Code:       details.code,
+		StatusCode:   status,
+		Kind:         kind,
+		Message:      details.message,
+		Type:         details.errorType,
+		Code:         details.code,
+		Usage:        usage,
+		UsagePresent: usagePresent,
 	}
 }
 
@@ -754,16 +793,6 @@ func (s *Stream) dispatch() (Frame, error) {
 	}
 	if event == "" {
 		event = shape.Type
-	}
-	if usageLimitEvent(shape.Type, payload) {
-		if terminalEvent(shape.Type) {
-			if _, err := terminalResponse(payload); err != nil {
-				_ = s.Close()
-				return Frame{}, err
-			}
-		}
-		_ = s.Close()
-		return Frame{}, &ProviderError{StatusCode: http.StatusTooManyRequests, Kind: ErrorRateLimit, RetryAfter: 5 * time.Second}
 	}
 	if err := s.validateIdentities(shape.Type, payload); err != nil {
 		_ = s.Close()

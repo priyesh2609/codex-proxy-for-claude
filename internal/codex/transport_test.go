@@ -359,19 +359,24 @@ func TestResponses401RetryRebuildsHeadersAndBodyFromRefreshedSnapshot(t *testing
 
 func TestProviderErrorDetailsAllowOnlyBoundedRecognizedMessages(t *testing.T) {
 	tests := []struct {
-		name     string
-		body     string
-		want     string
-		wantType string
-		wantCode string
+		name      string
+		body      string
+		want      string
+		wantType  string
+		wantCode  string
+		wantUsage bool
+		wantInput int64
 	}{
-		{"context", `{"error":{"message":"request exceeds the context window"}}`, "request exceeds the context window", "", ""},
-		{"image", `{"error":{"message":"image input is not supported"}}`, "image input is not supported", "", ""},
-		{"sanitized type code", `{"error":{"type":"invalid_request_error","code":"unsupported_value","message":"internal details should stay private"}}`, "", "invalid_request_error", "unsupported_value"},
-		{"top level type code", `{"type":"invalid_request_error","code":"bad.model"}`, "", "invalid_request_error", "bad.model"},
-		{"arbitrary", `{"error":{"message":"internal details should stay private"}}`, "", "", ""},
-		{"token-like", `{"error":{"type":"Bearer_secret","code":"cdx_secret","message":"image input is not supported Bearer secret"}}`, "", "", ""},
-		{"oversized", `{"error":{"type":"` + strings.Repeat("x", 80) + `","message":"image input is not supported ` + strings.Repeat("x", 1024) + `"}}`, "", "", ""},
+		{"context", `{"error":{"message":"request exceeds the context window"}}`, "request exceeds the context window", "", "", false, 0},
+		{"image", `{"error":{"message":"image input is not supported"}}`, "image input is not supported", "", "", false, 0},
+		{"sanitized type code", `{"error":{"type":"invalid_request_error","code":"unsupported_value","message":"internal details should stay private"}}`, "", "invalid_request_error", "unsupported_value", false, 0},
+		{"top level type code", `{"type":"invalid_request_error","code":"bad.model"}`, "", "invalid_request_error", "bad.model", false, 0},
+		{"arbitrary", `{"error":{"message":"internal details should stay private"}}`, "", "", "", false, 0},
+		{"token-like", `{"error":{"type":"Bearer_secret","code":"cdx_secret","message":"image input is not supported Bearer secret"}}`, "", "", "", false, 0},
+		{"oversized", `{"error":{"type":"` + strings.Repeat("x", 80) + `","message":"image input is not supported ` + strings.Repeat("x", 1024) + `"}}`, "", "", "", false, 0},
+		{name: "top-level usage", body: `{"error":{"code":"unsupported_value"},"usage":{"input_tokens":8,"output_tokens":1}}`, wantCode: "unsupported_value", wantUsage: true, wantInput: 8},
+		{name: "nested usage", body: `{"error":{"code":"unsupported_value","usage":{"input_tokens":6,"output_tokens":1}}}`, wantCode: "unsupported_value", wantUsage: true, wantInput: 6},
+		{name: "invalid partial usage", body: `{"error":{"code":"unsupported_value"},"usage":{"input_tokens":8}}`, wantCode: "unsupported_value"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -389,6 +394,9 @@ func TestProviderErrorDetailsAllowOnlyBoundedRecognizedMessages(t *testing.T) {
 			var provider *ProviderError
 			if !errors.As(err, &provider) || provider.Message != test.want || provider.Type != test.wantType || provider.Code != test.wantCode {
 				t.Fatalf("provider error=%#v, want message/type/code %q/%q/%q", provider, test.want, test.wantType, test.wantCode)
+			}
+			if provider.UsagePresent != test.wantUsage || provider.Usage.InputTokens != test.wantInput {
+				t.Fatalf("provider usage=%#v present=%t, want input/present %d/%t", provider.Usage, provider.UsagePresent, test.wantInput, test.wantUsage)
 			}
 			if strings.Contains(provider.Error(), test.want) && test.want != "" {
 				t.Fatalf("safe detail leaked through generic Error(): %q", provider.Error())
@@ -776,11 +784,11 @@ func TestPermanentRefreshFailureIsAuthAndChangesOnlyItsSubscription(t *testing.T
 }
 
 func TestUsageLimitSSEIsRateLimited(t *testing.T) {
-	input := "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"private quota details\"}}}\n\n"
+	input := "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"private quota details\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n"
 	stream := testStream(t, input, nil)
 	_, err := stream.Next()
 	var provider *ProviderError
-	if !errors.As(err, &provider) || provider.Kind != ErrorRateLimit || provider.RetryAfter != 5*time.Second {
+	if !errors.As(err, &provider) || provider.Kind != ErrorRateLimit || provider.RetryAfter != 5*time.Second || !provider.UsagePresent || provider.Usage.InputTokens != 3 {
 		t.Fatalf("usage-limit error = %#v", err)
 	}
 	if strings.Contains(err.Error(), "private quota details") {
@@ -879,6 +887,34 @@ func TestFailedSSEClassifiesRequestAndServerErrorsWithoutLeakingDetails(t *testi
 			}
 			if strings.Contains(provider.Error(), "private") || strings.Contains(provider.Message, "private") {
 				t.Fatalf("provider error disclosed private detail: %#v", provider)
+			}
+		})
+	}
+}
+
+func TestFailedSSEPreservesOnlyValidatedProviderUsage(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		usage       string
+		wantPresent bool
+		wantInput   int64
+	}{
+		{name: "omitted", usage: "", wantPresent: false},
+		{name: "null", usage: `,"usage":null`, wantPresent: false},
+		{name: "explicit zero", usage: `,"usage":{"input_tokens":0,"output_tokens":0}`, wantPresent: true},
+		{name: "nonzero", usage: `,"usage":{"input_tokens":9,"output_tokens":2}`, wantPresent: true, wantInput: 9},
+		{name: "partial rejected", usage: `,"usage":{"input_tokens":9}`, wantPresent: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			payload := `{"type":"response.failed","response":{"status":"failed","error":{"code":"unsupported_value"}` + test.usage + `}}`
+			stream := testStream(t, "event: response.failed\ndata: "+payload+"\n\n", nil)
+			_, err := stream.Next()
+			var provider *ProviderError
+			if !errors.As(err, &provider) || provider.Kind != ErrorUpstream4xx {
+				t.Fatalf("stream error=%#v", err)
+			}
+			if provider.UsagePresent != test.wantPresent || provider.Usage.InputTokens != test.wantInput {
+				t.Fatalf("usage=%#v present=%t want input/present=%d/%t", provider.Usage, provider.UsagePresent, test.wantInput, test.wantPresent)
 			}
 		})
 	}
