@@ -34,8 +34,9 @@ aliases:
     # no teams key
 
 # In addition to these legacy aliases, the Anthropic model endpoint derives
-# account-bound claude-gpt-*-normal/fast variants from each live catalog. Fast
-# requires an upstream Fast/priority capability; [1m] requires live context >=1M.
+# account-bound gpt-claude-*-normal/fast variants from each live catalog. A
+# -long companion uses the exact live maximum when it exceeds the standard
+# input window. Fast requires Fast/priority capability; [1m] requires >=1M.
 
 denylist: []
 

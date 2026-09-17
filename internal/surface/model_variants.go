@@ -54,7 +54,7 @@ func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs
 		rootCounts[item.root]++
 	}
 
-	variants := make([]generatedModelVariant, 0, len(candidates)*2)
+	variants := make([]generatedModelVariant, 0, len(candidates)*4)
 	for _, item := range candidates {
 		if rootCounts[item.root] != 1 {
 			continue
@@ -87,6 +87,16 @@ func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs
 				serviceTier:  tier.service,
 			}
 			variants = append(variants, base)
+			if item.model.MaxContextTokens > item.model.MaxInputTokens {
+				long := base
+				long.view.ID += "-long"
+				if !generatedIDBlocked(long.view.ID, h.deps.Config.Aliases, denied) {
+					long.view.DisplayName = generatedDisplayName(item.subscription, item.model.ID, tier.label+" · Long", item.model.MaxContextTokens)
+					long.view.Description = generatedLongDescription(item.model.Description, item.subscription, tier.label, item.model.MaxContextTokens)
+					long.view.MaxInputTokens = item.model.MaxContextTokens
+					variants = append(variants, long)
+				}
+			}
 			if item.model.MaxContextTokens >= 1_000_000 {
 				million := base
 				million.oneMillion = true
@@ -127,7 +137,7 @@ func (h *Handler) generatedModelCandidates(pin *credentials.Subscription, catalo
 			candidates = append(candidates, generatedModelCandidate{
 				subscription: subscription,
 				model:        model,
-				root:         "claude-gpt-" + accountID(subscription) + "-" + stem,
+				root:         "gpt-claude-" + accountID(subscription) + "-" + stem,
 				targetID:     string(subscription) + h.deps.Config.ModelNamespaceSeparator + model.ID,
 			})
 		}
@@ -144,8 +154,14 @@ func generatedModelTiers(model codex.Model) []generatedTier {
 }
 
 func (h *Handler) selectRequestedModel(requested string, pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) (requestedModelSelection, bool) {
+	canonicalRequested := canonicalGeneratedModelID(requested)
+	if canonicalRequested != requested {
+		if _, collides := h.deps.Config.Aliases[requested]; collides || contains(h.deps.Config.Denylist, requested) {
+			return requestedModelSelection{}, false
+		}
+	}
 	for _, variant := range h.generatedModelVariants(pin, catalogs) {
-		if variant.view.ID != requested {
+		if variant.view.ID != canonicalRequested {
 			continue
 		}
 		target := router.Target{Subscription: variant.subscription, Model: variant.model.ID}
@@ -181,7 +197,24 @@ func (h *Handler) selectRequestedModel(requested string, pin *credentials.Subscr
 }
 
 func reservedGeneratedModelID(id string) bool {
-	return strings.HasPrefix(id, "claude-gpt-pro-") || strings.HasPrefix(id, "claude-gpt-ent-")
+	return strings.HasPrefix(id, "gpt-claude-pro-") ||
+		strings.HasPrefix(id, "gpt-claude-ent-") ||
+		strings.HasPrefix(id, "claude-gpt-pro-") ||
+		strings.HasPrefix(id, "claude-gpt-ent-")
+}
+
+// canonicalGeneratedModelID keeps the former claude-gpt-* request IDs callable
+// without advertising them. Claude Code treats IDs beginning with "claude-" as
+// built-in Claude models and ignores CLAUDE_CODE_MAX_CONTEXT_TOKENS for them,
+// so the discoverable IDs deliberately contain "claude" without that prefix.
+func canonicalGeneratedModelID(id string) string {
+	for _, account := range []string{"pro", "ent"} {
+		legacy := "claude-gpt-" + account + "-"
+		if strings.HasPrefix(id, legacy) {
+			return "gpt-claude-" + account + "-" + strings.TrimPrefix(id, legacy)
+		}
+	}
+	return id
 }
 
 func generatedModelStem(id string) (string, bool) {
@@ -292,6 +325,27 @@ func generatedDescription(catalogDescription string, subscription credentials.Su
 		return routing
 	}
 	return description + " " + routing
+}
+
+func generatedLongDescription(catalogDescription string, subscription credentials.Subscription, tier string, inputTokens int) string {
+	description := strings.Join(strings.Fields(catalogDescription), " ")
+	routing := "Routes to " + accountLabel(subscription) + " using " + tier + " mode with the live " + tokenWindowLabel(inputTokens) + " long-context window."
+	if window, trigger, ok := claudeCodeAutoCompactWindow(inputTokens); ok {
+		routing += " Claude Code: launch with CLAUDE_CODE_MAX_CONTEXT_TOKENS=" + strconv.Itoa(inputTokens) +
+			" and run /autocompact " + strconv.Itoa(window) + " for an effective " + strconv.Itoa(trigger) +
+			"-token trigger (15% reserve after its 20K compaction buffer)."
+	}
+	if description == "" {
+		return routing
+	}
+	return description + " " + routing
+}
+
+func claudeCodeAutoCompactWindow(tokens int) (window int, trigger int, ok bool) {
+	const compactionBuffer = 20_000
+	trigger = tokens/100*85 + tokens%100*85/100
+	window = trigger + compactionBuffer
+	return window, trigger, window >= 100_000 && window <= 1_000_000 && window <= tokens
 }
 
 func modelOutputTokens(model codex.Model) int {

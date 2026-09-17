@@ -132,11 +132,33 @@ substitute the Enterprise pin or bare overflow route, and do not write either
 variable into global Claude/Codex settings.
 
 For interactive use, set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` and
-choose a `claude-gpt-pro-...` model through `/model`. The Pro pin lists only
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS=872000`, then choose a
+`gpt-claude-pro-...` model through `/model`. The Pro pin lists only
 Pro-bound generated models. Leave `ANTHROPIC_DEFAULT_MODEL` and
 `ANTHROPIC_MODEL` unset; `normal` and `fast` are trusted properties of the
 selected model ID, not client-controlled request fields. The legacy `gpt-pro`
 alias below remains useful for its frozen regression envelope.
+
+For the current 872K Pro long-context Sol model, select and configure the 15%
+reserve explicitly inside Claude Code:
+
+```text
+/model gpt-claude-pro-5-6-sol-normal-long
+/autocompact 761200
+```
+
+Claude Code 2.1.273 strips context-limit fields from gateway discovery, so the
+process-scoped context override is required; do not use the hidden legacy
+`claude-gpt-...` ID because Claude treats that prefix as a built-in model and
+ignores the override. It also reserves 20K tokens for the compaction summary:
+`761200` yields an effective 741,200-token trigger, leaving 15% of 872K. Use
+`/autocompact 251200` after switching back to a standard 272K model; that yields
+an effective 231,200-token trigger. Neither the environment override nor the
+slash-command value changes automatically when `/model` changes. Whenever a
+standard model is the initial selection or a later switch, run
+`/autocompact 251200` before sending the next prompt. With the process-wide
+872K override and no explicit standard threshold, Claude Code can otherwise
+overrun that route's 272K live limit.
 
 Read the plaintext-once proxy key into a non-exported shell variable without
 echoing it or placing it in shell history:
