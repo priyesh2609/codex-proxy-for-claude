@@ -74,6 +74,20 @@ type Permit struct {
 
 func (p Permit) Target() TargetID { return p.target }
 
+// AttemptOutcome is opaque evidence of one successfully settled provider
+// failure. Routers accept only outcomes minted by their own breaker and whose
+// breaker epoch and target generation are still current.
+type AttemptOutcome struct {
+	owner      *Breaker
+	id         uint64
+	epoch      uint64
+	target     TargetID
+	generation uint64
+	kind       FailureKind
+}
+
+func (o AttemptOutcome) Target() TargetID { return o.target }
+
 type admission struct {
 	target     TargetID
 	generation uint64
@@ -98,6 +112,7 @@ type Breaker struct {
 	admissions      map[uint64]admission
 	nextPermitID    uint64
 	strikeCount     uint64
+	epoch           uint64
 }
 
 func NewBreaker(options BreakerOptions) (*Breaker, error) {
@@ -151,6 +166,7 @@ func NewBreaker(options BreakerOptions) (*Breaker, error) {
 		random:          options.Random,
 		circuits:        make(map[TargetID]*circuit),
 		admissions:      make(map[uint64]admission),
+		epoch:           1,
 	}, nil
 }
 
@@ -235,15 +251,15 @@ func (b *Breaker) Release(permit Permit) bool {
 // Strike records a provider failure. Rate limits open immediately; server and
 // transport failures open at the configured threshold, or immediately when a
 // half-open probe fails.
-func (b *Breaker) Strike(permit Permit, kind FailureKind, retryAfter time.Duration) bool {
+func (b *Breaker) Strike(permit Permit, kind FailureKind, retryAfter time.Duration) (AttemptOutcome, bool) {
 	if b == nil || (kind != FailureRateLimit && kind != FailureServer && kind != FailureTransport) {
-		return false
+		return AttemptOutcome{}, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	admission, c, current := b.settle(permit)
 	if !current {
-		return false
+		return AttemptOutcome{}, false
 	}
 	b.strikeCount++
 	if admission.probe && c.state == CircuitHalfOpen && c.halfOpenInFlight > 0 {
@@ -254,18 +270,18 @@ func (b *Breaker) Strike(permit Permit, kind FailureKind, retryAfter time.Durati
 			retryAfter = DefaultRateLimitOpen
 		}
 		b.open(c, kind, retryAfter)
-		return true
+		return b.outcome(permit.id, admission, c, kind), true
 	}
 	if c.state == CircuitHalfOpen || c.state == CircuitOpen {
 		b.open(c, kind, b.openDuration)
-		return true
+		return b.outcome(permit.id, admission, c, kind), true
 	}
 	c.consecutive++
 	c.failureKind = kind
 	if c.consecutive >= b.strikeThreshold {
 		b.open(c, kind, b.openDuration)
 	}
-	return true
+	return b.outcome(permit.id, admission, c, kind), true
 }
 
 // Success records a successful request. A closed-state success clears the
@@ -362,6 +378,53 @@ func (b *Breaker) Reset() {
 	b.circuits = make(map[TargetID]*circuit)
 	b.admissions = make(map[uint64]admission)
 	b.strikeCount = 0
+	b.epoch++
+	if b.epoch == 0 {
+		b.epoch++
+	}
+}
+
+func (b *Breaker) outcome(id uint64, admission admission, c *circuit, kind FailureKind) AttemptOutcome {
+	return AttemptOutcome{
+		owner:      b,
+		id:         id,
+		epoch:      b.epoch,
+		target:     admission.target,
+		generation: c.generation,
+		kind:       kind,
+	}
+}
+
+// classifyOutcome validates an opaque outcome while holding the breaker as
+// the authority for its current failure classification and Retry-After.
+func (b *Breaker) classifyOutcome(outcome AttemptOutcome) (TargetID, FailureKind, time.Duration, bool) {
+	if b == nil || outcome.owner != b || outcome.id == 0 || outcome.target == "" ||
+		(outcome.kind != FailureRateLimit && outcome.kind != FailureServer && outcome.kind != FailureTransport) {
+		return "", "", 0, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if outcome.epoch != b.epoch {
+		return "", "", 0, false
+	}
+	c := b.circuits[outcome.target]
+	if c == nil {
+		return "", "", 0, false
+	}
+	now := b.now()
+	b.transition(c, now)
+	if c.generation != outcome.generation || c.failureKind == "" {
+		return "", "", 0, false
+	}
+	kind := c.failureKind
+	if kind != FailureRateLimit && kind != FailureServer && kind != FailureTransport {
+		return "", "", 0, false
+	}
+	var retryAfter time.Duration
+	if kind == FailureRateLimit && c.state == CircuitOpen && c.openUntil.After(now) {
+		retryAfter = c.openUntil.Sub(now)
+	}
+	return outcome.target, kind, retryAfter, true
 }
 
 func (b *Breaker) settle(permit Permit) (admission, *circuit, bool) {

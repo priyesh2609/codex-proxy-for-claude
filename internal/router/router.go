@@ -36,7 +36,7 @@ type Request struct {
 	PathSubscription *credentials.Subscription
 	SessionID        string
 	LocalEligible    LocalEligibility
-	Exclude          []TargetID
+	Attempts         []AttemptOutcome
 }
 
 type Resolution struct {
@@ -65,7 +65,6 @@ const (
 	UnavailableAuth        UnavailableReason = "auth"
 	UnavailableNeedsReauth UnavailableReason = "needs_reauth"
 	UnavailableLocal       UnavailableReason = "local"
-	UnavailableExcluded    UnavailableReason = "excluded"
 )
 
 type ResolveError struct {
@@ -103,6 +102,9 @@ type Router struct {
 func New(options Options) (*Router, error) {
 	if options.Catalog == nil {
 		return nil, errors.New("router catalog lookup is required")
+	}
+	if options.AuthStatus == nil {
+		return nil, errors.New("router auth-status lookup is required")
 	}
 	cfg := cloneConfig(options.Config)
 	if cfg.ModelNamespaceSeparator == "" {
@@ -163,14 +165,10 @@ func New(options Options) (*Router, error) {
 			return nil, fmt.Errorf("router affinity: %w", err)
 		}
 	}
-	authStatus := options.AuthStatus
-	if authStatus == nil {
-		authStatus = func(credentials.Subscription) string { return credentials.StatusOK }
-	}
 	return &Router{
 		cfg:        cfg,
 		catalog:    options.Catalog,
-		authStatus: authStatus,
+		authStatus: options.AuthStatus,
 		breaker:    breaker,
 		affinity:   affinity,
 		rotations:  make(map[string]uint64),
@@ -239,10 +237,6 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 		return Resolution{}, &ResolveError{Code: ErrorNotFound}
 	}
 
-	excluded := make(map[TargetID]struct{}, len(request.Exclude))
-	for _, target := range request.Exclude {
-		excluded[target] = struct{}{}
-	}
 	reasons := make(map[TargetID]UnavailableReason)
 	retryAfter := make(map[TargetID]time.Duration)
 	authStatuses := make(map[credentials.Subscription]string)
@@ -269,8 +263,11 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 			reasons[item.id] = UnavailableLocal
 			continue
 		}
-		if _, skip := excluded[item.id]; skip {
-			reasons[item.id] = UnavailableExcluded
+		if reason, remaining, skip := r.attemptUnavailable(item.id, request.Attempts); skip {
+			reasons[item.id] = reason
+			if remaining > 0 {
+				retryAfter[item.id] = remaining
+			}
 			continue
 		}
 		if !r.breaker.CanAttempt(item.id) {
@@ -352,12 +349,29 @@ func (r *Router) Success(permit Permit) bool {
 	return r != nil && r.breaker.Success(permit)
 }
 
-func (r *Router) Strike(permit Permit, kind FailureKind, retryAfter time.Duration) bool {
-	return r != nil && r.breaker.Strike(permit, kind, retryAfter)
+func (r *Router) Strike(permit Permit, kind FailureKind, retryAfter time.Duration) (AttemptOutcome, bool) {
+	if r == nil {
+		return AttemptOutcome{}, false
+	}
+	return r.breaker.Strike(permit, kind, retryAfter)
 }
 
 func (r *Router) Release(permit Permit) bool {
 	return r != nil && r.breaker.Release(permit)
+}
+
+func (r *Router) attemptUnavailable(target TargetID, attempts []AttemptOutcome) (UnavailableReason, time.Duration, bool) {
+	for _, attempt := range attempts {
+		attemptTarget, kind, retryAfter, valid := r.breaker.classifyOutcome(attempt)
+		if !valid || attemptTarget != target {
+			continue
+		}
+		if kind == FailureRateLimit {
+			return UnavailableRateLimit, retryAfter, true
+		}
+		return UnavailableBreaker, 0, true
+	}
+	return "", 0, false
 }
 
 func (r *Router) recordBreakerUnavailable(target TargetID, reasons map[TargetID]UnavailableReason, retryAfter map[TargetID]time.Duration) {
