@@ -32,10 +32,9 @@ const (
 )
 
 var futureCommands = map[string]bool{
-	"login":         true,
-	"reauth":        true,
-	"logout":        true,
-	"subscriptions": true,
+	"login":  true,
+	"reauth": true,
+	"logout": true,
 }
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -56,11 +55,12 @@ type Options struct {
 	RetentionInterval time.Duration
 	RetentionTimeout  time.Duration
 	RetentionPrune    func(context.Context, meter.Retention) (meter.PruneResult, error)
+	AuthSnapshot      func(context.Context) ([]byte, error)
 }
 
 func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, "usage: %s <serve|version|auth|keys|usage>\n", binaryName)
+		fmt.Fprintf(stderr, "usage: %s <serve|version|auth|keys|subscriptions|usage>\n", binaryName)
 		return 2
 	}
 	switch args[0] {
@@ -79,6 +79,8 @@ func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer
 		return runKeys(ctx, args[1:], stdout, stderr, options)
 	case "usage":
 		return runUsage(ctx, args[1:], stdout, stderr, options)
+	case "subscriptions":
+		return runSubscriptions(ctx, args[1:], stdout, stderr, options)
 	default:
 		if futureCommands[args[0]] {
 			fmt.Fprintf(stderr, "%s: not implemented\n", args[0])
