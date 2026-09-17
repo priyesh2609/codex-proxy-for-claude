@@ -8,12 +8,23 @@ import (
 	"time"
 )
 
-func Serve(ctx context.Context, listener net.Listener, handler http.Handler, shutdownTimeout time.Duration) error {
-	server := &http.Server{
+const (
+	defaultReadHeaderTimeout  = 10 * time.Second
+	defaultRequestReadTimeout = 30 * time.Second
+	defaultIdleTimeout        = 2 * time.Minute
+)
+
+func newRuntimeServer(handler http.Handler) *http.Server {
+	return &http.Server{
 		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		ReadTimeout:       defaultRequestReadTimeout,
+		IdleTimeout:       defaultIdleTimeout,
 	}
+}
+
+func Serve(ctx context.Context, listener net.Listener, handler http.Handler, shutdownTimeout time.Duration) error {
+	server := newRuntimeServer(handler)
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- server.Serve(listener)
