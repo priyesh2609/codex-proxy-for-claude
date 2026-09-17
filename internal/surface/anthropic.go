@@ -20,6 +20,7 @@ import (
 	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/router"
@@ -247,6 +248,9 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			writeError(w, state.status, state.errorType, "invalid request")
 			return
 		}
+		if shape, shapeErr := diagnostics.SummarizeResponses(translation.Body); shapeErr == nil {
+			httpserver.SetRequestShape(r.Context(), shape)
+		}
 		state.promptCacheKey = translation.PromptCacheKey
 		for _, diagnostic := range translation.Diagnostics {
 			if diagnostic == translate.ThinkingContinuityMissDiagnostic {
@@ -359,6 +363,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			}
 			state.origin = meter.OriginProvider
 			if result.committed {
+				h.recordProviderError(r.Context(), failure)
 				message := "upstream stream failed"
 				state.status, state.errorType, message = providerResponse(failure)
 				if imageUnsupported(message) {
@@ -557,14 +562,31 @@ func (h *Handler) settleFailure(permit router.Permit, err error) (router.Attempt
 func (h *Handler) writeProviderError(w http.ResponseWriter, ctx context.Context, state *messageState, err error) {
 	status, errorType, message := providerResponse(err)
 	state.status, state.errorType = status, errorType
-	var provider *codex.ProviderError
-	if errors.As(err, &provider) && provider.Kind == codex.ErrorRateLimit {
-		w.Header().Set("Retry-After", retryAfterSeconds(provider.RetryAfter))
+	if provider := h.recordProviderError(ctx, err); provider != nil {
+		if provider.Kind == codex.ErrorRateLimit {
+			w.Header().Set("Retry-After", retryAfterSeconds(provider.RetryAfter))
+		}
+		if provider.Kind == codex.ErrorUpstream4xx {
+			if requestID, ok := httpserver.RequestIDFromContext(ctx); ok {
+				message += " (request_id=" + requestID + ")"
+			}
+		}
 	}
 	writeError(w, state.status, state.errorType, message)
 	if imageUnsupported(message) {
 		state.addDiagnostic(ctx, meter.DiagnosticImageUnsupported)
 	}
+}
+
+func (h *Handler) recordProviderError(ctx context.Context, err error) *codex.ProviderError {
+	var provider *codex.ProviderError
+	if !errors.As(err, &provider) {
+		return nil
+	}
+	httpserver.SetRequestProviderError(ctx, diagnostics.ProviderError{
+		Type: provider.Type, Code: provider.Code, Param: provider.Param, Message: provider.Message,
+	})
+	return provider
 }
 
 func providerResponse(err error) (status int, errorType, message string) {
@@ -617,12 +639,15 @@ func (h *Handler) recordProviderUsage(ctx context.Context, usageRequestID string
 }
 
 func sanitizedProviderRejection(provider *codex.ProviderError) string {
-	parts := make([]string, 0, 2)
+	parts := make([]string, 0, 3)
 	if provider != nil && provider.Type != "" {
 		parts = append(parts, "type="+provider.Type)
 	}
 	if provider != nil && provider.Code != "" {
 		parts = append(parts, "code="+provider.Code)
+	}
+	if provider != nil && provider.Param != "" {
+		parts = append(parts, "param="+provider.Param)
 	}
 	if len(parts) == 0 {
 		return "upstream rejected request"
@@ -657,6 +682,7 @@ func (h *Handler) recordMessageLog(r *http.Request, key *clientkeys.Record, stat
 		return
 	}
 	httpserver.SetRequestOutcome(r.Context(), state.status)
+	httpserver.SetRequestErrorType(r.Context(), state.errorType)
 	recordContext, cancelRecord := detachedContext(r.Context())
 	h.deps.Recorder.RecordRequestLog(recordContext, meter.RequestLogRow{
 		RequestID: requestID(r), User: &user, Device: &device, Application: &application,

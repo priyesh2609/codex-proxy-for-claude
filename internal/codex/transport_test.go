@@ -364,16 +364,20 @@ func TestProviderErrorDetailsAllowOnlyBoundedRecognizedMessages(t *testing.T) {
 		want      string
 		wantType  string
 		wantCode  string
+		wantParam string
 		wantUsage bool
 		wantInput int64
 	}{
-		{"context", `{"error":{"message":"request exceeds the context window"}}`, "request exceeds the context window", "", "", false, 0},
-		{"image", `{"error":{"message":"image input is not supported"}}`, "image input is not supported", "", "", false, 0},
-		{"sanitized type code", `{"error":{"type":"invalid_request_error","code":"unsupported_value","message":"internal details should stay private"}}`, "", "invalid_request_error", "unsupported_value", false, 0},
-		{"top level type code", `{"type":"invalid_request_error","code":"bad.model"}`, "", "invalid_request_error", "bad.model", false, 0},
-		{"arbitrary", `{"error":{"message":"internal details should stay private"}}`, "", "", "", false, 0},
-		{"token-like", `{"error":{"type":"Bearer_secret","code":"cdx_secret","message":"image input is not supported Bearer secret"}}`, "", "", "", false, 0},
-		{"oversized", `{"error":{"type":"` + strings.Repeat("x", 80) + `","message":"image input is not supported ` + strings.Repeat("x", 1024) + `"}}`, "", "", "", false, 0},
+		{"context", `{"error":{"message":"request exceeds the context window"}}`, "request exceeds the context window", "", "", "", false, 0},
+		{"image", `{"error":{"message":"image input is not supported"}}`, "image input is not supported", "", "", "", false, 0},
+		{"sanitized type code", `{"error":{"type":"invalid_request_error","code":"unsupported_value","message":"internal details should stay private"}}`, "", "invalid_request_error", "unsupported_value", "", false, 0},
+		{"top level type code", `{"type":"invalid_request_error","code":"bad.model"}`, "", "invalid_request_error", "bad.model", "", false, 0},
+		{name: "missing parameter", body: `{"error":{"type":"invalid_request_error","code":"missing_required_parameter","param":"input[2].output","message":"Missing required parameter: 'input[2].output'."}}`, want: "Missing required parameter: 'input[2].output'.", wantType: "invalid_request_error", wantCode: "missing_required_parameter", wantParam: "input[2].output"},
+		{name: "missing parameter message is reconstructed", body: `{"error":{"type":"invalid_request_error","code":"missing_required_parameter","param":"input[2].output","message":"Missing required parameter: prompt contents follow"}}`, want: "Missing required parameter: 'input[2].output'.", wantType: "invalid_request_error", wantCode: "missing_required_parameter", wantParam: "input[2].output"},
+		{name: "unsafe parameter", body: `{"error":{"type":"invalid_request_error","code":"missing_required_parameter","param":"authorization Bearer cdx_secret","message":"Bearer cdx_secret"}}`, wantType: "invalid_request_error", wantCode: "missing_required_parameter"},
+		{"arbitrary", `{"error":{"message":"internal details should stay private"}}`, "", "", "", "", false, 0},
+		{"token-like", `{"error":{"type":"Bearer_secret","code":"cdx_secret","message":"image input is not supported Bearer secret"}}`, "", "", "", "", false, 0},
+		{"oversized", `{"error":{"type":"` + strings.Repeat("x", 80) + `","message":"image input is not supported ` + strings.Repeat("x", 1024) + `"}}`, "", "", "", "", false, 0},
 		{name: "top-level usage", body: `{"error":{"code":"unsupported_value"},"usage":{"input_tokens":8,"output_tokens":1}}`, wantCode: "unsupported_value", wantUsage: true, wantInput: 8},
 		{name: "nested usage", body: `{"error":{"code":"unsupported_value","usage":{"input_tokens":6,"output_tokens":1}}}`, wantCode: "unsupported_value", wantUsage: true, wantInput: 6},
 		{name: "invalid partial usage", body: `{"error":{"code":"unsupported_value"},"usage":{"input_tokens":8}}`, wantCode: "unsupported_value"},
@@ -392,8 +396,8 @@ func TestProviderErrorDetailsAllowOnlyBoundedRecognizedMessages(t *testing.T) {
 			}
 			_, err = client.StreamResponses(context.Background(), ResponsesRequest{Body: []byte(`{}`)})
 			var provider *ProviderError
-			if !errors.As(err, &provider) || provider.Message != test.want || provider.Type != test.wantType || provider.Code != test.wantCode {
-				t.Fatalf("provider error=%#v, want message/type/code %q/%q/%q", provider, test.want, test.wantType, test.wantCode)
+			if !errors.As(err, &provider) || provider.Message != test.want || provider.Type != test.wantType || provider.Code != test.wantCode || provider.Param != test.wantParam {
+				t.Fatalf("provider error=%#v, want message/type/code/param %q/%q/%q/%q", provider, test.want, test.wantType, test.wantCode, test.wantParam)
 			}
 			if provider.UsagePresent != test.wantUsage || provider.Usage.InputTokens != test.wantInput {
 				t.Fatalf("provider usage=%#v present=%t, want input/present %d/%t", provider.Usage, provider.UsagePresent, test.wantInput, test.wantUsage)

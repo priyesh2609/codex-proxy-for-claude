@@ -29,7 +29,8 @@ func TestCheckedInConfigIsCompleteAndDualSubscription(t *testing.T) {
 	if got, want := []string{cfg.Subscriptions[0].Name, cfg.Subscriptions[1].Name}, []string{"pro", "enterprise"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("subscription names = %#v, want %#v", got, want)
 	}
-	if cfg.Settings.AffinityIdleTTL != "30m" || cfg.Settings.MaxRequestBody != 10_485_760 {
+	if cfg.Settings.AffinityIdleTTL != "30m" || cfg.Settings.MaxRequestBody != 10_485_760 ||
+		!cfg.Settings.ErrorDiagnosticsEnabled || cfg.Settings.ErrorDiagnosticsRetention != "168h" || cfg.Settings.ErrorDiagnosticsMaxBytes != 10_485_760 {
 		t.Fatalf("settings not loaded: %#v", cfg.Settings)
 	}
 	if got := cfg.Aliases["gpt"].Targets[1].Weight; got != 0 {
@@ -211,7 +212,7 @@ settings:
 }
 
 func TestLoadRequiresPositiveRetentionDurations(t *testing.T) {
-	for _, field := range []string{"usage_retention", "log_retention"} {
+	for _, field := range []string{"usage_retention", "log_retention", "error_diagnostics_retention"} {
 		for _, value := range []string{"0", "0s", "-1h"} {
 			t.Run(field+"="+value, func(t *testing.T) {
 				path := writeConfig(t, `
@@ -227,6 +228,20 @@ settings:
 				}
 			})
 		}
+	}
+}
+
+func TestLoadRequiresPositiveErrorDiagnosticsFileLimit(t *testing.T) {
+	path := writeConfig(t, `
+subscriptions: []
+aliases: {}
+denylist: []
+settings:
+  error_diagnostics_max_bytes: 0
+`)
+	_, err := config.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "settings.error_diagnostics_max_bytes must be positive") {
+		t.Fatalf("Load error = %v, want diagnostics max bytes error", err)
 	}
 }
 

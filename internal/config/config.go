@@ -109,26 +109,29 @@ func (t *AliasTarget) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type Settings struct {
-	KeepaliveInterval      string     `yaml:"keepalive_interval"`
-	ModelsRefresh          string     `yaml:"models_refresh"`
-	CatalogUnionTTL        string     `yaml:"catalog_union_ttl"`
-	DebugMaxWindow         string     `yaml:"debug_max_window"`
-	DebugCaptureBodies     bool       `yaml:"debug_capture_bodies"`
-	DebugBodyMaxBytes      int64      `yaml:"debug_body_max_bytes"`
-	MaxRequestBody         int64      `yaml:"max_request_body"`
-	BreakerStrikeThreshold int        `yaml:"breaker_strike_threshold"`
-	CircuitOpenMS          int64      `yaml:"circuit_open_ms"`
-	CircuitHalfOpenProbes  int        `yaml:"circuit_half_open_probes"`
-	CircuitCloseSuccesses  int        `yaml:"circuit_close_successes"`
-	CircuitBackoffFactor   float64    `yaml:"circuit_backoff_factor"`
-	CircuitMaxOpenMS       int64      `yaml:"circuit_max_open_ms"`
-	CircuitJitterFraction  float64    `yaml:"circuit_jitter_fraction"`
-	AffinityIdleTTL        string     `yaml:"affinity_idle_ttl"`
-	LogFormat              string     `yaml:"log_format"`
-	UsageRetention         string     `yaml:"usage_retention"`
-	LogRetention           string     `yaml:"log_retention"`
-	RateLimits             RateLimits `yaml:"rate_limits"`
-	Budget                 Budget     `yaml:"budget"`
+	KeepaliveInterval         string     `yaml:"keepalive_interval"`
+	ModelsRefresh             string     `yaml:"models_refresh"`
+	CatalogUnionTTL           string     `yaml:"catalog_union_ttl"`
+	DebugMaxWindow            string     `yaml:"debug_max_window"`
+	DebugCaptureBodies        bool       `yaml:"debug_capture_bodies"`
+	DebugBodyMaxBytes         int64      `yaml:"debug_body_max_bytes"`
+	MaxRequestBody            int64      `yaml:"max_request_body"`
+	BreakerStrikeThreshold    int        `yaml:"breaker_strike_threshold"`
+	CircuitOpenMS             int64      `yaml:"circuit_open_ms"`
+	CircuitHalfOpenProbes     int        `yaml:"circuit_half_open_probes"`
+	CircuitCloseSuccesses     int        `yaml:"circuit_close_successes"`
+	CircuitBackoffFactor      float64    `yaml:"circuit_backoff_factor"`
+	CircuitMaxOpenMS          int64      `yaml:"circuit_max_open_ms"`
+	CircuitJitterFraction     float64    `yaml:"circuit_jitter_fraction"`
+	AffinityIdleTTL           string     `yaml:"affinity_idle_ttl"`
+	LogFormat                 string     `yaml:"log_format"`
+	UsageRetention            string     `yaml:"usage_retention"`
+	LogRetention              string     `yaml:"log_retention"`
+	ErrorDiagnosticsEnabled   bool       `yaml:"error_diagnostics_enabled"`
+	ErrorDiagnosticsRetention string     `yaml:"error_diagnostics_retention"`
+	ErrorDiagnosticsMaxBytes  int64      `yaml:"error_diagnostics_max_bytes"`
+	RateLimits                RateLimits `yaml:"rate_limits"`
+	Budget                    Budget     `yaml:"budget"`
 }
 
 type RateLimits struct {
@@ -149,24 +152,26 @@ func defaultConfig() Config {
 		Aliases:                 make(map[string]Alias),
 		Denylist:                []string{},
 		Settings: Settings{
-			KeepaliveInterval:      "10m",
-			ModelsRefresh:          "1h",
-			CatalogUnionTTL:        "6h",
-			DebugMaxWindow:         "1h",
-			DebugBodyMaxBytes:      4096,
-			MaxRequestBody:         10_485_760,
-			BreakerStrikeThreshold: 5,
-			CircuitOpenMS:          5000,
-			CircuitHalfOpenProbes:  1,
-			CircuitCloseSuccesses:  1,
-			CircuitBackoffFactor:   2,
-			CircuitMaxOpenMS:       120_000,
-			CircuitJitterFraction:  0.15,
-			AffinityIdleTTL:        "30m",
-			LogFormat:              "auto",
-			UsageRetention:         "13152h",
-			LogRetention:           "720h",
-			Budget:                 Budget{Window: "monthly", Action: "block"},
+			KeepaliveInterval:         "10m",
+			ModelsRefresh:             "1h",
+			CatalogUnionTTL:           "6h",
+			DebugMaxWindow:            "1h",
+			DebugBodyMaxBytes:         4096,
+			MaxRequestBody:            10_485_760,
+			BreakerStrikeThreshold:    5,
+			CircuitOpenMS:             5000,
+			CircuitHalfOpenProbes:     1,
+			CircuitCloseSuccesses:     1,
+			CircuitBackoffFactor:      2,
+			CircuitMaxOpenMS:          120_000,
+			CircuitJitterFraction:     0.15,
+			AffinityIdleTTL:           "30m",
+			LogFormat:                 "auto",
+			UsageRetention:            "13152h",
+			LogRetention:              "720h",
+			ErrorDiagnosticsRetention: "168h",
+			ErrorDiagnosticsMaxBytes:  10_485_760,
+			Budget:                    Budget{Window: "monthly", Action: "block"},
 		},
 	}
 }
@@ -294,6 +299,7 @@ func (cfg Config) validate() error {
 	}{
 		{name: "usage_retention", value: cfg.Settings.UsageRetention},
 		{name: "log_retention", value: cfg.Settings.LogRetention},
+		{name: "error_diagnostics_retention", value: cfg.Settings.ErrorDiagnosticsRetention},
 	} {
 		duration, err := ParseDuration(retention.value)
 		if err != nil {
@@ -302,6 +308,9 @@ func (cfg Config) validate() error {
 		if duration <= 0 {
 			return fmt.Errorf("settings.%s must be positive", retention.name)
 		}
+	}
+	if cfg.Settings.ErrorDiagnosticsMaxBytes <= 0 {
+		return errors.New("settings.error_diagnostics_max_bytes must be positive")
 	}
 	return nil
 }

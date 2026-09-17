@@ -17,6 +17,8 @@ With the default `DATA_DIR=./data`, the runtime state is:
 | `./data/codex-proxy.db-shm` | `0600`, when present | Yes |
 | `./data/credentials.key` | `0600` | Yes; it must match the encrypted DB rows. |
 | `./data/signature.key` | `0600` | Yes; keep signature behavior stable across restarts. |
+| `./data/diagnostics/errors.jsonl` | `0600` | Optional operational evidence; sanitized errors only, 7-day retention. |
+| `./data/diagnostics/errors.jsonl.1` | `0600` | One rotated 10 MiB generation when present. |
 
 For a custom location, replace `./data` with the exact absolute `DATA_DIR`.
 The Pro source `/Users/ppatel/.codex/auth.json` and Enterprise source
@@ -40,6 +42,28 @@ lsof '<absolute-data-dir>/codex-proxy.db'
 
 No output is the expected stopped state. Do not continue an offline backup or
 restore while the file is open.
+
+## Temporary error diagnostics
+
+Initial deployments keep sanitized error diagnostics enabled in `config.yaml`.
+Correlate Claude's `request_id` with the local record:
+
+```bash
+tail -n 20 '<absolute-data-dir>/diagnostics/errors.jsonl'
+```
+
+The record contains structural counts, field presence, a request-body hash, and
+safe provider error identifiers. It deliberately excludes all message content,
+tool input/output, credentials, account IDs, headers, signatures, and encrypted
+reasoning. Do not replace this mechanism with raw request-body logging.
+
+Optional Sentry reporting is enabled only when the server process receives a
+`SENTRY_DSN`. `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` are optional. Sentry
+receives the same sanitized error-only record with PII, tracing, attachments,
+breadcrumbs, and HTTP request capture disabled. Keep the DSN out of shell
+history and checked-in files. Remove the environment variables to disable
+Sentry; set `error_diagnostics_enabled: false` after the initial debugging
+period to disable both sinks.
 
 ## Offline backup
 
@@ -131,8 +155,7 @@ Claude Code `2.1.273` and the TypeScript Claude Agent SDK `0.3.274`. Do not
 substitute the Enterprise pin or bare overflow route, and do not write either
 variable into global Claude/Codex settings.
 
-For interactive use, set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` and
-`CLAUDE_CODE_MAX_CONTEXT_TOKENS=872000`, then choose a
+For interactive use, set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, then choose a
 `gpt-claude-pro-...` model through `/model`. The Pro pin lists only
 Pro-bound generated models. Leave `ANTHROPIC_DEFAULT_MODEL` and
 `ANTHROPIC_MODEL` unset; `normal` and `fast` are trusted properties of the
@@ -143,22 +166,21 @@ For the current 872K Pro long-context Sol model, select and configure the 15%
 reserve explicitly inside Claude Code:
 
 ```text
-/model gpt-claude-pro-5-6-sol-normal-long
+/model gpt-claude-pro-5-6-sol-normal[1m]
 /autocompact 761200
 ```
 
-Claude Code 2.1.273 strips context-limit fields from gateway discovery, so the
-process-scoped context override is required; do not use the hidden legacy
-`claude-gpt-...` ID because Claude treats that prefix as a built-in model and
-ignores the override. It also reserves 20K tokens for the compaction summary:
+The `[1m]` suffix selects Claude Code's extended-context profile; the proxy
+still advertises and enforces the live 872K ceiling rather than pretending the
+provider has a full 1M window. Hidden `-long` IDs remain callable only for
+compatibility. Claude also reserves 20K tokens for the compaction summary:
 `761200` yields an effective 741,200-token trigger, leaving 15% of 872K. Use
 `/autocompact 251200` after switching back to a standard 272K model; that yields
-an effective 231,200-token trigger. Neither the environment override nor the
-slash-command value changes automatically when `/model` changes. Whenever a
-standard model is the initial selection or a later switch, run
-`/autocompact 251200` before sending the next prompt. With the process-wide
-872K override and no explicit standard threshold, Claude Code can otherwise
-overrun that route's 272K live limit.
+an effective 231,200-token trigger. The slash-command value does not change
+automatically when `/model` changes. Whenever a standard model is the initial
+selection or a later switch, run `/autocompact 251200` before the next prompt.
+If a future live model reports at least 1M, the proxy caps this client-facing
+profile at 1M and activates its usage normalization for that profile.
 
 Read the plaintext-once proxy key into a non-exported shell variable without
 echoing it or placing it in shell history:

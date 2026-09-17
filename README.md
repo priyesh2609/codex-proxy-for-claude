@@ -154,6 +154,9 @@ keep the positive defaults unless a later release documents otherwise.
 | `settings.log_format` | Structured log formatting policy. | Use `auto`; empty has no documented meaning. |
 | `settings.usage_retention` | Intended final usage-row pruning horizon; default `13152h` (about 18 months). | Use a positive duration; zero has no approved keep-forever meaning. Startup and periodic pruning must be validated on the integrated release. |
 | `settings.log_retention` | Intended final request-log pruning horizon; default `720h` (30 days). | Use a positive duration; zero has no approved keep-forever meaning. Startup and periodic pruning must be validated on the integrated release. |
+| `settings.error_diagnostics_enabled` | Temporary sanitized error-only JSONL diagnostics. | Checked in as `true` for initial stabilization; disable after the debugging period. |
+| `settings.error_diagnostics_retention` | Local error-diagnostics retention horizon. | `168h` (7 days); must be positive. |
+| `settings.error_diagnostics_max_bytes` | Per-file cap before one-generation rotation. | `10485760` (10 MiB); the active file rotates to `.1`. |
 | `settings.rate_limits.global_concurrency` | Cross-subscription in-flight cap. | `0` means unlimited; negative is rejected. |
 | `settings.rate_limits.global_rpm` | Cross-subscription requests-per-minute cap. | `0` means unlimited; negative is rejected. |
 | `settings.budget.unit` | Reserved token-budget unit. | Keep empty while `amount` is zero. Budget enforcement is deferred. |
@@ -335,7 +338,6 @@ variant.
 
 ```zsh
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
-export CLAUDE_CODE_MAX_CONTEXT_TOKENS=872000
 export ANTHROPIC_BASE_URL='http://127.0.0.1:10001/anthropic'
 export ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY"
 unset ANTHROPIC_DEFAULT_MODEL ANTHROPIC_MODEL
@@ -356,32 +358,29 @@ and rejected before forwarding when the live model publishes a nonempty effort
 allowlist that does not contain it.
 
 When a live model reports `MaxContextTokens` greater than its standard
-`MaxInputTokens`, discovery also exposes `-long` companions for every supported
-speed tier. For example, the current Pro Sol catalog produces:
+`MaxInputTokens`, discovery also exposes `[1m]` companions for every supported
+speed tier. `[1m]` is deliberately a Claude Code client hint. Between the base
+window and 1M, metadata and enforcement retain the exact live ceiling; at or
+above 1M, the client-facing profile is capped at 1M and usage is scaled only
+when required. For example, the current Pro Sol catalog produces:
 
 ```text
-/model gpt-claude-pro-5-6-sol-normal-long
+/model gpt-claude-pro-5-6-sol-normal[1m]
 /autocompact 761200
 ```
 
-That model advertises the exact live 872K ceiling. Claude Code 2.1.273 keeps
-the discovered display name and description but drops gateway
-`max_input_tokens`, so the process-scoped
-`CLAUDE_CODE_MAX_CONTEXT_TOKENS=872000` is required. The generated IDs contain
-`claude` for discovery but deliberately do not start with `claude-`, allowing
-that documented override to apply. Older `claude-gpt-...` generated IDs remain
-callable for compatibility but are hidden and cannot activate the override.
+That model advertises and enforces the exact live 872K ceiling while the suffix
+makes Claude Code use its extended-context profile without a process-scoped
+context environment variable. Older `-long` and `claude-gpt-...-long` generated
+IDs remain callable for compatibility but are hidden from discovery.
 
 Claude Code subtracts a 20K compaction-summary buffer from the configured
 window. Therefore `/autocompact 761200` produces an effective 741,200-token
 trigger, leaving 15% of 872K. After switching to a standard 272K variant, use
-`/autocompact 251200` for an effective 231,200-token trigger. The override and
-slash command do not follow `/model` automatically; change the slash-command
-value whenever initially selecting or switching window profiles. Because the
-872K override is process-wide, do not send a prompt to a standard 272K model
-until `/autocompact 251200` is active; otherwise Claude Code can assume an
-unsafe 872K window for that standard route. Long-context usage remains the
-provider's unscaled token count.
+`/autocompact 251200` for an effective 231,200-token trigger. The slash-command
+value does not follow `/model` automatically; change it whenever selecting or
+switching window profiles. Extended-context usage remains the provider's
+unscaled token count because the live ceiling is below a real 1M window.
 
 Load the plaintext-once client key into a non-exported shell variable using a
 hidden prompt. The key itself is not written into shell history:
@@ -523,11 +522,12 @@ unset CODEX_PROXY_CLIENT_KEY
   `function_call_output` with the original call ID. Tool results do not cross
   subscription boundaries through hidden continuity.
 - The model list reports the real input window for each account/model. A
-  generated `-long` variant appears when the same live target reports a larger
-  `MaxContextTokens` value and advertises that exact value without 1M scaling.
-  A generated or legacy `[1m]` variant appears only when every applicable live
-  target reports `MaxContextTokens >= 1_000_000`; direct requests for a
-  withdrawn context variant return 404 before upstream. If Claude cached a
+  generated `[1m]` extended variant appears when the same live target reports a
+  larger `MaxContextTokens` value. It advertises that exact value below 1M and
+  caps the client-facing profile at 1M when the live maximum reaches or exceeds
+  1M. Client-facing 1M usage scaling activates only in the latter case;
+  direct requests for a withdrawn context variant return 404 before upstream.
+  If Claude cached a
   withdrawn entry, remove `~/.claude/cache/gateway-models.json` and restart
   Claude Code.
 - `/count_tokens` uses the last provider input total for that isolated session
@@ -562,6 +562,26 @@ request logs. Intended final v1 behavior is pruning at startup and periodically
 thereafter. The integration gate must validate both pruning paths before release;
 until then, configured values are not proof that old rows were deleted.
 
+During initial stabilization, failed requests also produce a sanitized line in
+`$DATA_DIR/diagnostics/errors.jsonl` (`0600`, parent `0700`). The file rotates
+at 10 MiB. Startup validates both generations and prunes expired records by
+their event timestamps; periodic in-process maintenance rotates and removes
+generations so the seven-day limit remains enforced without a restart. Records
+include the request ID, route/model, provider error type/code/safe parameter,
+translated request field presence, item counts, byte counts, and a body hash.
+They never include prompt/system text, tool arguments/results, authorization
+headers, account identifiers, client keys, OAuth tokens, or encrypted reasoning.
+
+Sentry delivery is optional and uses exactly the same sanitized error event.
+No tracing, PII, attachments, HTTP request bodies, breadcrumbs, or success
+events are sent. Set `SENTRY_DSN` only in the server process environment;
+optional tags are `SENTRY_ENVIRONMENT` and `SENTRY_RELEASE`. With no DSN, the
+local JSONL reporter remains active. To inspect a correlated failure:
+
+```bash
+tail -n 20 "$DATA_DIR/diagnostics/errors.jsonl"
+```
+
 ## Troubleshooting
 
 | Symptom | Check and recovery |
@@ -579,9 +599,10 @@ until then, configured values are not proof that old rows were deleted.
 | Anthropic 404 on a pin | The alias has no target left after the pin, catalog, surface, and denylist filters. Use `gpt-pro` with Pro or `gpt-ent` with Enterprise and inspect catalogs. |
 | Anthropic 429 | Check `Retry-After`, local RPM/concurrency settings, and breaker state. `0` means unlimited; use `1`, not `0`, when deliberately testing overflow. |
 | Anthropic 499 | The client disconnected and the upstream request was canceled. This does not strike a breaker or create usage. |
+| Anthropic 400 with a request ID | Find that exact ID in `$DATA_DIR/diagnostics/errors.jsonl`; compare `provider.param` with `request_shape.missing_required`. Share the one sanitized line, not the Claude transcript or auth files. |
 | Repeated cache misses | Keep the same Claude session, alias, effort, tools, and model-visible prefix. A hit is not guaranteed by ChatGPT. |
 | Thinking has no signature | `signature.key` was unavailable/invalid. Restore secure key handling; continuity is intentionally disabled rather than guessed. |
-| A stale `-long` or `[1m]` alias appears | Remove Claude's gateway-model cache file and restart Claude Code; context variants follow the current per-account catalog. |
+| A stale `-long` or `[1m]` alias appears | Remove Claude's gateway-model cache file and restart Claude Code; `-long` is now compatibility-only and context variants follow the current per-account catalog. |
 
 ## Verification and live-cost warning
 

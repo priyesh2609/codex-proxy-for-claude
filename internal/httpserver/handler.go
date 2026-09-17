@@ -16,6 +16,7 @@ import (
 
 	"codex-proxy-for-claude/internal/clientkeys"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/router"
@@ -40,12 +41,15 @@ type HandlerOptions struct {
 // RequestCompletion is a bounded, secret-free event emitted exactly once for
 // each protected Anthropic request after the handler returns.
 type RequestCompletion struct {
-	RequestID    string   `json:"request_id"`
-	Subscription string   `json:"subscription,omitempty"`
-	Alias        string   `json:"alias,omitempty"`
-	ActualModel  string   `json:"actual_model,omitempty"`
-	Status       int      `json:"status"`
-	Diagnostics  []string `json:"diagnostics,omitempty"`
+	RequestID    string                    `json:"request_id"`
+	Subscription string                    `json:"subscription,omitempty"`
+	Alias        string                    `json:"alias,omitempty"`
+	ActualModel  string                    `json:"actual_model,omitempty"`
+	Status       int                       `json:"status"`
+	ErrorType    string                    `json:"error_type,omitempty"`
+	Diagnostics  []string                  `json:"diagnostics,omitempty"`
+	Provider     diagnostics.ProviderError `json:"provider,omitempty"`
+	Shape        diagnostics.RequestShape  `json:"request_shape,omitempty"`
 }
 
 type keyLookup interface {
@@ -66,6 +70,9 @@ type requestAudit struct {
 	alias        string
 	actualModel  string
 	status       int
+	errorType    string
+	provider     diagnostics.ProviderError
+	shape        diagnostics.RequestShape
 	diagnostics  map[string]struct{}
 }
 
@@ -150,6 +157,36 @@ func SetRequestOutcome(ctx context.Context, status int) {
 	audit.mu.Unlock()
 }
 
+func SetRequestErrorType(ctx context.Context, errorType string) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.errorType = errorType
+	audit.mu.Unlock()
+}
+
+func SetRequestProviderError(ctx context.Context, provider diagnostics.ProviderError) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.provider = provider
+	audit.mu.Unlock()
+}
+
+func SetRequestShape(ctx context.Context, shape diagnostics.RequestShape) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.shape = cloneRequestShape(shape)
+	audit.mu.Unlock()
+}
+
 func requestAuditFromContext(ctx context.Context) *requestAudit {
 	if ctx == nil {
 		return nil
@@ -183,8 +220,23 @@ func auditSnapshot(ctx context.Context) RequestCompletion {
 	sort.Strings(diagnostics)
 	return RequestCompletion{
 		Subscription: audit.subscription, Alias: audit.alias, ActualModel: audit.actualModel,
-		Status: audit.status, Diagnostics: diagnostics,
+		Status: audit.status, ErrorType: audit.errorType, Diagnostics: diagnostics,
+		Provider: audit.provider, Shape: cloneRequestShape(audit.shape),
 	}
+}
+
+func cloneRequestShape(shape diagnostics.RequestShape) diagnostics.RequestShape {
+	shape.TopLevelKeys = append([]string(nil), shape.TopLevelKeys...)
+	shape.ToolNames = append([]string(nil), shape.ToolNames...)
+	shape.MissingRequired = append([]string(nil), shape.MissingRequired...)
+	if shape.InputTypes != nil {
+		inputTypes := make(map[string]int, len(shape.InputTypes))
+		for name, count := range shape.InputTypes {
+			inputTypes[name] = count
+		}
+		shape.InputTypes = inputTypes
+	}
+	return shape
 }
 
 func NewHandlerWithKeys(statuses *health.Registry, maxRequestBody int64, keys keyLookup) http.Handler {
@@ -506,6 +558,9 @@ func withAuditFallback(recorder *meter.Recorder, complete func(RequestCompletion
 		event.RequestID, _ = RequestIDFromContext(r.Context())
 		if event.Status == 0 {
 			event.Status = status
+		}
+		if event.ErrorType == "" && event.Status >= 400 {
+			event.ErrorType = auditErrorType(event.Status)
 		}
 		if event.Subscription == "" {
 			if subscription := pathSubscription(r.URL.Path); subscription != nil {

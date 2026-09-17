@@ -4,10 +4,23 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
+	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/httpserver"
 )
+
+type capturedDiagnostics struct {
+	mu     sync.Mutex
+	events []diagnostics.Event
+}
+
+func (capture *capturedDiagnostics) Capture(event diagnostics.Event) {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	capture.events = append(capture.events, event)
+}
 
 func TestRuntimeRequestLogIsStructuredBoundedAndSecretFree(t *testing.T) {
 	var output bytes.Buffer
@@ -60,5 +73,30 @@ func TestRuntimeWarningsKeepStaticOperatorContract(t *testing.T) {
 	newRuntimeLogger(&output).warning("meter retention prune failed")
 	if output.String() != "codex-proxy: warning: meter retention prune failed\n" {
 		t.Fatalf("warning=%q", output.String())
+	}
+}
+
+func TestRuntimeLoggerForwardsOnlySanitizedFailuresToDiagnostics(t *testing.T) {
+	var output bytes.Buffer
+	capture := &capturedDiagnostics{}
+	logger := newRuntimeLogger(&output, capture)
+	logger.request(httpserver.RequestCompletion{RequestID: "success", Status: 200})
+	logger.request(httpserver.RequestCompletion{
+		RequestID: "failure", Subscription: "pro", Alias: "gpt-claude-pro-5-6-sol-normal[1m]", ActualModel: "gpt-5.6-sol", Status: 400,
+		ErrorType: "invalid_request_error",
+		Provider:  diagnostics.ProviderError{Type: "invalid_request_error", Code: "missing_required_parameter", Param: "input[2].output"},
+		Shape:     diagnostics.RequestShape{Model: "gpt-5.6-sol", InputItems: 3},
+	})
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	if len(capture.events) != 1 {
+		t.Fatalf("captured events=%#v", capture.events)
+	}
+	event := capture.events[0]
+	if event.RequestID != "failure" || event.Provider.Param != "input[2].output" || event.Shape.InputItems != 3 {
+		t.Fatalf("captured event=%#v", event)
+	}
+	if strings.Contains(strings.ToLower(output.String()), "input[2].output") {
+		t.Fatalf("rich diagnostics leaked into routine stderr: %s", output.String())
 	}
 }

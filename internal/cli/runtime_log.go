@@ -8,16 +8,26 @@ import (
 	"sync"
 	"unicode"
 
+	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/httpserver"
 )
 
-type runtimeLogger struct {
-	mu     sync.Mutex
-	writer io.Writer
+type diagnosticCapturer interface {
+	Capture(diagnostics.Event)
 }
 
-func newRuntimeLogger(writer io.Writer) *runtimeLogger {
-	return &runtimeLogger{writer: writer}
+type runtimeLogger struct {
+	mu      sync.Mutex
+	writer  io.Writer
+	capture diagnosticCapturer
+}
+
+func newRuntimeLogger(writer io.Writer, capturers ...diagnosticCapturer) *runtimeLogger {
+	logger := &runtimeLogger{writer: writer}
+	if len(capturers) != 0 {
+		logger.capture = capturers[0]
+	}
+	return logger
 }
 
 func (logger *runtimeLogger) warning(message string) {
@@ -30,7 +40,17 @@ func (logger *runtimeLogger) warning(message string) {
 }
 
 func (logger *runtimeLogger) request(event httpserver.RequestCompletion) {
-	if logger == nil || logger.writer == nil {
+	if logger == nil {
+		return
+	}
+	if event.Status >= 400 && event.Status <= 599 && logger.capture != nil {
+		logger.capture.Capture(diagnostics.Event{
+			RequestID: event.RequestID, Subscription: event.Subscription, Alias: event.Alias,
+			ActualModel: event.ActualModel, Status: event.Status, ErrorType: event.ErrorType,
+			Diagnostics: append([]string(nil), event.Diagnostics...), Provider: event.Provider, Shape: event.Shape,
+		})
+	}
+	if logger.writer == nil {
 		return
 	}
 	payload := struct {

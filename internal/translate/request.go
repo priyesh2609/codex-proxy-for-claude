@@ -85,9 +85,9 @@ type responseTool struct {
 }
 
 type responseContent struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
+	Type     string  `json:"type"`
+	Text     *string `json:"text,omitempty"`
+	ImageURL *string `json:"image_url,omitempty"`
 }
 
 type responseMessage struct {
@@ -118,7 +118,7 @@ type responseSummary struct {
 type responseReasoningInput struct {
 	Type             string            `json:"type"`
 	EncryptedContent string            `json:"encrypted_content"`
-	Summary          []responseSummary `json:"summary,omitempty"`
+	Summary          []responseSummary `json:"summary"`
 }
 
 func ToResponses(request canonical.Request, context canonical.PipelineContext, store *SigStore, hmacKey []byte) (Translation, error) {
@@ -241,7 +241,8 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 				if message.Role == "assistant" {
 					typeName = "output_text"
 				}
-				content = append(content, responseContent{Type: typeName, Text: part.Text})
+				text := part.Text
+				content = append(content, responseContent{Type: typeName, Text: &text})
 			case canonical.PartImage:
 				if message.Role != "user" {
 					return nil, false, errors.New("invalid request")
@@ -250,7 +251,7 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 				if url == "" {
 					url = "data:" + part.Image.MediaType + ";base64," + part.Image.Data
 				}
-				content = append(content, responseContent{Type: "input_image", ImageURL: url})
+				content = append(content, responseContent{Type: "input_image", ImageURL: &url})
 			case canonical.PartToolUse:
 				flush()
 				name, exists := names.forward[part.ToolName]
@@ -272,7 +273,9 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 					continuityMiss = true
 					continue
 				}
-				reasoning := responseReasoningInput{Type: "reasoning", EncryptedContent: string(encrypted)}
+				reasoning := responseReasoningInput{
+					Type: "reasoning", EncryptedContent: string(encrypted), Summary: []responseSummary{},
+				}
 				zero(encrypted)
 				if part.Text != "" {
 					reasoning.Summary = []responseSummary{{Type: "summary_text", Text: part.Text}}

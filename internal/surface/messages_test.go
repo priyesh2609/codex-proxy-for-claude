@@ -707,7 +707,7 @@ func TestPreContentResponseFailedRequestRejectionReturnsHTTPErrorWithoutOverflow
 }
 
 func TestCommittedContentThenResponseFailedEmitsNativeSSEErrorWithoutOverflow(t *testing.T) {
-	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"message":"request exceeds the context window"}}}`)}
+	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"type":"invalid_request_error","code":"missing_required_parameter","param":"input[1].summary","message":"private provider detail"}}}`)}
 	partial := textFrames("partial", 2, 1)[0]
 	enterpriseCalls := 0
 	clients := map[credentials.Subscription]surface.StreamResponses{
@@ -726,6 +726,17 @@ func TestCommittedContentThenResponseFailedEmitsNativeSSEErrorWithoutOverflow(t 
 	}
 	if !strings.Contains(response.Body.String(), "event: message_start") || !strings.Contains(response.Body.String(), "partial") || !strings.Contains(response.Body.String(), "event: error") || !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) {
 		t.Fatalf("stream body=%s", response.Body.String())
+	}
+	events := h.logs.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("completion events=%#v", events)
+	}
+	completion := events[0]
+	if completion.Status != http.StatusBadRequest || completion.ErrorType != "invalid_request_error" || completion.Provider.Type != "invalid_request_error" || completion.Provider.Code != "missing_required_parameter" || completion.Provider.Param != "input[1].summary" {
+		t.Fatalf("committed provider failure was not captured: %#v", completion)
+	}
+	if strings.Contains(completion.Provider.Message, "private") {
+		t.Fatalf("completion leaked provider message: %#v", completion.Provider)
 	}
 }
 
@@ -981,6 +992,32 @@ func TestGenericProvider4xxReturnsOnlySanitizedTypeAndCode(t *testing.T) {
 	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
 	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "type=invalid_request_error") || !strings.Contains(response.Body.String(), "code=unsupported_value") || strings.Contains(response.Body.String(), "private") {
 		t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestMissingRequiredParameterReturnsSafeParamAndCorrelationID(t *testing.T) {
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return nil, &codex.ProviderError{
+				StatusCode: 400, Kind: codex.ErrorUpstream4xx,
+				Type: "invalid_request_error", Code: "missing_required_parameter", Param: "input[2].output",
+			}
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	requestID := response.Header().Get("X-Request-ID")
+	if response.Code != http.StatusBadRequest || requestID == "" ||
+		!strings.Contains(response.Body.String(), "param=input[2].output") ||
+		!strings.Contains(response.Body.String(), "request_id="+requestID) {
+		t.Fatalf("response=%d request_id=%q body=%s", response.Code, requestID, response.Body.String())
+	}
+	events := h.logs.snapshot()
+	if len(events) != 1 || events[0].Provider.Code != "missing_required_parameter" || events[0].Provider.Param != "input[2].output" {
+		t.Fatalf("provider completion=%#v", events)
+	}
+	if events[0].Shape.Model != "gpt-5.5" || events[0].Shape.InputTypes["message"] != 1 || len(events[0].Shape.MissingRequired) != 0 {
+		t.Fatalf("request shape=%#v", events[0].Shape)
 	}
 }
 

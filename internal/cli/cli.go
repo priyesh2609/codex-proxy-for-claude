@@ -16,6 +16,7 @@ import (
 	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
@@ -128,13 +129,30 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("log retention: %w", err)
 	}
+	diagnosticRetention, err := config.ParseDuration(cfg.Settings.ErrorDiagnosticsRetention)
+	if err != nil {
+		return fmt.Errorf("error diagnostics retention: %w", err)
+	}
 	retention := meter.Retention{Usage: usageRetention, RequestLog: logRetention}
 	database, err := openStore(options)
 	if err != nil {
 		return err
 	}
 	defer closeStore(database, options)
-	runtimeLog := newRuntimeLogger(stderr)
+	diagnosticReporter, err := diagnostics.NewReporter(diagnostics.ReporterOptions{
+		DataDir: dataDir, Enabled: cfg.Settings.ErrorDiagnosticsEnabled,
+		Retention: diagnosticRetention, MaxBytes: cfg.Settings.ErrorDiagnosticsMaxBytes,
+		SentryDSN: os.Getenv("SENTRY_DSN"), SentryEnvironment: os.Getenv("SENTRY_ENVIRONMENT"), SentryRelease: os.Getenv("SENTRY_RELEASE"),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = diagnosticReporter.Close(closeContext)
+	}()
+	runtimeLog := newRuntimeLogger(stderr, diagnosticReporter)
 	warn := runtimeLog.warning
 	prune := options.RetentionPrune
 	if prune == nil {

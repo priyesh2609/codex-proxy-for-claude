@@ -87,27 +87,23 @@ func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs
 				serviceTier:  tier.service,
 			}
 			variants = append(variants, base)
-			if item.model.MaxContextTokens > item.model.MaxInputTokens {
-				long := base
-				long.view.ID += "-long"
-				if !generatedIDBlocked(long.view.ID, h.deps.Config.Aliases, denied) {
-					long.view.DisplayName = generatedDisplayName(item.subscription, item.model.ID, tier.label+" · Long", item.model.MaxContextTokens)
-					long.view.Description = generatedLongDescription(item.model.Description, item.subscription, tier.label, item.model.MaxContextTokens)
-					long.view.MaxInputTokens = item.model.MaxContextTokens
-					variants = append(variants, long)
-				}
-			}
-			if item.model.MaxContextTokens >= 1_000_000 {
-				million := base
-				million.oneMillion = true
-				million.view.ID += "[1m]"
-				if generatedIDBlocked(million.view.ID, h.deps.Config.Aliases, denied) {
+			if item.model.MaxContextTokens > item.model.MaxInputTokens || item.model.MaxContextTokens >= 1_000_000 {
+				extended := base
+				extended.view.ID += "[1m]"
+				if generatedIDBlocked(extended.view.ID, h.deps.Config.Aliases, denied) {
 					continue
 				}
-				million.view.DisplayName = generatedDisplayName(item.subscription, item.model.ID, tier.label, 1_000_000)
-				million.view.Description = generatedDescription(item.model.Description, item.subscription, tier.label, 1_000_000)
-				million.view.MaxInputTokens = 1_000_000
-				variants = append(variants, million)
+				if item.model.MaxContextTokens >= 1_000_000 {
+					extended.oneMillion = true
+					extended.view.DisplayName = generatedDisplayName(item.subscription, item.model.ID, tier.label+" · Extended", 1_000_000)
+					extended.view.Description = generatedDescription(item.model.Description, item.subscription, tier.label+" extended", 1_000_000)
+					extended.view.MaxInputTokens = 1_000_000
+				} else {
+					extended.view.DisplayName = generatedDisplayName(item.subscription, item.model.ID, tier.label+" · Extended", item.model.MaxContextTokens)
+					extended.view.Description = generatedExtendedDescription(item.model.Description, item.subscription, tier.label, item.model.MaxContextTokens)
+					extended.view.MaxInputTokens = item.model.MaxContextTokens
+				}
+				variants = append(variants, extended)
 			}
 		}
 	}
@@ -204,17 +200,21 @@ func reservedGeneratedModelID(id string) bool {
 }
 
 // canonicalGeneratedModelID keeps the former claude-gpt-* request IDs callable
-// without advertising them. Claude Code treats IDs beginning with "claude-" as
-// built-in Claude models and ignores CLAUDE_CODE_MAX_CONTEXT_TOKENS for them,
-// so the discoverable IDs deliberately contain "claude" without that prefix.
+// without advertising them. Discoverable IDs deliberately contain "claude"
+// without its built-in prefix, and former -long IDs map to the [1m] client hint.
 func canonicalGeneratedModelID(id string) string {
+	canonical := id
 	for _, account := range []string{"pro", "ent"} {
 		legacy := "claude-gpt-" + account + "-"
-		if strings.HasPrefix(id, legacy) {
-			return "gpt-claude-" + account + "-" + strings.TrimPrefix(id, legacy)
+		if strings.HasPrefix(canonical, legacy) {
+			canonical = "gpt-claude-" + account + "-" + strings.TrimPrefix(canonical, legacy)
+			break
 		}
 	}
-	return id
+	if strings.HasSuffix(canonical, "-long") {
+		canonical = strings.TrimSuffix(canonical, "-long") + "[1m]"
+	}
+	return canonical
 }
 
 func generatedModelStem(id string) (string, bool) {
@@ -327,12 +327,11 @@ func generatedDescription(catalogDescription string, subscription credentials.Su
 	return description + " " + routing
 }
 
-func generatedLongDescription(catalogDescription string, subscription credentials.Subscription, tier string, inputTokens int) string {
+func generatedExtendedDescription(catalogDescription string, subscription credentials.Subscription, tier string, inputTokens int) string {
 	description := strings.Join(strings.Fields(catalogDescription), " ")
-	routing := "Routes to " + accountLabel(subscription) + " using " + tier + " mode with the live " + tokenWindowLabel(inputTokens) + " long-context window."
+	routing := "Routes to " + accountLabel(subscription) + " using " + tier + " mode with the live " + tokenWindowLabel(inputTokens) + " context ceiling. [1m] is a Claude Code client hint; the proxy preserves the exact live ceiling."
 	if window, trigger, ok := claudeCodeAutoCompactWindow(inputTokens); ok {
-		routing += " Claude Code: launch with CLAUDE_CODE_MAX_CONTEXT_TOKENS=" + strconv.Itoa(inputTokens) +
-			" and run /autocompact " + strconv.Itoa(window) + " for an effective " + strconv.Itoa(trigger) +
+		routing += " Claude Code: run /autocompact " + strconv.Itoa(window) + " for an effective " + strconv.Itoa(trigger) +
 			"-token trigger (15% reserve after its 20K compaction buffer)."
 	}
 	if description == "" {

@@ -176,6 +176,27 @@ func TestTranslateRequestToolsResultsChoicesAndCollisions(t *testing.T) {
 	}
 }
 
+func TestTranslateRequestPreservesRequiredEmptyTextField(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{
+  "model":"gpt",
+  "messages":[
+    {"role":"assistant","content":[{"type":"text","text":""}]},
+    {"role":"user","content":[{"type":"text","text":""}]}
+  ]
+}`, "s")
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s", ResolvedModel: "gpt-5.6-sol"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(translated.Body)
+	for _, required := range []string{`"type":"output_text","text":""`, `"type":"input_text","text":""`} {
+		if !strings.Contains(body, required) {
+			t.Fatalf("missing required empty text field %s in %s", required, body)
+		}
+	}
+}
+
 func TestTranslateRequestDoesNotForceAnthropicToolSchemasIntoStrictMode(t *testing.T) {
 	store, key := newContinuity(t)
 	request := parseRequest(t, `{
@@ -301,6 +322,22 @@ func TestTranslateRequestContinuityIsSubscriptionBoundAndPrefixUsesCiphertextNot
 	}
 	if changed.PrefixSHA == withBlob.PrefixSHA {
 		t.Fatal("effort did not change prefix")
+	}
+}
+
+func TestTranslateRequestPreservesRequiredEmptyReasoningSummary(t *testing.T) {
+	store, key := newContinuity(t)
+	signature, stored := store.Store("pro", []byte("synthetic-ciphertext"), key)
+	if !stored {
+		t.Fatal("continuity was not stored")
+	}
+	request := parseRequest(t, `{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"`+signature+`"}]},{"role":"user","content":"again"}]}`, "s")
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s", ResolvedModel: "gpt-5.6-sol"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(translated.Body), `"type":"reasoning","encrypted_content":"synthetic-ciphertext","summary":[]`) {
+		t.Fatalf("required empty reasoning summary was omitted: %s", translated.Body)
 	}
 }
 

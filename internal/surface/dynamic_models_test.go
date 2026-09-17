@@ -95,9 +95,9 @@ func TestDynamicModelsExposeAccountCatalogPermutationsToClaudeDiscovery(t *testi
 	}
 	for _, id := range []string{
 		"gpt-claude-pro-5-6-sol-normal",
-		"gpt-claude-pro-5-6-sol-normal-long",
+		"gpt-claude-pro-5-6-sol-normal[1m]",
 		"gpt-claude-pro-5-6-sol-fast",
-		"gpt-claude-pro-5-6-sol-fast-long",
+		"gpt-claude-pro-5-6-sol-fast[1m]",
 		"gpt-claude-ent-5-5-normal",
 		"gpt-claude-ent-5-5-fast",
 	} {
@@ -109,8 +109,8 @@ func TestDynamicModelsExposeAccountCatalogPermutationsToClaudeDiscovery(t *testi
 		if !strings.Contains(strings.ToLower(id), "claude") || strings.HasPrefix(strings.ToLower(id), "claude-") {
 			t.Fatalf("generated discovery ID is incompatible with Claude context override: %q", id)
 		}
-		if strings.Contains(id, "-long") && strings.Contains(id, "[1m]") {
-			t.Fatalf("long discovery ID overloaded the 1M client semantic: %q", id)
+		if strings.Contains(id, "-long") {
+			t.Fatalf("legacy long discovery ID remained advertised: %q", id)
 		}
 		if strings.Contains(id, "reserve") || strings.Contains(id, "auto-review") {
 			t.Fatalf("hidden model was listed: %q", id)
@@ -146,22 +146,22 @@ func TestDynamicModelsExposeAccountCatalogPermutationsToClaudeDiscovery(t *testi
 		t.Fatalf("detail=%d %s", detail.Code, detail.Body.String())
 	}
 
-	long := bare["gpt-claude-pro-5-6-sol-normal-long"]
-	if long.DisplayName != "GPT Pro 5.6 Sol · Normal · Long · 872K" || long.MaxInputTokens != 872000 || long.MaxTokens != 128000 {
-		t.Fatalf("generated long display/limits=%#v", long)
+	extended := bare["gpt-claude-pro-5-6-sol-normal[1m]"]
+	if extended.DisplayName != "GPT Pro 5.6 Sol · Normal · Extended · 872K" || extended.MaxInputTokens != 872000 || extended.MaxTokens != 128000 {
+		t.Fatalf("generated extended display/limits=%#v", extended)
 	}
-	if !strings.Contains(long.Description, "live 872K long-context window") ||
-		!strings.Contains(long.Description, "CLAUDE_CODE_MAX_CONTEXT_TOKENS=872000") ||
-		!strings.Contains(long.Description, "/autocompact 761200") ||
-		!strings.Contains(long.Description, "effective 741200-token trigger") {
-		t.Fatalf("generated long description=%q", long.Description)
+	if !strings.Contains(extended.Description, "live 872K context ceiling") ||
+		!strings.Contains(extended.Description, "[1m] is a Claude Code client hint") ||
+		!strings.Contains(extended.Description, "/autocompact 761200") ||
+		!strings.Contains(extended.Description, "effective 741200-token trigger") {
+		t.Fatalf("generated extended description=%q", extended.Description)
 	}
-	if _, exists := bare["gpt-claude-pro-5-5-normal-long"]; exists {
-		t.Fatalf("equal input/context model exposed long variant: %#v", bare)
+	if _, exists := bare["gpt-claude-pro-5-5-normal[1m]"]; exists {
+		t.Fatalf("equal input/context model exposed extended variant: %#v", bare)
 	}
 }
 
-func TestLegacyClaudePrefixedGeneratedIDRemainsCallableButHidden(t *testing.T) {
+func TestLegacyGeneratedIDsRemainCallableButHidden(t *testing.T) {
 	var proCalls, enterpriseCalls atomic.Int64
 	clients := map[credentials.Subscription]surface.StreamResponses{
 		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
@@ -174,31 +174,34 @@ func TestLegacyClaudePrefixedGeneratedIDRemainsCallableButHidden(t *testing.T) {
 		},
 	}
 	h := newHarnessWith(t, testConfig(), dynamicCatalogs(), clients)
-	legacyID := "claude-gpt-pro-5-6-sol-normal-long"
-
 	listed := h.request(http.MethodGet, "/anthropic/v1/models?limit=1000", nil)
-	if strings.Contains(listed.Body.String(), legacyID) {
-		t.Fatalf("legacy Claude-prefixed ID was advertised: %s", listed.Body.String())
+	for _, legacyID := range []string{
+		"claude-gpt-pro-5-6-sol-normal-long",
+		"gpt-claude-pro-5-6-sol-normal-long",
+	} {
+		if strings.Contains(listed.Body.String(), legacyID) {
+			t.Fatalf("legacy ID %q was advertised: %s", legacyID, listed.Body.String())
+		}
+		if detail := h.request(http.MethodGet, "/anthropic/v1/models/"+legacyID, nil); detail.Code != http.StatusNotFound {
+			t.Fatalf("legacy ID %q detail=%d body=%s", legacyID, detail.Code, detail.Body.String())
+		}
+		response := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"`+legacyID+`","messages":[{"role":"user","content":"hi"}]}`))
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "legacy") {
+			t.Fatalf("legacy ID %q route=%d body=%s", legacyID, response.Code, response.Body.String())
+		}
+		wrongPin := h.request(http.MethodPost, "/s/enterprise/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+legacyID+`","messages":[{"role":"user","content":"hi"}]}`))
+		if wrongPin.Code != http.StatusNotFound {
+			t.Fatalf("legacy ID %q cross-account route=%d body=%s", legacyID, wrongPin.Code, wrongPin.Body.String())
+		}
 	}
-	if detail := h.request(http.MethodGet, "/anthropic/v1/models/"+legacyID, nil); detail.Code != http.StatusNotFound {
-		t.Fatalf("legacy detail=%d body=%s", detail.Code, detail.Body.String())
-	}
-	response := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"`+legacyID+`","messages":[{"role":"user","content":"hi"}]}`))
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "legacy") {
-		t.Fatalf("legacy route=%d body=%s", response.Code, response.Body.String())
-	}
-	wrongPin := h.request(http.MethodPost, "/s/enterprise/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+legacyID+`","messages":[{"role":"user","content":"hi"}]}`))
-	if wrongPin.Code != http.StatusNotFound {
-		t.Fatalf("legacy cross-account route=%d body=%s", wrongPin.Code, wrongPin.Body.String())
-	}
-	if proCalls.Load() != 1 || enterpriseCalls.Load() != 0 {
+	if proCalls.Load() != 2 || enterpriseCalls.Load() != 0 {
 		t.Fatalf("legacy calls pro=%d enterprise=%d", proCalls.Load(), enterpriseCalls.Load())
 	}
 }
 
 func TestLegacyClaudePrefixedGeneratedIDFailsClosedOnExactCollision(t *testing.T) {
 	legacyID := "claude-gpt-pro-5-6-sol-normal-long"
-	canonicalID := "gpt-claude-pro-5-6-sol-normal-long"
+	canonicalID := "gpt-claude-pro-5-6-sol-normal[1m]"
 	for _, test := range []struct {
 		name      string
 		configure func(*config.Config)
@@ -251,7 +254,7 @@ func TestDynamicLongModelRoutesExactAccountTierModelAndEffort(t *testing.T) {
 		},
 	}
 	h := newHarnessWith(t, testConfig(), dynamicCatalogs(), clients)
-	id := "gpt-claude-pro-5-6-sol-fast-long"
+	id := "gpt-claude-pro-5-6-sol-fast[1m]"
 	sessionID := "00000000-0000-4000-8000-000000000872"
 	requestWithSession := func(method, path string, body []byte) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(method, path, strings.NewReader(string(body)))
@@ -594,26 +597,26 @@ func TestDynamicModelsRejectHiddenDeniedUnsafeCollidingAndAbsentIDs(t *testing.T
 	}
 }
 
-func TestDynamicLongIDDenylistSuppressesOnlyLongVariant(t *testing.T) {
+func TestDynamicExtendedIDDenylistSuppressesOnlyExtendedVariant(t *testing.T) {
 	id := "gpt-claude-pro-safe-normal"
 	cfg := testConfig()
-	cfg.Denylist = []string{id + "-long"}
+	cfg.Denylist = []string{id + "[1m]"}
 	catalogs := map[credentials.Subscription][]codex.Model{
 		credentials.Pro: {{ID: "gpt-safe", Visibility: "list", MaxInputTokens: 1000, MaxContextTokens: 2000}},
 	}
 	h := newHarness(t, cfg, catalogs)
 	payload := claudeModels(decodeDynamicModels(t, h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil).Body.Bytes()))
 	if _, exists := payload[id]; !exists {
-		t.Fatalf("base variant was suppressed with denied long ID: %#v", payload)
+		t.Fatalf("base variant was suppressed with denied extended ID: %#v", payload)
 	}
-	if _, exists := payload[id+"-long"]; exists {
-		t.Fatalf("denied long variant was listed: %#v", payload)
+	if _, exists := payload[id+"[1m]"]; exists {
+		t.Fatalf("denied extended variant was listed: %#v", payload)
 	}
 	if response := h.request(http.MethodGet, "/s/pro/anthropic/v1/models/"+id, nil); response.Code != http.StatusOK {
 		t.Fatalf("base detail=%d body=%s", response.Code, response.Body.String())
 	}
-	if response := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+id+`-long","messages":[{"role":"user","content":"hi"}]}`)); response.Code != http.StatusNotFound {
-		t.Fatalf("denied long count=%d body=%s", response.Code, response.Body.String())
+	if response := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+id+`[1m]","messages":[{"role":"user","content":"hi"}]}`)); response.Code != http.StatusNotFound {
+		t.Fatalf("denied extended count=%d body=%s", response.Code, response.Body.String())
 	}
 }
 
@@ -685,10 +688,9 @@ func TestGeneratedNamespaceNeverFallsBackToLegacyAliases(t *testing.T) {
 	cfg := testConfig()
 	blockedIDs := []string{
 		"gpt-claude-pro-5-6-sol-fast",
-		"gpt-claude-pro-5-6-sol-normal-long",
 		"gpt-claude-pro-5-6-sol-normal[1m]",
 		"gpt-claude-pro-removed-normal",
-		"gpt-claude-pro-removed-normal-long",
+		"gpt-claude-pro-removed-normal[1m]",
 		"claude-gpt-pro-removed-normal-long",
 	}
 	for _, id := range blockedIDs {
@@ -762,7 +764,7 @@ func TestGeneratedNamespaceNeverFallsBackToLegacyAliases(t *testing.T) {
 	}
 }
 
-func TestDynamicLongModelIsWithdrawnWhenLiveMaximumShrinks(t *testing.T) {
+func TestDynamicExtendedModelIsWithdrawnWhenLiveMaximumShrinks(t *testing.T) {
 	catalogs := dynamicCatalogs()
 	var calls atomic.Int64
 	clients := map[credentials.Subscription]surface.StreamResponses{
@@ -772,62 +774,51 @@ func TestDynamicLongModelIsWithdrawnWhenLiveMaximumShrinks(t *testing.T) {
 		},
 	}
 	h := newHarnessWith(t, testConfig(), catalogs, clients)
-	id := "gpt-claude-pro-5-6-sol-normal-long"
+	id := "gpt-claude-pro-5-6-sol-normal[1m]"
 	before := h.request(http.MethodGet, "/s/pro/anthropic/v1/models/"+id, nil)
 	if before.Code != http.StatusOK {
-		t.Fatalf("long model missing before withdrawal: %d %s", before.Code, before.Body.String())
+		t.Fatalf("extended model missing before withdrawal: %d %s", before.Code, before.Body.String())
 	}
 
 	catalogs[credentials.Pro][0].MaxContextTokens = catalogs[credentials.Pro][0].MaxInputTokens
 	listed := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
 	if strings.Contains(listed.Body.String(), id) {
-		t.Fatalf("withdrawn long model remained listed: %s", listed.Body.String())
+		t.Fatalf("withdrawn extended model remained listed: %s", listed.Body.String())
 	}
 	for _, endpoint := range []string{"messages", "messages/count_tokens"} {
 		response := h.request(http.MethodPost, "/s/pro/anthropic/v1/"+endpoint, []byte(`{"model":"`+id+`","messages":[{"role":"user","content":"hi"}]}`))
 		if response.Code != http.StatusNotFound {
-			t.Fatalf("withdrawn long endpoint=%s status=%d body=%s", endpoint, response.Code, response.Body.String())
+			t.Fatalf("withdrawn extended endpoint=%s status=%d body=%s", endpoint, response.Code, response.Body.String())
 		}
 	}
 	if calls.Load() != 0 {
-		t.Fatalf("withdrawn long model reached upstream %d times", calls.Load())
+		t.Fatalf("withdrawn extended model reached upstream %d times", calls.Load())
 	}
 }
 
-func TestDynamicOneMillionVariantsRequireLiveMillionContext(t *testing.T) {
+func TestDynamicExtendedHintUsesLiveCeilingAndRealMillionScaling(t *testing.T) {
 	catalogs := dynamicCatalogs()
 	h := newHarness(t, testConfig(), catalogs)
 	baseID := "gpt-claude-pro-5-6-sol-normal"
-	listed := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
-	if strings.Contains(listed.Body.String(), baseID+"[1m]") {
-		t.Fatalf("872K model advertised 1M variant: %s", listed.Body.String())
-	}
-	rejected := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+baseID+`[1m]","messages":[{"role":"user","content":"hi"}]}`))
-	if rejected.Code != http.StatusNotFound {
-		t.Fatalf("unadvertised 1M status=%d body=%s", rejected.Code, rejected.Body.String())
+	extendedList := claudeModels(decodeDynamicModels(t, h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil).Body.Bytes()))
+	extended, exists := extendedList[baseID+"[1m]"]
+	if !exists || extended.MaxInputTokens != 872_000 || !strings.Contains(extended.DisplayName, "872K") {
+		t.Fatalf("872K extended hint=%#v present=%v", extended, exists)
 	}
 
 	catalogs[credentials.Pro][0].MaxContextTokens = 1_050_000
 	hMillion := newHarness(t, testConfig(), catalogs)
 	millionList := claudeModels(decodeDynamicModels(t, hMillion.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil).Body.Bytes()))
-	long, longExists := millionList[baseID+"-long"]
-	if !longExists || long.MaxInputTokens != 1_050_000 || !strings.Contains(long.DisplayName, "1050K") {
-		t.Fatalf("exact long variant=%#v present=%v", long, longExists)
-	}
 	million, exists := millionList[baseID+"[1m]"]
 	if !exists || million.MaxInputTokens != 1_000_000 || !strings.Contains(million.DisplayName, "1M") {
 		t.Fatalf("million variant=%#v present=%v", million, exists)
 	}
-	if _, exists := millionList[baseID+"-long[1m]"]; exists {
-		t.Fatalf("composed long/1m variant was advertised: %#v", millionList)
+	if _, exists := millionList[baseID+"-long"]; exists {
+		t.Fatalf("legacy long variant was advertised: %#v", millionList)
 	}
 	count := hMillion.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+baseID+`[1m]","messages":[{"role":"user","content":"hi"}]}`))
 	if count.Code != http.StatusOK {
 		t.Fatalf("eligible 1M count=%d body=%s", count.Code, count.Body.String())
-	}
-	composed := hMillion.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+baseID+`-long[1m]","messages":[{"role":"user","content":"hi"}]}`))
-	if composed.Code != http.StatusNotFound {
-		t.Fatalf("composed long/1m count=%d body=%s", composed.Code, composed.Body.String())
 	}
 }
 

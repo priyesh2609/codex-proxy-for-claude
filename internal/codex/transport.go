@@ -71,6 +71,8 @@ type ProviderError struct {
 	// fields. Error deliberately never includes them.
 	Type string
 	Code string
+	// Param is populated only for a bounded field-path-shaped provider value.
+	Param string
 	// Usage contains only validated numeric provider accounting. It is set
 	// when a failed response includes a non-null usage object.
 	Usage        canonical.ProviderUsage
@@ -260,6 +262,7 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 			provider.Message = details.message
 			provider.Type = details.errorType
 			provider.Code = details.code
+			provider.Param = details.param
 			provider.Usage = details.usage
 			provider.UsagePresent = details.usagePresent
 		}
@@ -466,6 +469,7 @@ type providerErrorDetails struct {
 	message      string
 	errorType    string
 	code         string
+	param        string
 	usage        canonical.ProviderUsage
 	usagePresent bool
 }
@@ -489,10 +493,12 @@ func parseProviderErrorDetails(data []byte) providerErrorDetails {
 		Message string `json:"message"`
 		Type    string `json:"type"`
 		Code    string `json:"code"`
+		Param   string `json:"param"`
 		Error   struct {
 			Message string          `json:"message"`
 			Type    string          `json:"type"`
 			Code    string          `json:"code"`
+			Param   string          `json:"param"`
 			Usage   json.RawMessage `json:"usage"`
 		} `json:"error"`
 		Usage json.RawMessage `json:"usage"`
@@ -500,18 +506,27 @@ func parseProviderErrorDetails(data []byte) providerErrorDetails {
 	if json.Unmarshal(data, &envelope) != nil {
 		return providerErrorDetails{}
 	}
-	details := providerErrorDetails{errorType: safeProviderIdentifier(envelope.Error.Type), code: safeProviderIdentifier(envelope.Error.Code)}
+	details := providerErrorDetails{
+		errorType: safeProviderIdentifier(envelope.Error.Type),
+		code:      safeProviderIdentifier(envelope.Error.Code),
+		param:     safeProviderParameter(envelope.Error.Param),
+	}
 	if details.errorType == "" {
 		details.errorType = safeProviderIdentifier(envelope.Type)
 	}
 	if details.code == "" {
 		details.code = safeProviderIdentifier(envelope.Code)
 	}
+	if details.param == "" {
+		details.param = safeProviderParameter(envelope.Param)
+	}
 	message := strings.TrimSpace(envelope.Error.Message)
 	if message == "" {
 		message = strings.TrimSpace(envelope.Message)
 	}
-	if safeProviderDetail(message) {
+	if details.code == "missing_required_parameter" && details.param != "" {
+		details.message = "Missing required parameter: '" + details.param + "'."
+	} else if safeProviderDetail(message) {
 		details.message = message
 	}
 	usage := envelope.Usage
@@ -591,6 +606,7 @@ func ClassifyFailureEvent(event string, payload []byte) error {
 		Message:      details.message,
 		Type:         details.errorType,
 		Code:         details.code,
+		Param:        details.param,
 		Usage:        usage,
 		UsagePresent: usagePresent,
 	}
@@ -614,6 +630,27 @@ func safeProviderIdentifier(value string) string {
 	for _, character := range value {
 		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
 			(character >= '0' && character <= '9') || character == '_' || character == '-' || character == '.' {
+			continue
+		}
+		return ""
+	}
+	return value
+}
+
+func safeProviderParameter(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 256 {
+		return ""
+	}
+	lower := strings.ToLower(value)
+	for _, forbidden := range []string{"bearer", "authorization", "refresh_token", "access_token", "id_token", "api_key", "apikey", "cdx", "secret", "eyj"} {
+		if strings.Contains(lower, forbidden) {
+			return ""
+		}
+	}
+	for _, character := range value {
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || strings.ContainsRune("-_.:[]/", character) {
 			continue
 		}
 		return ""
