@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -238,6 +239,31 @@ func (cfg Config) validate() error {
 	if cfg.Settings.MaxRequestBody <= 0 {
 		return errors.New("settings.max_request_body must be positive")
 	}
+	if cfg.Settings.BreakerStrikeThreshold <= 0 {
+		return errors.New("settings.breaker_strike_threshold must be positive")
+	}
+	maxDurationMilliseconds := int64(math.MaxInt64 / int64(time.Millisecond))
+	if cfg.Settings.CircuitOpenMS <= 0 || cfg.Settings.CircuitOpenMS > maxDurationMilliseconds {
+		return errors.New("settings.circuit_open_ms must be a positive duration in range")
+	}
+	if cfg.Settings.CircuitHalfOpenProbes <= 0 {
+		return errors.New("settings.circuit_half_open_probes must be positive")
+	}
+	if cfg.Settings.CircuitCloseSuccesses <= 0 {
+		return errors.New("settings.circuit_close_successes must be positive")
+	}
+	if math.IsNaN(cfg.Settings.CircuitBackoffFactor) || math.IsInf(cfg.Settings.CircuitBackoffFactor, 0) || cfg.Settings.CircuitBackoffFactor < 1 {
+		return errors.New("settings.circuit_backoff_factor must be finite and at least one")
+	}
+	if cfg.Settings.CircuitMaxOpenMS <= 0 || cfg.Settings.CircuitMaxOpenMS > maxDurationMilliseconds {
+		return errors.New("settings.circuit_max_open_ms must be a positive duration in range")
+	}
+	if cfg.Settings.CircuitMaxOpenMS < cfg.Settings.CircuitOpenMS {
+		return errors.New("settings.circuit_max_open_ms must be at least settings.circuit_open_ms")
+	}
+	if math.IsNaN(cfg.Settings.CircuitJitterFraction) || math.IsInf(cfg.Settings.CircuitJitterFraction, 0) || cfg.Settings.CircuitJitterFraction < 0 || cfg.Settings.CircuitJitterFraction > 1 {
+		return errors.New("settings.circuit_jitter_fraction must be finite and between zero and one")
+	}
 	if cfg.Settings.RateLimits.GlobalConcurrency < 0 {
 		return errors.New("settings.rate_limits.global_concurrency must be non-negative")
 	}
@@ -254,8 +280,12 @@ func (cfg Config) validate() error {
 		"debug_max_window":   cfg.Settings.DebugMaxWindow,
 		"affinity_idle_ttl":  cfg.Settings.AffinityIdleTTL,
 	} {
-		if _, err := ParseDuration(value); err != nil {
+		duration, err := ParseDuration(value)
+		if err != nil {
 			return fmt.Errorf("settings.%s: %w", name, err)
+		}
+		if name == "affinity_idle_ttl" && duration <= 0 {
+			return errors.New("settings.affinity_idle_ttl must be positive")
 		}
 	}
 	for _, retention := range []struct {

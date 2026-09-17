@@ -154,3 +154,56 @@ settings:
 		t.Fatal("serve lifecycle did not stop after cancellation")
 	}
 }
+
+func TestServeRejectsInvalidRuntimeConfigBeforeUpstreamBootProbe(t *testing.T) {
+	dataDir := secureDataDir(t)
+	document, _ := cliAuthDocument(t, "pro")
+	source := filepath.Join(t.TempDir(), "pro.json")
+	if err := os.WriteFile(source, document, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	baseOptions := cli.Options{DataDir: dataDir}
+	if code := cli.RunWithOptions(context.Background(), []string{"auth", "import", "--subscription", "pro", "--auth-file", source}, &stdout, &stderr, baseOptions); code != 0 {
+		t.Fatalf("auth import failed: code=%d stderr=%q", code, stderr.String())
+	}
+
+	configPath := filepath.Join(t.TempDir(), "invalid-config.yaml")
+	if err := os.WriteFile(configPath, []byte(`model_namespace_separator: ":"
+subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+aliases: {}
+denylist: []
+settings:
+  circuit_backoff_factor: 0.5
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	upstreamCalls := 0
+	upstream := &http.Client{Transport: cliRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		upstreamCalls++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"models":[]}`)),
+		}, nil
+	})}
+	stdout.Reset()
+	stderr.Reset()
+	code := cli.RunWithOptions(context.Background(), []string{"serve"}, &stdout, &stderr, cli.Options{
+		DataDir: dataDir, ConfigPath: configPath, Listener: listener,
+		UpstreamClients: map[credentials.Subscription]*http.Client{credentials.Pro: upstream},
+	})
+	if code != 1 || upstreamCalls != 0 || !strings.Contains(stderr.String(), "settings.circuit_backoff_factor") {
+		t.Fatalf("serve code=%d upstreamCalls=%d stdout=%q stderr=%q", code, upstreamCalls, stdout.String(), stderr.String())
+	}
+}

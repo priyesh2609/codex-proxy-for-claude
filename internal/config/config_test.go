@@ -230,6 +230,43 @@ settings:
 	}
 }
 
+func TestLoadRejectsInvalidBreakerAndAffinitySettings(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings string
+		want     string
+	}{
+		{name: "zero strike threshold", settings: "breaker_strike_threshold: 0", want: "breaker_strike_threshold"},
+		{name: "zero open duration", settings: "circuit_open_ms: 0", want: "circuit_open_ms"},
+		{name: "open duration overflow", settings: "circuit_open_ms: 9223372036854775807", want: "circuit_open_ms"},
+		{name: "zero half open probes", settings: "circuit_half_open_probes: 0", want: "circuit_half_open_probes"},
+		{name: "zero close successes", settings: "circuit_close_successes: 0", want: "circuit_close_successes"},
+		{name: "backoff below one", settings: "circuit_backoff_factor: 0.5", want: "circuit_backoff_factor"},
+		{name: "non finite backoff", settings: "circuit_backoff_factor: .nan", want: "circuit_backoff_factor"},
+		{name: "zero maximum open", settings: "circuit_max_open_ms: 0", want: "circuit_max_open_ms"},
+		{name: "maximum below initial", settings: "circuit_open_ms: 5000\n  circuit_max_open_ms: 4999", want: "circuit_max_open_ms"},
+		{name: "negative jitter", settings: "circuit_jitter_fraction: -0.1", want: "circuit_jitter_fraction"},
+		{name: "jitter above one", settings: "circuit_jitter_fraction: 1.1", want: "circuit_jitter_fraction"},
+		{name: "non finite jitter", settings: "circuit_jitter_fraction: .nan", want: "circuit_jitter_fraction"},
+		{name: "zero affinity", settings: `affinity_idle_ttl: "0"`, want: "affinity_idle_ttl"},
+		{name: "negative affinity", settings: `affinity_idle_ttl: "-1m"`, want: "affinity_idle_ttl"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := writeConfig(t, `
+subscriptions: []
+aliases: {}
+denylist: []
+settings:
+  `+test.settings+"\n")
+			_, err := config.Load(path)
+			if err == nil || !strings.Contains(err.Error(), "settings."+test.want) {
+				t.Fatalf("Load error = %v, want error containing %q", err, "settings."+test.want)
+			}
+		})
+	}
+}
+
 func TestParseDuration(t *testing.T) {
 	for input, want := range map[string]time.Duration{
 		"10m": 10 * time.Minute,
