@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -79,6 +80,106 @@ func TestParseCatalogPersistsOnlyAdvertisedImageCapability(t *testing.T) {
 	}
 	if len(models) != 2 || models[0].SupportsImage || !models[1].SupportsImage {
 		t.Fatalf("image capabilities = %#v", models)
+	}
+}
+
+func TestParseCatalogRetainsLiveCapabilities(t *testing.T) {
+	fixturePath := filepath.Join("..", "..", "fixtures", "codex", "enterprise", "model-catalog.http.json")
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Body string `json:"body_json"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	models, err := ParseCatalog(strings.NewReader(fixture.Body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sol Model
+	for _, model := range models {
+		if model.ID == "gpt-5.6-sol" {
+			sol = model
+			break
+		}
+	}
+	if sol.ID == "" {
+		t.Fatal("gpt-5.6-sol missing from sanitized catalog fixture")
+	}
+	if sol.DisplayName != "GPT-5.6-Sol" || sol.Description != "Reliable agentic workhorse for everyday tasks." || sol.Visibility != "list" ||
+		!reflect.DeepEqual(sol.SupportedReasoningEfforts, []string{"low", "medium", "high", "xhigh", "max", "ultra"}) ||
+		sol.DefaultServiceTier != "priority" || !sol.HasPriorityServiceTier || !sol.HasFastSpeedTier || sol.SupportsExperimentalContext {
+		t.Fatalf("live capabilities = %#v", sol)
+	}
+}
+
+func TestParseCatalogRejectsMalformedSupportedReasoningEfforts(t *testing.T) {
+	for name, body := range map[string]string{
+		"blank":   `{"models":[{"slug":"m","context_window":1,"max_context_window":1,"supported_reasoning_levels":[{"effort":" "}]}]}`,
+		"unknown": `{"models":[{"slug":"m","context_window":1,"max_context_window":1,"supported_reasoning_levels":[{"effort":"impossible"}]}]}`,
+	} {
+		t.Run("rejects "+name+" reasoning effort", func(t *testing.T) {
+			if _, err := ParseCatalog(strings.NewReader(body)); err == nil {
+				t.Fatalf("%s supported reasoning effort was accepted", name)
+			}
+		})
+	}
+}
+
+func TestParseCatalogDeduplicatesSupportedReasoningEffortsInFirstSeenOrder(t *testing.T) {
+	models, err := ParseCatalog(strings.NewReader(`{"models":[{"slug":"m","context_window":1,"max_context_window":1,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"low"},{"effort":"xhigh"},{"effort":"high"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := models[0].SupportedReasoningEfforts, []string{"low", "high", "xhigh"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("supported reasoning efforts = %#v, want %#v", got, want)
+	}
+}
+
+func TestCatalogReloadPreservesLiveCapabilitiesPerSubscription(t *testing.T) {
+	database, _, _ := testManager(t)
+	catalog, err := NewCatalog(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pro := Model{
+		ID:                          "shared-id",
+		DisplayName:                 "Pro model",
+		Description:                 "Pro capability metadata.",
+		Visibility:                  "list",
+		SupportedReasoningEfforts:   []string{"low", "high", "low"},
+		DefaultServiceTier:          "priority",
+		HasPriorityServiceTier:      true,
+		SupportsExperimentalContext: true,
+	}
+	enterprise := Model{
+		ID:                        "shared-id",
+		DisplayName:               "Enterprise model",
+		Description:               "Enterprise capability metadata.",
+		Visibility:                "hide",
+		SupportedReasoningEfforts: []string{"medium", "xhigh", "ultra"},
+		HasFastSpeedTier:          true,
+	}
+	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{pro}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.Replace(context.Background(), credentials.Enterprise, []Model{enterprise}, now); err != nil {
+		t.Fatal(err)
+	}
+	pro.SupportedReasoningEfforts = []string{"low", "high"}
+	reloaded, err := NewCatalog(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Models(credentials.Pro); !reflect.DeepEqual(got, []Model{pro}) {
+		t.Fatalf("reloaded Pro capabilities = %#v, want %#v", got, []Model{pro})
+	}
+	if got := reloaded.Models(credentials.Enterprise); !reflect.DeepEqual(got, []Model{enterprise}) {
+		t.Fatalf("reloaded Enterprise capabilities = %#v, want %#v", got, []Model{enterprise})
 	}
 }
 

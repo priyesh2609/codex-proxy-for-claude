@@ -274,6 +274,28 @@ CREATE INDEX usage_records_ts_request_id ON usage_records(ts, request_id);
 CREATE INDEX request_log_ts_request_id ON request_log(ts, request_id);
 `,
 	},
+	{
+		version: 11,
+		name:    "catalog_live_capabilities",
+		sql: `
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN description TEXT NOT NULL DEFAULT '';
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN visibility TEXT NOT NULL DEFAULT '';
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN supported_reasoning_efforts TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN default_service_tier TEXT NOT NULL DEFAULT '';
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN has_priority_service_tier INTEGER NOT NULL DEFAULT 0 CHECK (has_priority_service_tier IN (0, 1));
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN has_fast_speed_tier INTEGER NOT NULL DEFAULT 0 CHECK (has_fast_speed_tier IN (0, 1));
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN supports_experimental_context INTEGER NOT NULL DEFAULT 0 CHECK (supports_experimental_context IN (0, 1));
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
