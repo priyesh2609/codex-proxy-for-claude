@@ -850,9 +850,9 @@ func TestFailedSSEClassifiesRequestAndServerErrorsWithoutLeakingDetails(t *testi
 			wantKind:  ErrorUpstream5xx, wantStatus: http.StatusBadGateway, wantCode: "upstream_error",
 		},
 		{
-			name: "top-level server error", event: "error",
+			name: "unfrozen server identifier fails closed", event: "error",
 			errorBody: `{"type":"error","error":{"type":"server_error","code":"server_error","message":"private provider detail"}}`,
-			wantKind:  ErrorUpstream5xx, wantStatus: http.StatusBadGateway, wantType: "server_error", wantCode: "server_error",
+			wantKind:  ErrorUpstream4xx, wantStatus: http.StatusBadRequest, wantType: "server_error", wantCode: "server_error",
 		},
 	}
 	for _, test := range tests {

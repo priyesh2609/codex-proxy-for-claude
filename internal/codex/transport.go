@@ -555,8 +555,7 @@ func ClassifyFailureEvent(event string, payload []byte) error {
 
 func retryableStreamFailure(errorType, code string) bool {
 	for _, value := range []string{strings.ToLower(errorType), strings.ToLower(code)} {
-		switch value {
-		case "upstream_error", "server_error", "internal_error", "service_unavailable", "temporarily_unavailable", "overloaded_error":
+		if value == "upstream_error" {
 			return true
 		}
 	}
