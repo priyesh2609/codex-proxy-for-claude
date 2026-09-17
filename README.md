@@ -144,9 +144,9 @@ keep the positive defaults unless a later release documents otherwise.
 | `settings.circuit_open_ms` | Initial circuit-open interval in milliseconds. | Use a positive value; zero has no approved disable meaning. |
 | `settings.circuit_half_open_probes` | Concurrent probes allowed while half-open. | Use a positive value; zero has no approved meaning. |
 | `settings.circuit_close_successes` | Successful probes needed to close. | Use a positive value; zero has no approved meaning. |
-| `settings.circuit_backoff_factor` | Reopen-duration multiplier. | Use a positive value; zero has no approved meaning. |
-| `settings.circuit_max_open_ms` | Maximum circuit-open interval. | Use a positive value; zero has no approved meaning. |
-| `settings.circuit_jitter_fraction` | Randomizes reopen timing. | `0` removes jitter; it does not disable the breaker. |
+| `settings.circuit_backoff_factor` | Reopen-duration multiplier. | Must be finite and at least `1`; zero has no approved meaning. |
+| `settings.circuit_max_open_ms` | Maximum circuit-open interval. | Must be positive and at least `circuit_open_ms`; zero has no approved meaning. |
+| `settings.circuit_jitter_fraction` | Randomizes reopen timing. | Must be finite in `[0,1]`; `0` removes jitter but does not disable the breaker. |
 | `settings.affinity_idle_ttl` | Idle lifetime for multi-target session affinity and in-memory continuity state. | Use a positive duration. Zero is not a supported way to disable isolation or affinity. |
 | `settings.log_format` | Structured log formatting policy. | Use `auto`; empty has no documented meaning. |
 | `settings.usage_retention` | Intended final usage-row pruning horizon; default `13152h` (about 18 months). | Use a positive duration; zero has no approved keep-forever meaning. Startup and periodic pruning must be validated on the integrated release. |
