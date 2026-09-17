@@ -6,23 +6,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"codex-proxy-for-claude/internal/httpserver"
 )
 
 const (
 	subscriptionHeader     = "X-Codex-Proxy-Subscription"
 	upstreamAttemptsHeader = "X-Codex-Proxy-Upstream-Attempts"
+	startupIDHeader        = httpserver.StartupIDHeader
 )
 
 type Limits struct {
@@ -46,19 +49,21 @@ func DefaultLimits() Limits {
 }
 
 type Config struct {
-	BaseURL string `json:"-"`
-	APIKey  string `json:"-"`
-	Limits  Limits `json:"limits"`
+	BaseURL   string `json:"-"`
+	APIKey    string `json:"-"`
+	StartupID string `json:"-"`
+	Limits    Limits `json:"limits"`
 }
 
 func (Config) String() string          { return "acceptance.Config{BaseURL:[configured] APIKey:[redacted]}" }
 func (config Config) GoString() string { return config.String() }
 func (config Config) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
-		Limits  Limits `json:"limits"`
-	}{"[configured]", "[redacted]", config.Limits})
+		BaseURL   string `json:"base_url"`
+		APIKey    string `json:"api_key"`
+		StartupID string `json:"startup_id"`
+		Limits    Limits `json:"limits"`
+	}{"[configured]", "[redacted]", "[configured]", config.Limits})
 }
 
 type ErrorCode string
@@ -76,6 +81,7 @@ const (
 	ErrorStream               ErrorCode = "invalid_stream"
 	ErrorResponse             ErrorCode = "invalid_response"
 	ErrorEphemeralKey         ErrorCode = "ephemeral_key_failure"
+	ErrorArming               ErrorCode = "arming_failure"
 )
 
 type AcceptanceError struct {
@@ -110,6 +116,7 @@ type Result struct {
 type Controller struct {
 	baseURL   *url.URL
 	apiKey    string
+	startupID string
 	limits    Limits
 	client    *http.Client
 	transport *http.Transport
@@ -126,19 +133,7 @@ func New(config Config) (*Controller, error) {
 	if err != nil {
 		return nil, &AcceptanceError{code: ErrorInvalidConfiguration, scenario: "configuration"}
 	}
-	transport := &http.Transport{
-		Proxy:                  nil,
-		DialContext:            (&net.Dialer{Timeout: config.Limits.ResponseHeaderTimeout, KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2:      true,
-		MaxIdleConns:           2,
-		MaxIdleConnsPerHost:    2,
-		IdleConnTimeout:        30 * time.Second,
-		TLSHandshakeTimeout:    config.Limits.ResponseHeaderTimeout,
-		ResponseHeaderTimeout:  config.Limits.ResponseHeaderTimeout,
-		ExpectContinueTimeout:  time.Second,
-		MaxResponseHeaderBytes: config.Limits.MaxResponseHeaderBytes,
-		DisableCompression:     true,
-	}
+	transport := newTransport(config.Limits)
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -146,21 +141,15 @@ func New(config Config) (*Controller, error) {
 		},
 	}
 	return &Controller{
-		baseURL: baseURL, apiKey: config.APIKey, limits: config.Limits,
+		baseURL: baseURL, apiKey: config.APIKey, startupID: config.StartupID, limits: config.Limits,
 		client: client, transport: transport,
 	}, nil
 }
 
 func validateConfig(config Config) (*url.URL, error) {
-	parsed, err := url.Parse(config.BaseURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
-		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return nil, errors.New("invalid base URL")
-	}
-	host := parsed.Hostname()
-	address := net.ParseIP(host)
-	if !strings.EqualFold(host, "localhost") && (address == nil || !address.IsLoopback()) {
-		return nil, errors.New("base URL is not local")
+	parsed, err := parseLoopbackBaseURL(config.BaseURL)
+	if err != nil {
+		return nil, err
 	}
 	if len(config.APIKey) != 36 || !strings.HasPrefix(config.APIKey, "cdx_") {
 		return nil, errors.New("invalid client key")
@@ -173,15 +162,30 @@ func validateConfig(config Config) (*url.URL, error) {
 	if !validKey {
 		return nil, errors.New("invalid client key")
 	}
-	limits := config.Limits
-	if limits.RequestTimeout <= 0 || limits.ResponseHeaderTimeout <= 0 || limits.MaxResponseHeaderBytes <= 0 ||
-		limits.MaxBodyBytes <= 0 || limits.MaxSSELineBytes < 64 || limits.MaxSSEFrames <= 0 ||
-		limits.RequestTimeout > 10*time.Minute || limits.ResponseHeaderTimeout > 10*time.Minute ||
-		limits.MaxResponseHeaderBytes > 1<<20 || limits.MaxBodyBytes > 64<<20 ||
-		limits.MaxSSELineBytes > 2<<20 || limits.MaxSSEFrames > 1_000_000 {
+	if !validStartupID(config.StartupID) {
+		return nil, errors.New("invalid startup ID")
+	}
+	if !validLimits(config.Limits) {
 		return nil, errors.New("invalid limits")
 	}
 	return parsed, nil
+}
+
+func validLimits(limits Limits) bool {
+	return !(limits.RequestTimeout <= 0 || limits.ResponseHeaderTimeout <= 0 || limits.MaxResponseHeaderBytes <= 0 ||
+		limits.MaxBodyBytes <= 0 || limits.MaxSSELineBytes < 64 || limits.MaxSSEFrames <= 0 ||
+		limits.RequestTimeout > 10*time.Minute || limits.ResponseHeaderTimeout > 10*time.Minute ||
+		limits.MaxResponseHeaderBytes > 1<<20 || limits.MaxBodyBytes > 64<<20 ||
+		limits.MaxSSELineBytes > 2<<20 || limits.MaxSSEFrames > 1_000_000)
+}
+
+func validStartupID(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	valid := err == nil && len(decoded) == 16 && value == strings.ToLower(value)
+	for index := range decoded {
+		decoded[index] = 0
+	}
+	return valid
 }
 
 func (controller *Controller) Close() {
@@ -261,7 +265,8 @@ func (controller *Controller) postStream(ctx context.Context, scenario string, s
 		return streamResponse{}, &AcceptanceError{code: ErrorHTTPStatus, scenario: scenario, step: step}
 	}
 	if !singleHeader(response.Header, subscriptionHeader, expectedSubscription) ||
-		!singleHeader(response.Header, upstreamAttemptsHeader, "1") {
+		!singleHeader(response.Header, upstreamAttemptsHeader, "1") ||
+		!singleHeader(response.Header, startupIDHeader, controller.startupID) {
 		return streamResponse{}, &AcceptanceError{code: ErrorEvidence, scenario: scenario, step: step}
 	}
 	controller.attempts.Add(1)

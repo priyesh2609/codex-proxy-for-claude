@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-const testAPIKey = "cdx_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+const (
+	testAPIKey    = "cdx_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	testStartupID = "0123456789abcdef0123456789abcdef"
+)
 
 func TestEnterprisePinnedSuccessPreservesBlocksAndUsesExactlyTwoPosts(t *testing.T) {
 	t.Parallel()
@@ -75,7 +78,7 @@ func TestEnterprisePinnedSuccessPreservesBlocksAndUsesExactlyTwoPosts(t *testing
 	}))
 	defer server.Close()
 
-	controller, err := New(Config{BaseURL: server.URL, APIKey: testAPIKey, Limits: testLimits()})
+	controller, err := New(Config{BaseURL: server.URL, APIKey: testAPIKey, StartupID: testStartupID, Limits: testLimits()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -119,7 +122,7 @@ func TestOverflowSuccessUsesBareRouteInRequiredOrderAndExactlyTwoPosts(t *testin
 	}))
 	defer server.Close()
 
-	controller, err := New(Config{BaseURL: server.URL, APIKey: testAPIKey, Limits: testLimits()})
+	controller, err := New(Config{BaseURL: server.URL, APIKey: testAPIKey, StartupID: testStartupID, Limits: testLimits()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -191,10 +194,15 @@ func testLimits() Limits {
 }
 
 func writeStream(t *testing.T, writer http.ResponseWriter, subscription string, frames []string) {
+	writeStreamWithStartup(t, writer, subscription, testStartupID, frames)
+}
+
+func writeStreamWithStartup(t *testing.T, writer http.ResponseWriter, subscription, startupID string, frames []string) {
 	t.Helper()
 	writer.Header().Set("Content-Type", "text/event-stream")
 	writer.Header().Set(subscriptionHeader, subscription)
 	writer.Header().Set(upstreamAttemptsHeader, "1")
+	writer.Header().Set(startupIDHeader, startupID)
 	writer.WriteHeader(http.StatusOK)
 	for _, frame := range frames {
 		if _, err := fmt.Fprintf(writer, "event: %s\ndata: %s\n\n", frameType(t, frame), frame); err != nil {

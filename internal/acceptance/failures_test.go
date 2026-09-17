@@ -39,6 +39,21 @@ func TestEvidenceHeaderFailuresStopBeforeSecondPost(t *testing.T) {
 			header.Add(upstreamAttemptsHeader, "1")
 			header.Add(upstreamAttemptsHeader, "1")
 		}},
+		{"missing startup ID", func(header http.Header) {
+			header.Set(subscriptionHeader, "pro")
+			header.Set(upstreamAttemptsHeader, "1")
+			header.Del(startupIDHeader)
+		}},
+		{"wrong startup ID", func(header http.Header) {
+			header.Set(subscriptionHeader, "pro")
+			header.Set(upstreamAttemptsHeader, "1")
+			header.Set(startupIDHeader, "abcdef0123456789abcdef0123456789")
+		}},
+		{"duplicate startup ID", func(header http.Header) {
+			header.Set(subscriptionHeader, "pro")
+			header.Set(upstreamAttemptsHeader, "1")
+			header.Add(startupIDHeader, testStartupID)
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -46,6 +61,7 @@ func TestEvidenceHeaderFailuresStopBeforeSecondPost(t *testing.T) {
 			var calls atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				calls.Add(1)
+				writer.Header().Set(startupIDHeader, testStartupID)
 				test.headers(writer.Header())
 				writer.Header().Set("Content-Type", "text/event-stream")
 				writer.WriteHeader(http.StatusOK)
@@ -117,6 +133,7 @@ func TestNearMatchContentTypeIsRejectedBeforeContinuation(t *testing.T) {
 		writer.Header().Set("Content-Type", "text/event-streamish")
 		writer.Header().Set(subscriptionHeader, "pro")
 		writer.Header().Set(upstreamAttemptsHeader, "1")
+		writer.Header().Set(startupIDHeader, testStartupID)
 		writer.WriteHeader(http.StatusOK)
 		for _, frame := range textFrames("gpt", "text") {
 			_, _ = fmt.Fprintf(writer, "event: %s\ndata: %s\n\n", frameType(t, frame), frame)
@@ -175,6 +192,7 @@ func TestMalformedAndOversizedStreamsStopAfterOnePost(t *testing.T) {
 				writer.Header().Set("Content-Type", "text/event-stream")
 				writer.Header().Set(subscriptionHeader, "pro")
 				writer.Header().Set(upstreamAttemptsHeader, "1")
+				writer.Header().Set(startupIDHeader, testStartupID)
 				writer.WriteHeader(http.StatusOK)
 				_, _ = fmt.Fprint(writer, test.stream)
 			}))
@@ -264,6 +282,7 @@ func TestMidstreamCancellationStopsWithoutRetry(t *testing.T) {
 		writer.Header().Set("Content-Type", "text/event-stream")
 		writer.Header().Set(subscriptionHeader, "pro")
 		writer.Header().Set(upstreamAttemptsHeader, "1")
+		writer.Header().Set(startupIDHeader, testStartupID)
 		writer.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintf(writer, "event: message_start\ndata: %s\n\n", messageStartFrame("gpt"))
 		if flusher, ok := writer.(http.Flusher); ok {
@@ -390,6 +409,9 @@ func TestEnterpriseSecondFailureNeverCreatesThirdPost(t *testing.T) {
 		{"missing result marker", func(writer http.ResponseWriter) {
 			writeStream(t, writer, "enterprise", textFrames("gpt-ent", "wrong final text"))
 		}, ErrorResponse},
+		{"startup changed", func(writer http.ResponseWriter) {
+			writeStreamWithStartup(t, writer, "enterprise", strings.Repeat("a", 32), textFrames("gpt-ent", "completed "+enterpriseResultMarker))
+		}, ErrorEvidence},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -417,7 +439,7 @@ func TestEnterpriseSecondFailureNeverCreatesThirdPost(t *testing.T) {
 func TestConfigurationAndFormattingNeverExposeSecrets(t *testing.T) {
 	t.Parallel()
 	secretKey := testAPIKey
-	config := Config{BaseURL: "http://127.0.0.1:10001", APIKey: secretKey, Limits: testLimits()}
+	config := Config{BaseURL: "http://127.0.0.1:10001", APIKey: secretKey, StartupID: testStartupID, Limits: testLimits()}
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		t.Fatalf("MarshalJSON: %v", err)
@@ -437,7 +459,7 @@ func TestConfigurationAndFormattingNeverExposeSecrets(t *testing.T) {
 			t.Fatalf("formatted controller exposed key: %q", formatted)
 		}
 	}
-	_, err = New(Config{BaseURL: "http://127.0.0.1:10001?token=url-secret", APIKey: secretKey, Limits: testLimits()})
+	_, err = New(Config{BaseURL: "http://127.0.0.1:10001?token=url-secret", APIKey: secretKey, StartupID: testStartupID, Limits: testLimits()})
 	assertErrorCode(t, err, ErrorInvalidConfiguration)
 	if strings.Contains(err.Error(), "url-secret") || strings.Contains(err.Error(), secretKey) {
 		t.Fatalf("configuration error exposed secret: %q", err)
@@ -447,11 +469,13 @@ func TestConfigurationAndFormattingNeverExposeSecrets(t *testing.T) {
 func TestConfigurationRejectsMalformedKeysAndUnboundedLimits(t *testing.T) {
 	t.Parallel()
 	tests := []Config{
-		{BaseURL: "http://127.0.0.1:10001", APIKey: "cdx_!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!", Limits: testLimits()},
-		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, Limits: func() Limits { value := testLimits(); value.MaxBodyBytes = 1 << 40; return value }()},
-		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, Limits: func() Limits { value := testLimits(); value.MaxSSELineBytes = int(^uint(0) >> 1); return value }()},
-		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, Limits: func() Limits { value := testLimits(); value.MaxSSEFrames = 10_000_000; return value }()},
-		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, Limits: func() Limits { value := testLimits(); value.RequestTimeout = 24 * time.Hour; return value }()},
+		{BaseURL: "http://127.0.0.1:10001", APIKey: "cdx_!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!", StartupID: testStartupID, Limits: testLimits()},
+		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, Limits: testLimits()},
+		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, StartupID: "not-a-startup-id", Limits: testLimits()},
+		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, StartupID: testStartupID, Limits: func() Limits { value := testLimits(); value.MaxBodyBytes = 1 << 40; return value }()},
+		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, StartupID: testStartupID, Limits: func() Limits { value := testLimits(); value.MaxSSELineBytes = int(^uint(0) >> 1); return value }()},
+		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, StartupID: testStartupID, Limits: func() Limits { value := testLimits(); value.MaxSSEFrames = 10_000_000; return value }()},
+		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, StartupID: testStartupID, Limits: func() Limits { value := testLimits(); value.RequestTimeout = 24 * time.Hour; return value }()},
 	}
 	for index, config := range tests {
 		if _, err := New(config); err == nil {
@@ -464,7 +488,7 @@ func TestConfigurationRejectsMalformedKeysAndUnboundedLimits(t *testing.T) {
 
 func mustController(t *testing.T, baseURL string, limits Limits) *Controller {
 	t.Helper()
-	controller, err := New(Config{BaseURL: baseURL, APIKey: testAPIKey, Limits: limits})
+	controller, err := New(Config{BaseURL: baseURL, APIKey: testAPIKey, StartupID: testStartupID, Limits: limits})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
