@@ -32,6 +32,62 @@ func newContinuity(t *testing.T) (*translate.SigStore, []byte) {
 	return store, bytes.Repeat([]byte{7}, 32)
 }
 
+func TestTranslateRequestSerializesResolvedServiceTierAndPreservesMaxEffort(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{"model":"gpt","messages":[],"output_config":{"effort":"max"}}`, "s")
+	base := canonical.PipelineContext{Subscription: "pro", SessionID: "s"}
+
+	tests := []struct {
+		name    string
+		context canonical.PipelineContext
+		want    string
+	}{
+		{
+			name:    "normal emits default tier",
+			context: canonical.PipelineContext{Subscription: base.Subscription, SessionID: base.SessionID, ResolvedServiceTier: canonical.ServiceTierDefault},
+			want:    `{"model":"gpt","stream":true,"input":[],"tool_choice":"auto","reasoning":{"effort":"max","summary":"auto"},"service_tier":"default","prompt_cache_key":"s","parallel_tool_calls":true,"store":false,"include":["reasoning.encrypted_content"]}`,
+		},
+		{
+			name:    "fast emits priority tier",
+			context: canonical.PipelineContext{Subscription: base.Subscription, SessionID: base.SessionID, ResolvedServiceTier: canonical.ServiceTierPriority},
+			want:    `{"model":"gpt","stream":true,"input":[],"tool_choice":"auto","reasoning":{"effort":"max","summary":"auto"},"service_tier":"priority","prompt_cache_key":"s","parallel_tool_calls":true,"store":false,"include":["reasoning.encrypted_content"]}`,
+		},
+		{
+			name:    "legacy caller omits tier",
+			context: base,
+			want:    `{"model":"gpt","stream":true,"input":[],"tool_choice":"auto","reasoning":{"effort":"max","summary":"auto"},"prompt_cache_key":"s","parallel_tool_calls":true,"store":false,"include":["reasoning.encrypted_content"]}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			translated, err := translate.ToResponses(request, test.context, store, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(translated.Body); got != test.want {
+				t.Fatalf("body=%s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
+func TestTranslateRequestPrefixChangesWithResolvedServiceTier(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{"model":"gpt","messages":[],"output_config":{"effort":"high"}}`, "s")
+	base := canonical.PipelineContext{Subscription: "pro", SessionID: "s"}
+	defaultTier, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: base.Subscription, SessionID: base.SessionID, ResolvedServiceTier: canonical.ServiceTierDefault}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorityTier, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: base.Subscription, SessionID: base.SessionID, ResolvedServiceTier: canonical.ServiceTierPriority}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultTier.PrefixSHA == priorityTier.PrefixSHA {
+		t.Fatal("service tier did not change prefix")
+	}
+}
+
 func TestTranslateRequestFrozenShapeAndStablePrefix(t *testing.T) {
 	store, key := newContinuity(t)
 	ctx := canonical.PipelineContext{Subscription: "pro", KeyID: "key-id", SessionID: "session-1", ResolvedModel: "gpt-5.5"}

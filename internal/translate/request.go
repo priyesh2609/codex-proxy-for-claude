@@ -57,17 +57,18 @@ func (Translation) MarshalJSON() ([]byte, error) {
 }
 
 type responseRequest struct {
-	Model             string             `json:"model"`
-	Stream            bool               `json:"stream"`
-	Instructions      *string            `json:"instructions,omitempty"`
-	Input             []any              `json:"input"`
-	Tools             []responseTool     `json:"tools,omitempty"`
-	ToolChoice        any                `json:"tool_choice"`
-	Reasoning         *responseReasoning `json:"reasoning,omitempty"`
-	PromptCacheKey    string             `json:"prompt_cache_key"`
-	ParallelToolCalls bool               `json:"parallel_tool_calls"`
-	Store             bool               `json:"store"`
-	Include           []string           `json:"include"`
+	Model             string                `json:"model"`
+	Stream            bool                  `json:"stream"`
+	Instructions      *string               `json:"instructions,omitempty"`
+	Input             []any                 `json:"input"`
+	Tools             []responseTool        `json:"tools,omitempty"`
+	ToolChoice        any                   `json:"tool_choice"`
+	Reasoning         *responseReasoning    `json:"reasoning,omitempty"`
+	ServiceTier       canonical.ServiceTier `json:"service_tier,omitempty"`
+	PromptCacheKey    string                `json:"prompt_cache_key"`
+	ParallelToolCalls bool                  `json:"parallel_tool_calls"`
+	Store             bool                  `json:"store"`
+	Include           []string              `json:"include"`
 }
 
 type responseReasoning struct {
@@ -164,6 +165,7 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 	bodyObject := responseRequest{
 		Model: model, Stream: true, Instructions: instructions, Input: input, Tools: tools,
 		ToolChoice: responseToolChoice(request.ToolChoice, names), Reasoning: reasoning,
+		ServiceTier:    context.ResolvedServiceTier,
 		PromptCacheKey: cacheKey, ParallelToolCalls: parallel, Store: false,
 		Include: []string{"reasoning.encrypted_content"},
 	}
@@ -171,7 +173,7 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 	if err != nil {
 		return Translation{}, errors.New("encode upstream request")
 	}
-	prefix, err := marshalPrefix(instructions, input, tools, request.Effort)
+	prefix, err := marshalPrefix(instructions, input, tools, request.Effort, context.ResolvedServiceTier)
 	if err != nil {
 		return Translation{}, errors.New("encode request prefix")
 	}
@@ -183,13 +185,14 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 	return translation, nil
 }
 
-func marshalPrefix(instructions *string, input []any, tools []responseTool, effort canonical.Effort) ([]byte, error) {
+func marshalPrefix(instructions *string, input []any, tools []responseTool, effort canonical.Effort, serviceTier canonical.ServiceTier) ([]byte, error) {
 	prefixObject := struct {
-		Instructions *string           `json:"instructions,omitempty"`
-		Input        []any             `json:"input"`
-		Tools        []responseTool    `json:"tools,omitempty"`
-		Effort       *canonical.Effort `json:"reasoning_effort,omitempty"`
-	}{Instructions: instructions, Input: input, Tools: tools}
+		Instructions *string               `json:"instructions,omitempty"`
+		Input        []any                 `json:"input"`
+		Tools        []responseTool        `json:"tools,omitempty"`
+		Effort       *canonical.Effort     `json:"reasoning_effort,omitempty"`
+		ServiceTier  canonical.ServiceTier `json:"service_tier,omitempty"`
+	}{Instructions: instructions, Input: input, Tools: tools, ServiceTier: serviceTier}
 	if effort != canonical.EffortNone {
 		value := effort
 		prefixObject.Effort = &value

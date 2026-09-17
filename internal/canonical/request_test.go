@@ -41,7 +41,7 @@ func TestParseAnthropicPreservesOrderedSupportedContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if request.Model != "gpt[1m]" || request.SessionID != "session-child" || request.Effort != canonical.EffortXHigh {
+	if request.Model != "gpt[1m]" || request.SessionID != "session-child" || request.Effort != canonical.EffortMax {
 		t.Fatalf("unexpected request identity/effort: %#v", request)
 	}
 	if len(request.System) != 2 || request.System[0] != "first" || request.System[1] != "second" {
@@ -77,6 +77,7 @@ func TestParseAnthropicEffortFirstMatch(t *testing.T) {
 		{"enabled", `{"model":"gpt","messages":[],"thinking":{"type":"enabled","budget_tokens":1}}`, canonical.EffortMedium},
 		{"explicit wins", `{"model":"gpt","messages":[],"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}`, canonical.EffortHigh},
 		{"explicit none wins", `{"model":"gpt","messages":[],"thinking":{"type":"adaptive"},"output_config":{"effort":"none"}}`, canonical.EffortNone},
+		{"explicit max remains distinct from xhigh", `{"model":"gpt","messages":[],"output_config":{"effort":"max"}}`, canonical.EffortMax},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -461,8 +461,10 @@ func normalizeEffort(value string) (Effort, bool) {
 		return EffortMedium, true
 	case "high":
 		return EffortHigh, true
-	case "xhigh", "max":
+	case "xhigh":
 		return EffortXHigh, true
+	case "max":
+		return EffortMax, true
 	default:
 		return EffortNone, false
 	}

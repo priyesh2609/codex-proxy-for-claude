@@ -10,6 +10,14 @@ const (
 	EffortMedium Effort = "medium"
 	EffortHigh   Effort = "high"
 	EffortXHigh  Effort = "xhigh"
+	EffortMax    Effort = "max"
+)
+
+type ServiceTier string
+
+const (
+	ServiceTierDefault  ServiceTier = "default"
+	ServiceTierPriority ServiceTier = "priority"
 )
 
 type PartKind string
@@ -89,14 +97,15 @@ type ModelMetadata struct {
 }
 
 type PipelineContext struct {
-	Subscription       string
-	KeyID              string
-	DropContinuity     bool
-	PromptCacheKey     string
-	SessionID          string
-	ResolvedModel      string
-	Model              ModelMetadata
-	OneMillionEligible bool
+	Subscription        string
+	KeyID               string
+	DropContinuity      bool
+	PromptCacheKey      string
+	SessionID           string
+	ResolvedModel       string
+	ResolvedServiceTier ServiceTier
+	Model               ModelMetadata
+	OneMillionEligible  bool
 }
 
 type Usage struct {
