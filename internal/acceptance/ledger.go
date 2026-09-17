@@ -254,14 +254,47 @@ func readLedgerDocument(path string) (ledgerDocument, error) {
 		return ledgerDocument{}, errors.New("invalid ledger file")
 	}
 	defer clear(body)
+	return decodeLedgerDocument(body)
+}
+
+func decodeLedgerDocument(body []byte) (ledgerDocument, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	var document ledgerDocument
-	if decoder.Decode(&document) != nil {
-		return ledgerDocument{}, errors.New("invalid ledger file")
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return ledgerDocument{}, errors.New("invalid ledger document")
 	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return ledgerDocument{}, errors.New("invalid ledger file")
+	seen := make(map[string]bool, 5)
+	var document ledgerDocument
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		key, ok := keyToken.(string)
+		if err != nil || !ok || seen[key] {
+			return ledgerDocument{}, errors.New("invalid ledger document")
+		}
+		seen[key] = true
+		switch key {
+		case "version":
+			err = decoder.Decode(&document.Version)
+		case "scenario":
+			err = decoder.Decode(&document.Scenario)
+		case "startup_id":
+			err = decoder.Decode(&document.StartupID)
+		case "nonce_sha256":
+			err = decoder.Decode(&document.NonceSHA256)
+		case "consumed_at":
+			err = decoder.Decode(&document.ConsumedAt)
+		default:
+			return ledgerDocument{}, errors.New("invalid ledger document")
+		}
+		if err != nil {
+			return ledgerDocument{}, errors.New("invalid ledger document")
+		}
+	}
+	if token, err = decoder.Token(); err != nil || token != json.Delim('}') || len(seen) != 5 {
+		return ledgerDocument{}, errors.New("invalid ledger document")
+	}
+	if _, err = decoder.Token(); err != io.EOF {
+		return ledgerDocument{}, errors.New("invalid ledger document")
 	}
 	return document, nil
 }

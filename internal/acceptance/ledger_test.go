@@ -84,6 +84,72 @@ func TestTargetedEnterpriseRetryRequiresOriginalAttemptLedger(t *testing.T) {
 	}
 }
 
+func TestTargetedEnterpriseRetryRejectsMalformedOriginalLedger(t *testing.T) {
+	t.Parallel()
+	valid := `{"version":1,"scenario":"enterprise-pinned","startup_id":"` + testStartupID + `","nonce_sha256":"` + strings.Repeat("ab", 32) + `","consumed_at":"2026-09-17T00:00:00Z"}`
+	tests := []struct {
+		name   string
+		mutate func(*testing.T, string, string)
+	}{
+		{name: "duplicate", mutate: func(t *testing.T, _, path string) {
+			body := strings.TrimSuffix(valid, "}") + `,"scenario":"enterprise-pinned"}`
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unknown", mutate: func(t *testing.T, _, path string) {
+			body := strings.TrimSuffix(valid, "}") + `,"unexpected":true}`
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "missing", mutate: func(t *testing.T, _, path string) {
+			if err := os.WriteFile(path, []byte(`{"version":1}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "bad mode", mutate: func(t *testing.T, _, path string) {
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "symlink", mutate: func(t *testing.T, directory, path string) {
+			target := filepath.Join(directory, "original-ledger-target.json")
+			if err := os.WriteFile(target, []byte(valid), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "trailing JSON", mutate: func(t *testing.T, _, path string) {
+			if err := os.WriteFile(path, []byte(valid+`{}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dataDir := privateDirectory(t)
+			ledgerDir := filepath.Join(dataDir, acceptanceLedgerDirectory)
+			if err := os.Mkdir(ledgerDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			originalPath := filepath.Join(ledgerDir, string(ScenarioEnterprisePinned)+".json")
+			if err := os.WriteFile(originalPath, []byte(valid), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			test.mutate(t, ledgerDir, originalPath)
+			armPath := writeArm(t, dataDir, ScenarioEnterprisePinnedRetry, testStartupID, testArmNonce)
+			err := ConsumeArm(dataDir, armPath, ScenarioEnterprisePinnedRetry, RuntimeState{StartupID: testStartupID})
+			assertErrorCode(t, err, ErrorArming)
+		})
+	}
+}
+
 func TestConsumeArmUsesExclusiveCreationUnderConcurrency(t *testing.T) {
 	t.Parallel()
 	dataDir := privateDirectory(t)
