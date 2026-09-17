@@ -402,12 +402,12 @@ func runUsage(ctx context.Context, args []string, stdout, stderr io.Writer, opti
 		fmt.Fprintln(stderr, "usage summary: usage summary unavailable")
 		return 1
 	}
-	fmt.Fprintln(stdout, "subscription\tactual_model\trequests\tinput\toutput\tcache_read\tcache_write\thit_ratio")
+	fmt.Fprintln(stdout, "subscription\tactual_model\trequests\tinput\toutput\tcache_read\tcache_write\treasoning\thit_ratio")
 	for _, summary := range summaries {
-		fmt.Fprintf(stdout, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%.6f\n",
+		fmt.Fprintf(stdout, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.6f\n",
 			summary.Subscription, summary.ActualModel, summary.Requests,
 			summary.InputTokens, summary.OutputTokens, summary.CacheReadTokens,
-			summary.CacheWriteTokens, summary.CacheHitRatio)
+			summary.CacheWriteTokens, summary.ReasoningTokens, summary.CacheHitRatio)
 	}
 	return 0
 }

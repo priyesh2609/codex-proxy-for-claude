@@ -13,15 +13,15 @@ import (
 	"codex-proxy-for-claude/internal/store"
 )
 
-const usageHeader = "subscription\tactual_model\trequests\tinput\toutput\tcache_read\tcache_write\thit_ratio\n"
+const usageHeader = "subscription\tactual_model\trequests\tinput\toutput\tcache_read\tcache_write\treasoning\thit_ratio\n"
 
 func TestUsageSummaryUsesInjectedStoreAndPrintsSubscriptionWideRatios(t *testing.T) {
 	database := openCLIStore(t)
 	recorder := meter.NewRecorder(database, meter.RecorderOptions{})
 	for _, row := range []meter.UsageRow{
-		cliUsageRow("pro-a", credentials.Pro, "gpt-5.5", 10, 1, 10, 2),
-		cliUsageRow("pro-b", credentials.Pro, "gpt-5.6", 100, 2, 0, 3),
-		cliUsageRow("enterprise-a", credentials.Enterprise, "gpt-5.5", 0, 4, 0, 5),
+		cliUsageRow("pro-a", credentials.Pro, "gpt-5.5", 10, 1, 10, 2, 7),
+		cliUsageRow("pro-b", credentials.Pro, "gpt-5.6", 100, 2, 0, 3, 11),
+		cliUsageRow("enterprise-a", credentials.Enterprise, "gpt-5.5", 0, 4, 0, 5, 13),
 	} {
 		if !recorder.RecordUsage(context.Background(), row) {
 			t.Fatalf("record usage %q failed", row.RequestID)
@@ -34,9 +34,9 @@ func TestUsageSummaryUsesInjectedStoreAndPrintsSubscriptionWideRatios(t *testing
 		t.Fatalf("usage summary code=%d stderr=%q", code, stderr.String())
 	}
 	want := usageHeader +
-		"pro\tgpt-5.5\t1\t10\t1\t10\t2\t0.090909\n" +
-		"pro\tgpt-5.6\t1\t100\t2\t0\t3\t0.090909\n" +
-		"enterprise\tgpt-5.5\t1\t0\t4\t0\t5\t0.000000\n"
+		"pro\tgpt-5.5\t1\t10\t1\t10\t2\t7\t0.090909\n" +
+		"pro\tgpt-5.6\t1\t100\t2\t0\t3\t11\t0.090909\n" +
+		"enterprise\tgpt-5.5\t1\t0\t4\t0\t5\t13\t0.000000\n"
 	if got := stdout.String(); got != want {
 		t.Fatalf("usage summary output = %q, want %q", got, want)
 	}
@@ -67,7 +67,7 @@ func TestUsageSummaryProductionPathOpensDataDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !meter.NewRecorder(database, meter.RecorderOptions{}).RecordUsage(context.Background(), cliUsageRow("production", credentials.Pro, "gpt-5.5", 5, 2, 1, 0)) {
+	if !meter.NewRecorder(database, meter.RecorderOptions{}).RecordUsage(context.Background(), cliUsageRow("production", credentials.Pro, "gpt-5.5", 5, 2, 1, 0, 9)) {
 		t.Fatal("record usage failed")
 	}
 	if err := database.Close(); err != nil {
@@ -76,7 +76,7 @@ func TestUsageSummaryProductionPathOpensDataDirectory(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	code := cli.RunWithOptions(context.Background(), []string{"usage", "summary"}, &stdout, &stderr, cli.Options{DataDir: dir})
-	if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "pro\tgpt-5.5\t1\t5\t2\t1\t0\t0.200000") {
+	if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "pro\tgpt-5.5\t1\t5\t2\t1\t0\t9\t0.200000") {
 		t.Fatalf("production usage summary code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
@@ -111,14 +111,14 @@ func openCLIStore(t *testing.T) *store.Store {
 	return database
 }
 
-func cliUsageRow(requestID string, subscription credentials.Subscription, model string, input, output, cacheRead, cacheWrite int64) meter.UsageRow {
+func cliUsageRow(requestID string, subscription credentials.Subscription, model string, input, output, cacheRead, cacheWrite, reasoning int64) meter.UsageRow {
 	return meter.UsageRow{
 		RequestID: requestID, User: "u", Device: "d", Application: "claude-code",
 		Surface: meter.SurfaceAnthropic, Subscription: subscription,
 		RequestedModel: "gpt", ActualModel: model, Status: 200,
 		ProviderUsage: canonical.ProviderUsage{
 			InputTokens: input, OutputTokens: output,
-			CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite,
+			CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite, ReasoningTokens: reasoning,
 		},
 	}
 }
