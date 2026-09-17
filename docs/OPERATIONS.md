@@ -124,6 +124,204 @@ The optional `--pin-subscription` issuance field is metadata only in v1. A
 client that must stay on one account must use the corresponding `/s/pro` or
 `/s/enterprise` base URL.
 
+## Pro-only live client verification
+
+All commands in this section target only the Pro pin. They were validated with
+Claude Code `2.1.273` and the TypeScript Claude Agent SDK `0.3.274`. Do not
+substitute the Enterprise pin or bare overflow route, and do not write either
+variable into global Claude/Codex settings.
+
+Read the plaintext-once proxy key into a non-exported shell variable without
+echoing it or placing it in shell history:
+
+```zsh
+read -r -s 'CODEX_PROXY_CLIENT_KEY?codex-proxy client key: '
+echo
+```
+
+The proven Claude Code text shape is command-scoped, streamed, and tool-free:
+
+```bash
+ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
+ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
+claude --bare -p '<non-sensitive prompt>' \
+  --model 'gpt-pro' \
+  --output-format stream-json \
+  --verbose \
+  --effort medium \
+  --restricted \
+  --tools "" \
+  --allowed-tools "" \
+  --disallowed-tools 'Bash,Edit,Read' \
+  --permission-prompts none \
+  --no-session-persistence \
+  --disable-slash-commands \
+  --no-chrome
+```
+
+For the proven least-privilege tool loop, create a new mode-`0700` temporary
+directory containing only a non-secret `marker.txt`, change into it, and use
+the same command with `--tools 'Read' --allowed-tools 'Read'
+--disallowed-tools 'Bash,Edit'`. The prompt must require exactly one `Read` of
+`marker.txt`; confirm one tool use, one result, and the expected marker text.
+Do not add another working directory or expose Bash/Edit.
+
+For Claude Code cancellation, use the tool-free command with a long-response
+prompt, wait for the first streamed event, and press `Ctrl-C` once. Confirm the
+request record is status 499 with origin `client`, no usage row was added, and
+both breakers remain closed. The live check produced all three outcomes.
+
+For the Agent SDK, create a different mode-`0700` temporary directory and an
+isolated workspace containing only a known, non-secret marker:
+
+```bash
+SDK_VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/codex-proxy-agent-sdk.XXXXXX")"
+chmod 0700 "$SDK_VERIFY_DIR"
+cd "$SDK_VERIFY_DIR"
+npm init -y
+npm install --save-exact '@anthropic-ai/claude-agent-sdk@0.3.274'
+mkdir -m 0700 workspace
+printf '%s\n' 'codex-proxy-agent-sdk-marker' > workspace/marker.txt
+```
+
+Save the following as `verify.mjs` in that directory. This file contains no
+key:
+
+```javascript
+import { query } from "@anthropic-ai/claude-agent-sdk";
+
+const mode = process.argv[2];
+if (!process.env.ANTHROPIC_BASE_URL || !process.env.ANTHROPIC_API_KEY) {
+  throw new Error("proxy environment is required");
+}
+
+const abortController = new AbortController();
+const toolMode = mode === "tool";
+const options = {
+  abortController,
+  cwd: new URL("./workspace/", import.meta.url).pathname,
+  env: {
+    ...process.env,
+    CLAUDE_AGENT_SDK_CLIENT_APP: "codex-proxy-verification/1.0",
+  },
+  maxTurns: toolMode ? 3 : 1,
+  model: "gpt-pro",
+  pathToClaudeCodeExecutable: "/opt/homebrew/bin/claude",
+  permissionMode: "dontAsk",
+  permissionPrompts: "none",
+  settingSources: [],
+  tools: toolMode ? ["Read"] : [],
+  allowedTools: toolMode ? ["Read"] : [],
+  includePartialMessages: mode === "cancel",
+};
+
+const prompts = {
+  text: "Reply with exactly SDK_TEXT_OK and nothing else.",
+  tool: "Use the Read tool exactly once to read marker.txt, then reply with exactly SDK_TOOL_OK followed by a colon and the file contents. Do not use any other tool.",
+  cancel: "Write a very long response of at least 5000 words, starting with SDK_CANCEL_STREAM.",
+};
+if (!(mode in prompts)) throw new Error("mode must be text, tool, or cancel");
+
+let result;
+let sawRead = false;
+let sawToolResult = false;
+let sawPartial = false;
+try {
+  for await (const message of query({ prompt: prompts[mode], options })) {
+    if (message.type === "assistant") {
+      sawRead ||= (message.message.content ?? []).some(
+        (block) => block.type === "tool_use" && block.name === "Read",
+      );
+    }
+    if (message.type === "user") {
+      const content = message.message?.content ?? [];
+      sawToolResult ||= Array.isArray(content) && content.some(
+        (block) => block.type === "tool_result"
+      );
+    }
+    if (mode === "cancel" && message.type === "stream_event") {
+      sawPartial = true;
+      abortController.abort();
+    }
+    if (message.type === "result") result = message;
+  }
+} catch (error) {
+  if (!abortController.signal.aborted) throw error;
+}
+
+if (mode === "text" &&
+    (!result || result.subtype !== "success" || result.is_error ||
+     result.result.trim() !== "SDK_TEXT_OK")) {
+  throw new Error("text verification failed");
+}
+if (mode === "tool" &&
+    (!result || result.subtype !== "success" || result.is_error ||
+     !sawRead || !sawToolResult ||
+     !result.result.includes("SDK_TOOL_OK:codex-proxy-agent-sdk-marker"))) {
+  throw new Error("tool verification failed");
+}
+if (mode === "cancel" &&
+    (!sawPartial || !abortController.signal.aborted)) {
+  throw new Error("cancellation verification failed");
+}
+```
+
+Confirm `command -v claude` is `/opt/homebrew/bin/claude` or update only the
+script's explicit executable path to the locally reviewed binary. From the SDK
+temporary directory, run each Pro-only mode separately:
+
+```bash
+ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
+ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
+node './verify.mjs' '<text|tool|cancel>'
+```
+
+The validated text and `Read` loop returned successful SDK result messages; the
+cancellation mode aborted with `AbortController` after a partial stream event.
+Remove both temporary verification directories after inspection and clear the
+shell variable:
+
+```bash
+unset CODEX_PROXY_CLIENT_KEY
+```
+
+## Enterprise one-shot acceptance guard
+
+The Enterprise-bearing gates are still pending explicit owner approval and
+must not be run as ordinary verification. Their live runner is excluded from
+normal builds by the `liveacceptance` build tag and is documented in
+[`internal/acceptance/README.md`](../internal/acceptance/README.md).
+
+The controller fails closed unless the scenario selector is exactly
+`enterprise-pinned` or `overflow`. Its root URL must have a numeric loopback
+host, such as `http://127.0.0.1:10001`; `localhost`, userinfo, query strings,
+fragments, and non-loopback addresses are rejected. Before arming, an operator
+reads these non-secret headers from the loopback `/health` response:
+
+- `X-Codex-Proxy-Startup-ID`
+- `X-Codex-Proxy-Pro-RPM-Limit`
+- `X-Codex-Proxy-Pro-RPM-Used`
+
+The 32-lowercase-hex startup ID is also required on every Anthropic response.
+The overflow scenario additionally requires an effective Pro RPM limit of
+exactly `1` and a used count of exactly `0` at preflight.
+
+Each separately approved scenario requires a regular mode-`0600` arm file with
+its exact scenario, current startup ID, and a fresh 64-lowercase-hex nonce from
+32 random bytes. Before issuing the ephemeral key or sending inference, the
+runner atomically creates a permanent mode-`0600` ledger using `O_EXCL`, syncs
+it, and removes the arm file. It never deletes the ledger; a failed or completed
+scenario remains consumed. The ledger stores the scenario, startup ID, nonce
+SHA-256, and timestamp—never a client key or upstream credential.
+
+The Enterprise-pinned scenario always uses session ID
+`00000000-0000-4000-8000-000000000001`; overflow always uses
+`00000000-0000-4000-8000-000000000002`. Neither accepts a production Claude
+session ID. The controller owns a retry-disabled, redirect-refusing HTTP client
+and revokes its in-memory ephemeral key on return. Do not run either scenario
+until the Enterprise gate is explicitly approved; do not rerun one whose ledger
+exists.
+
 ## Subscription credential refresh
 
 When a provider reports `needs-reauth`:

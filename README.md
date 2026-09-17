@@ -293,8 +293,10 @@ PORT='10001' ./bin/codex-proxy subscriptions health
 ## Claude Code recipes
 
 These recipes are command-scoped and make no change to global Claude or Codex
-settings. The locally installed Claude Code `2.1.273` help and argument parser
-were checked without inference.
+settings. Claude Code `2.1.273` was validated live against the Pro pin for a
+streamed text response, a least-privilege `Read` tool loop, and mid-stream
+cancellation. The cancellation was recorded as client HTTP 499, created no
+usage row, and left both provider breakers closed.
 
 In that version, `--bare` is minimal mode: it skips hooks, LSP, plugin sync,
 attribution, auto-memory, background prefetches, keychain reads, and automatic
@@ -320,7 +322,7 @@ read -r -s 'CODEX_PROXY_CLIENT_KEY?codex-proxy client key: '
 echo
 ```
 
-### Pro-only text and cancellation command
+### Pro-only text command
 
 ```bash
 ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
@@ -340,9 +342,8 @@ claude --bare -p '<prompt>' --output-format stream-json \
 ```
 
 Use this Pro-pinned form for text-only checks, repeated live regression, and
-the cancellation check. For cancellation, interrupt this one in-flight Pro
-request with `Ctrl-C`; never spend the cancellation check on Enterprise or the
-overflow alias.
+the basis of the cancellation check. The command above succeeded with streamed
+output in Claude Code `2.1.273`.
 
 The tool policy is deliberately redundant and least-privilege:
 
@@ -357,26 +358,72 @@ removes code-running tools and confines file tools to the working directories;
 do not add `--add-dir` for a Pro smoke. Enterprise acceptance does not use
 Claude Code because version `2.1.273` can automatically retry API failures.
 
-For a consistent cache prefix, keep the model and effort explicit and stable
-across turns. Changing effort midway is an expected cache miss.
-
-### Claude Agent SDK — Pro-only final-gate verification required
-
-No TypeScript or Python Claude Agent SDK package was installed locally during
-this documentation check, so no version-specific SDK API is asserted. The
-required process envelope is Pro-only: pass the base URL and client key only to
-the SDK process, configure its request model explicitly as `gpt-pro`, and
-disable tools in the SDK options for the text smoke.
+For the validated read-only tool loop, create a new private temporary directory
+containing only one non-secret marker file, change into that directory, and run
+the same command with this prompt and tool policy:
 
 ```bash
 ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
 ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
-node '<agent-sdk-entrypoint-explicitly-configured-for-gpt-pro-and-no-tools>'
+claude --bare -p \
+  'Use the Read tool exactly once to read marker.txt, then report its contents. Do not use any other tool.' \
+  --output-format stream-json \
+  --verbose \
+  --model 'gpt-pro' \
+  --effort medium \
+  --restricted \
+  --tools 'Read' \
+  --allowed-tools 'Read' \
+  --disallowed-tools 'Bash,Edit' \
+  --permission-prompts none \
+  --no-session-persistence \
+  --disable-slash-commands \
+  --no-chrome
 ```
 
-Pin the exact SDK version during integration and verify that it preserves the
-process environment and explicit model. All SDK regression remains Pro-only.
-Do not write these values to global Claude or Codex settings as a workaround.
+For the validated cancellation path, use the text-only policy with a prompt
+that produces a long streamed response, wait until at least one stream event is
+visible, and press `Ctrl-C` once. Then verify a client-origin 499 request record,
+no new usage row, and closed breakers. Never run cancellation on Enterprise or
+the overflow alias.
+
+For a consistent cache prefix, keep the model and effort explicit and stable
+across turns. Changing effort midway is an expected cache miss.
+
+### Claude Agent SDK — validated Pro-only envelope
+
+The TypeScript Claude Agent SDK `0.3.274`, installed in an isolated temporary
+directory rather than this repository or the global package set, was validated
+against the Pro pin for text, a `Read`-only tool loop, and mid-stream
+`AbortController` cancellation. The safe options are explicit: model
+`gpt-pro`, permission mode `dontAsk`, permission prompts `none`, no setting
+sources, an isolated `cwd`, and either no tools or only `Read` in both `tools`
+and `allowedTools`.
+
+Install the pinned package outside the repository, place only a non-secret
+`marker.txt` in its isolated workspace, and run the verifier process with the
+same command-scoped variables:
+
+```bash
+cd '<private-temporary-agent-sdk-directory>'
+npm init -y
+npm install --save-exact '@anthropic-ai/claude-agent-sdk@0.3.274'
+
+ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
+ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
+node './verify.mjs' '<text|tool|cancel>'
+```
+
+The verifier must call `query({prompt, options})`; set `abortController` in the
+shared options, use `maxTurns: 1` with empty tool arrays for text/cancellation,
+and use `maxTurns: 3`, `tools: ["Read"]`, and `allowedTools: ["Read"]` for the
+tool loop. For cancellation, set `includePartialMessages: true` and call
+`abortController.abort()` only after the first `stream_event`. Treat success as
+the exact expected text/result or the observed abort—not merely a zero process
+exit. Do not print the key, put it in a script, or write either variable into
+global Claude/Codex settings. All SDK regression remains Pro-only.
+The exact validated verifier shape and cleanup procedure are in
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md#pro-only-live-client-verification).
 
 Clear the temporary shell value after the last check:
 
@@ -482,11 +529,12 @@ not used for either Enterprise-bearing path. There are no Enterprise retries.
 
 ### Pro-only checks
 
-Use the Pro command from the Claude Code section for text/stream regression.
-Use the Pro-only Agent SDK process envelope once the exact SDK version is pinned.
-For cancellation, start one Pro-pinned text-only request, interrupt it while in
-flight, and confirm 499 with no breaker strike and no usage row. Any necessary
-rerun stays on Pro.
+The documented Claude Code `2.1.273` text, `Read`-only tool loop, and streamed
+cancellation checks passed on the Pro pin. The TypeScript Claude Agent SDK
+`0.3.274` also passed Pro-pinned text, the same least-privilege tool loop, and
+mid-stream `AbortController` cancellation. For cancellation, confirm the server
+record is client-origin 499, no usage row is added, and both breakers remain
+closed. Any necessary rerun stays on Pro.
 
 ### Enterprise pin: exactly one controlled sequence
 
@@ -505,6 +553,16 @@ atomically creates and syncs a permanent per-scenario ledger. That ledger is not
 automatically deleted, so an inherited environment, `go test -count=N`, or an
 accidental rerun cannot spend the Enterprise budget again.
 
+The selector fails closed unless it is exactly `enterprise-pinned` or
+`overflow`. The root URL must use a numeric loopback host, for example
+`http://127.0.0.1:10001`; names such as `localhost` and non-loopback addresses
+are rejected. Read the non-secret startup/RPM evidence only from `/health`:
+`X-Codex-Proxy-Startup-ID`, `X-Codex-Proxy-Pro-RPM-Limit`, and
+`X-Codex-Proxy-Pro-RPM-Used`. The startup ID must also match every inference
+response. The arm file is a regular `0600` file with a fresh 32-byte nonce; the
+controller creates the scenario ledger with `O_EXCL`, mode `0600`, before any
+inference and never removes it.
+
 The controller must use a retry-disabled client against the local
 `/s/enterprise/anthropic/v1/messages` route and a fixed, non-secret session ID.
 It must expose one synthetic function tool and issue exactly these two requests:
@@ -515,6 +573,12 @@ It must expose one synthetic function tool and issue exactly these two requests:
 2. Only after request 1 succeeds, one streaming continuation containing those
    assistant blocks plus one deterministic `tool_result`. Require final text
    that incorporates the controlled result.
+
+The fixed session IDs are `00000000-0000-4000-8000-000000000001` for the
+Enterprise-pinned scenario and `00000000-0000-4000-8000-000000000002` for the
+overflow scenario. Do not substitute a production Claude session ID. The exact
+arming schema, tagged command, and stop conditions are in
+[`internal/acceptance/README.md`](internal/acceptance/README.md).
 
 The integration harness must count both local Messages POSTs and the underlying
 Enterprise upstream POSTs: exactly two of each, with no third attempt. Redirects
