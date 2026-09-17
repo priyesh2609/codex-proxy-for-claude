@@ -126,7 +126,7 @@ keep the positive defaults unless a later release documents otherwise.
 | `aliases.<name>.targets[].target` | Exact `pro:<model-id>` or `enterprise:<model-id>`. | Empty/malformed targets are rejected. |
 | `aliases.<name>.targets[].weight` | Primary/standby classification. Positive targets are even-picked in v1. | `0` is standby and is used only when every positive target is unavailable. Negative is rejected. Values are not proportional weights; weighted SWRR is deferred. |
 | `aliases.<name>.surfaces` | Surface allowlist. | Only `anthropic` is accepted. Use `[anthropic]`; do not use omission as a disable switch. |
-| `denylist` | Exact model IDs filtered after catalog membership. | Exact matching is enforced. The checked-in policy is `[]`; selecting and shipping a reviewed non-empty policy is deferred. |
+| `denylist` | Exact deny entries filtered after catalog membership. | Each entry may be either a bare model ID such as `gpt-5.5` or a full target ID such as `pro:gpt-5.5`; both match exactly, without glob or substring behavior. The checked-in policy is `[]`; selecting and shipping a reviewed non-empty policy is deferred. |
 | `settings.keepalive_interval` | Periodic independent subscription probes. | `0`, `0s`, or a negative duration disables only periodic keepalive; startup probes still run. |
 | `settings.models_refresh` | Periodic per-subscription catalog refresh. | `0`, `0s`, or a negative duration disables the periodic refresh; startup probing remains. |
 | `settings.catalog_union_ttl` | Reserved catalog-union lifetime. | Accepted but unused in v1; zero has no runtime effect. |
@@ -326,6 +326,7 @@ echo
 ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
 ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
 claude --bare -p '<prompt>' --output-format stream-json \
+  --verbose \
   --model 'gpt-pro' \
   --effort medium \
   --restricted \
@@ -353,8 +354,8 @@ The tool policy is deliberately redundant and least-privilege:
 `--tools` defines what is exposed, `--allowed-tools` pre-approves only that
 subset, and `--disallowed-tools` is an explicit deny belt. `--restricted`
 removes code-running tools and confines file tools to the working directories;
-do not add `--add-dir` for the smoke. The only Enterprise tool-loop command is
-the single final-gate sequence below.
+do not add `--add-dir` for a Pro smoke. Enterprise acceptance does not use
+Claude Code because version `2.1.273` can automatically retry API failures.
 
 For a consistent cache prefix, keep the model and effort explicit and stable
 across turns. Changing effort midway is an expected cache miss.
@@ -476,8 +477,8 @@ The final live gate is manual, never CI. Obtain explicit owner approval first.
 All repeatable regression, Claude CLI checks, Agent SDK checks, and cancellation
 checks are Pro-pinned. Enterprise inference is limited to one pinned tool-loop
 sequence (the initial tool request plus its result continuation) and the single
-Enterprise leg of one forced-overflow sequence defined below. There are no
-Enterprise retries.
+Enterprise leg of one forced-overflow sequence defined below. Claude Code is
+not used for either Enterprise-bearing path. There are no Enterprise retries.
 
 ### Pro-only checks
 
@@ -489,34 +490,30 @@ rerun stays on Pro.
 
 ### Enterprise pin: exactly one controlled sequence
 
-Prepare an isolated directory containing only one non-secret fixture named
-`enterprise-smoke.txt`. From that directory, run exactly one Claude process:
+Claude Code `2.1.273` can automatically retry an API failure, so it is forbidden
+for this budgeted check. The integrated release must provide an owner-run,
+integration-gated **internal Go acceptance controller**, not a new public
+`codex-proxy` command. Until that controller exists and its request-counting
+assertions pass hermetically, the Enterprise live gate remains blocked.
 
-```bash
-ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/enterprise/anthropic' \
-ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
-claude --bare -p \
-  'Emit a brief start line, use Read exactly once on enterprise-smoke.txt, then report its marker in a final line.' \
-  --output-format stream-json \
-  --include-partial-messages \
-  --model 'gpt-ent' \
-  --effort medium \
-  --restricted \
-  --tools 'Read' \
-  --allowed-tools 'Read' \
-  --disallowed-tools 'Bash,Edit' \
-  --permission-prompts none \
-  --no-session-persistence \
-  --disable-slash-commands \
-  --no-chrome
-```
+The controller must use a retry-disabled client against the local
+`/s/enterprise/anthropic/v1/messages` route and a fixed, non-secret session ID.
+It must expose one synthetic function tool and issue exactly these two requests:
 
-This one sequence must demonstrate streaming text, a thinking summary/signature,
-one read-only tool call, the tool result returning to the same conversation,
-and final text based on that result. It is the only Enterprise-pinned inference
-in the gate. If any assertion fails or the result is inconclusive, stop and
-investigate fixtures, sanitized logs, and hermetic tests; do not retry
-Enterprise without a new explicit approval.
+1. One streaming `gpt-ent` request that requires a brief text event, a thinking
+   summary/signature, and exactly one `tool_use`. Capture the returned thinking
+   and tool-use blocks without altering them.
+2. Only after request 1 succeeds, one streaming continuation containing those
+   assistant blocks plus one deterministic `tool_result`. Require final text
+   that incorporates the controlled result.
+
+The integration harness must count both local Messages POSTs and the underlying
+Enterprise upstream POSTs: exactly two of each, with no third attempt. Redirects
+and client retries are disabled. Any `api_retry` event/record, retry-classified
+error, unexpected upstream attempt, missing assertion, or ambiguous trace is an
+immediate stop condition. Do not send the continuation after a failed first
+request, and do not rerun the Enterprise sequence without a new explicit
+approval.
 
 ### Overflow: exactly one controlled failover sequence
 
@@ -526,25 +523,26 @@ Enterprise without a new explicit approval.
 2. Stop the normal server cleanly. Start a fresh process with the temporary
    config and the same reviewed data directory. This creates a fresh local RPM
    window. Do not send any inference before the first request.
-3. Send one text-only, tools-disabled request through base
-   `http://127.0.0.1:10001/anthropic` with explicit model `gpt`. Confirm from the
-   structured server record (`subscription=pro`) and the usage-summary delta
-   that it used Pro. If Pro is not confirmed, stop without sending the second
-   request.
-4. Within that same RPM window, send exactly one more text-only, tools-disabled
-   request through the same base/model. Confirm
-   `subscription=enterprise` and the Enterprise usage-summary delta. This pair
-   is the one forced-overflow sequence; do not repeat it.
+3. Use a separate scenario in the same internal Go acceptance controller, with
+   automatic retries and redirects disabled, to send one text-only request to
+   `/anthropic/v1/messages` with model `gpt`. Confirm from its counting transport,
+   structured server record (`subscription=pro`), and usage-summary delta that
+   it made exactly one Pro upstream POST. If Pro is not confirmed, stop without
+   sending the second request.
+4. Within that same RPM window, have the controller send exactly one more
+   text-only request through the same route/model. Confirm exactly one Enterprise
+   upstream POST, `subscription=enterprise`, and the Enterprise usage-summary
+   delta. This pair is the one forced-overflow sequence; do not repeat it.
 5. Stop the temporary server immediately, restore the normal reviewed config,
    restart in the normal process, and verify `/ready` plus `subscriptions
    health`. Restoration is mandatory even when the test fails.
 
-The overflow requests use the same least-privilege flags as the Pro text-only
-command; only `ANTHROPIC_BASE_URL` becomes the bare `/anthropic` base and
-`--model` becomes `gpt`. Do not use `needs-reauth`, logout, debug capture, or an
-Enterprise pin to force this test. If timing crosses the rate window or evidence
-is inconclusive, restore normal operation and investigate offline rather than
-spending another Enterprise call.
+The overflow controller sends exactly two local Messages requests and permits
+exactly two upstream POSTs: first Pro, then Enterprise. Any `api_retry`, extra
+attempt, timing-window rollover, or inconclusive evidence is a stop condition,
+not permission to retry. Do not use Claude Code, the Agent SDK, `needs-reauth`,
+logout, debug capture, or an Enterprise pin to force this test. Restore normal
+operation and investigate offline instead of spending another Enterprise call.
 
 The integration gate must also validate startup and periodic retention pruning,
 `subscriptions health`, and `usage summary` grouping/ratio semantics without
