@@ -149,14 +149,15 @@ func (cache *ProviderTotalCache) Estimate(context canonical.PipelineContext, loc
 }
 
 func providerTotalKey(context canonical.PipelineContext) string {
-	if !validSubscription(context.Subscription) {
+	if !validSubscription(context.Subscription) || context.KeyID == "" {
 		return ""
 	}
-	if context.SessionID != "" {
-		return context.Subscription + ":session:" + context.SessionID
-	}
 	digest := sha256.Sum256([]byte(context.KeyID))
-	return context.Subscription + ":key:" + hex.EncodeToString(digest[:])[:12]
+	key := context.Subscription + ":key:" + hex.EncodeToString(digest[:])
+	if context.SessionID != "" {
+		return key + ":session:" + context.SessionID
+	}
+	return key
 }
 
 func (cache *ProviderTotalCache) evictExpired(now time.Time) {

@@ -534,6 +534,67 @@ func TestCountTokensDoesNotCreateOrRefreshSessionAffinity(t *testing.T) {
 	}
 }
 
+func TestProviderTotalFallbackIsIsolatedByAuthenticatedKeyForSameSession(t *testing.T) {
+	var upstreamCalls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			total := int64(123)
+			if upstreamCalls.Add(1) == 2 {
+				total = 222
+			}
+			return &sliceStream{frames: textFrames("ok", total, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	second, err := clientkeys.New(h.db).Issue(context.Background(), clientkeys.Attributes{
+		User: "operator", Device: "second-laptop", Application: "claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	messageBody := []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`)
+
+	request := func(token, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(messageBody))
+		req.Header.Set("x-api-key", token)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("x-claude-code-session-id", sessionID)
+		response := httptest.NewRecorder()
+		h.handler.ServeHTTP(response, req)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+		return response
+	}
+	count := func(token string) int64 {
+		response := request(token, "/anthropic/v1/messages/count_tokens")
+		var payload struct {
+			InputTokens int64 `json:"input_tokens"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		return payload.InputTokens
+	}
+
+	request(h.token, "/anthropic/v1/messages")
+	if got := count(h.token); got != 123 {
+		t.Fatalf("first key fallback=%d, want 123", got)
+	}
+	if got := count(second.Plaintext); got == 123 {
+		t.Fatalf("second key observed first key fallback=%d", got)
+	}
+	request(second.Plaintext, "/anthropic/v1/messages")
+	if got := count(h.token); got != 123 {
+		t.Fatalf("second key corrupted first key fallback=%d", got)
+	}
+	if got := count(second.Plaintext); got != 222 {
+		t.Fatalf("second key fallback=%d, want 222", got)
+	}
+}
+
 func TestSurfaceStartsWithoutSignatureKeyAndDropsContinuitySafely(t *testing.T) {
 	cfg := testConfig()
 	statuses := health.NewRegistry()
