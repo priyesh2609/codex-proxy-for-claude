@@ -399,6 +399,33 @@ func TestOverflowWrongResponseModelSuppressesSecondPost(t *testing.T) {
 	}
 }
 
+func TestOverflowUnsignedThinkingSuppressesSecondPost(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		writeStream(t, writer, "pro", []string{
+			messageStartFrame("gpt"),
+			blockStartFrame(0, map[string]any{"type": "thinking", "thinking": ""}),
+			blockDeltaFrame(0, map[string]any{"type": "thinking_delta", "thinking": "brief reasoning"}),
+			blockStopFrame(0),
+			blockStartFrame(1, map[string]any{"type": "text", "text": ""}),
+			blockDeltaFrame(1, map[string]any{"type": "text_delta", "text": "accepted"}),
+			blockStopFrame(1),
+			messageDeltaFrame("end_turn"),
+			messageStopFrame(),
+		})
+	}))
+	defer server.Close()
+	controller := mustController(t, server.URL, testLimits())
+	defer controller.Close()
+	_, err := controller.RunOverflow(context.Background())
+	assertErrorCode(t, err, ErrorResponse)
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+}
+
 func TestEnterpriseSecondFailureNeverCreatesThirdPost(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

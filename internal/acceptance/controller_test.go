@@ -125,7 +125,22 @@ func TestOverflowSuccessUsesBareRouteInRequiredOrderAndExactlyTwoPosts(t *testin
 		} else if call > 2 {
 			t.Errorf("unexpected third request")
 		}
-		writeStream(t, w, subscription, textFrames("gpt", "response "+subscription))
+		frames := textFrames("gpt", "response "+subscription)
+		if call == 1 {
+			frames = []string{
+				messageStartFrame("gpt"),
+				blockStartFrame(0, map[string]any{"type": "thinking", "thinking": ""}),
+				blockDeltaFrame(0, map[string]any{"type": "thinking_delta", "thinking": "brief reasoning"}),
+				blockDeltaFrame(0, map[string]any{"type": "signature_delta", "signature": "synthetic-overflow-signature"}),
+				blockStopFrame(0),
+				blockStartFrame(1, map[string]any{"type": "text", "text": ""}),
+				blockDeltaFrame(1, map[string]any{"type": "text_delta", "text": "response " + subscription}),
+				blockStopFrame(1),
+				messageDeltaFrame("end_turn"),
+				messageStopFrame(),
+			}
+		}
+		writeStream(t, w, subscription, frames)
 	}))
 	defer server.Close()
 
@@ -143,6 +158,41 @@ func TestOverflowSuccessUsesBareRouteInRequiredOrderAndExactlyTwoPosts(t *testin
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("server calls = %d, want 2", got)
+	}
+}
+
+func TestValidOverflowTextAcceptsOnlySupportedShapes(t *testing.T) {
+	t.Parallel()
+	validText := responseBlock{Type: "text", Text: "accepted"}
+	validThinking := responseBlock{Type: "thinking", Thinking: "brief reasoning", Signature: "synthetic-signature"}
+	tests := []struct {
+		name     string
+		response streamResponse
+		want     bool
+	}{
+		{name: "text", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{validText}}, want: true},
+		{name: "signed thinking then text", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{validThinking, validText}}, want: true},
+		{name: "wrong model", response: streamResponse{Model: "gpt-pro", StopReason: "end_turn", Blocks: []responseBlock{validText}}},
+		{name: "wrong stop reason", response: streamResponse{Model: "gpt", StopReason: "tool_use", Blocks: []responseBlock{validText}}},
+		{name: "no blocks", response: streamResponse{Model: "gpt", StopReason: "end_turn"}},
+		{name: "blank text", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{{Type: "text", Text: " \t"}}}},
+		{name: "thinking only", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{validThinking}}},
+		{name: "blank thinking", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{{Type: "thinking", Thinking: " \t", Signature: "synthetic-signature"}, validText}}},
+		{name: "missing signature", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{{Type: "thinking", Thinking: "reasoning"}, validText}}},
+		{name: "blank signature", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{{Type: "thinking", Thinking: "reasoning", Signature: " \t"}, validText}}},
+		{name: "text then thinking", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{validText, validThinking}}},
+		{name: "two text blocks", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{validText, validText}}},
+		{name: "two thinking blocks", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{validThinking, validThinking}}},
+		{name: "tool then text", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{{Type: "tool_use", ID: "toolu_test"}, validText}}},
+		{name: "three blocks", response: streamResponse{Model: "gpt", StopReason: "end_turn", Blocks: []responseBlock{validThinking, validText, validText}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := validOverflowText(test.response); got != test.want {
+				t.Fatalf("validOverflowText() = %t, want %t", got, test.want)
+			}
+		})
 	}
 }
 

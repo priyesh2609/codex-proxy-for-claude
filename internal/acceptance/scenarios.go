@@ -186,6 +186,17 @@ func overflowRequest(step int) map[string]any {
 }
 
 func validOverflowText(response streamResponse) bool {
-	return response.Model == "gpt" && response.StopReason == "end_turn" && len(response.Blocks) == 1 &&
-		response.Blocks[0].Type == "text" && strings.TrimSpace(response.Blocks[0].Text) != ""
+	if response.Model != "gpt" || response.StopReason != "end_turn" || len(response.Blocks) < 1 || len(response.Blocks) > 2 {
+		return false
+	}
+	textIndex := 0
+	if len(response.Blocks) == 2 {
+		thinking := response.Blocks[0]
+		if thinking.Type != "thinking" || strings.TrimSpace(thinking.Thinking) == "" || strings.TrimSpace(thinking.Signature) == "" {
+			return false
+		}
+		textIndex = 1
+	}
+	text := response.Blocks[textIndex]
+	return text.Type == "text" && strings.TrimSpace(text.Text) != ""
 }
