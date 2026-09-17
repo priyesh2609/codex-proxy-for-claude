@@ -253,6 +253,19 @@ ALTER TABLE request_log
     ADD COLUMN diagnostics TEXT NOT NULL DEFAULT '[]';
 `,
 	},
+	{
+		version: 9,
+		name:    "api_key_hash_display_prefix",
+		sql: `
+UPDATE api_keys
+SET prefix = CASE
+    WHEN typeof(hash) = 'blob' AND length(hash) = 32
+    THEN 'cdx_h_' || lower(hex(substr(hash, 1, 8)))
+    ELSE NULL
+END;
+CREATE UNIQUE INDEX api_keys_prefix_unique ON api_keys(prefix);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

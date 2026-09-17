@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,6 +38,129 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 		if logColumns[forbidden] {
 			t.Errorf("request_log contains forbidden column %q", forbidden)
 		}
+	}
+}
+
+func TestOpenMigratesClientKeyDisplayPrefixesFromStoredHashes(t *testing.T) {
+	dir := t.TempDir()
+	database, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashA := mustDecodeHex(t, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	hashB := mustDecodeHex(t, "8899aabbccddeeff00112233445566778899aabbccddeeff0011223344556677")
+	if _, err := database.ExecContext(context.Background(), `
+DROP INDEX IF EXISTS api_keys_prefix_unique;
+DELETE FROM schema_migrations WHERE version = 9;
+INSERT INTO api_keys(id, hash, prefix, user, device, application, label, created_at)
+VALUES
+  ('key-a', ?, 'cdx_plain-a', 'u', 'd', 'a', '', '2026-09-17T00:00:00Z'),
+  ('key-b', ?, 'cdx_plain-b', 'u', 'd', 'a', '', '2026-09-17T00:00:01Z');`, hashA, hashB); err != nil {
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err = store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	rows, err := database.QueryContext(context.Background(), `SELECT id, prefix FROM api_keys ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	want := map[string]string{
+		"key-a": "cdx_h_0011223344556677",
+		"key-b": "cdx_h_8899aabbccddeeff",
+	}
+	for rows.Next() {
+		var id, prefix string
+		if err := rows.Scan(&id, &prefix); err != nil {
+			t.Fatal(err)
+		}
+		if prefix != want[id] {
+			t.Fatalf("migrated prefix for %s = %q, want %q", id, prefix, want[id])
+		}
+		if strings.Contains(prefix, "plain") {
+			t.Fatalf("migrated prefix retained plaintext-derived material: %q", prefix)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	var migrationCount, indexCount int
+	if err := database.QueryRowContext(context.Background(), `SELECT count(*) FROM schema_migrations WHERE version = 9`).Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_master WHERE type='index' AND name='api_keys_prefix_unique'`).Scan(&indexCount); err != nil {
+		t.Fatal(err)
+	}
+	if migrationCount != 1 || indexCount != 1 {
+		t.Fatalf("migration/index counts = %d/%d, want 1/1", migrationCount, indexCount)
+	}
+	otherHash := sha256.Sum256([]byte("other-key"))
+	if _, err := database.ExecContext(context.Background(), `
+INSERT INTO api_keys(id, hash, prefix, user, device, application, label, created_at)
+VALUES ('duplicate-display', ?, 'cdx_h_0011223344556677', 'u', 'd', 'a', '', '2026-09-17T00:00:02Z')`, otherHash[:]); err == nil {
+		t.Fatal("duplicate hash-derived display prefix bypassed uniqueness constraint")
+	}
+}
+
+func TestClientKeyPrefixMigrationFailsClosedAndRollsBackOnHashPrefixCollision(t *testing.T) {
+	dir := t.TempDir()
+	database, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashA := mustDecodeHex(t, "0011223344556677000000000000000000000000000000000000000000000001")
+	hashB := mustDecodeHex(t, "0011223344556677000000000000000000000000000000000000000000000002")
+	if _, err := database.ExecContext(context.Background(), `
+DROP INDEX IF EXISTS api_keys_prefix_unique;
+DELETE FROM schema_migrations WHERE version = 9;
+INSERT INTO api_keys(id, hash, prefix, user, device, application, label, created_at)
+VALUES
+  ('key-a', ?, 'cdx_original-a', 'u', 'd', 'a', '', '2026-09-17T00:00:00Z'),
+  ('key-b', ?, 'cdx_original-b', 'u', 'd', 'a', '', '2026-09-17T00:00:01Z');`, hashA, hashB); err != nil {
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err = store.Open(dir)
+	if database != nil {
+		_ = database.Close()
+	}
+	if err == nil {
+		t.Fatal("colliding hash-derived display prefixes were accepted")
+	}
+
+	direct, err := sql.Open("sqlite", filepath.Join(dir, "codex-proxy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = direct.Close() })
+	var count int
+	if err := direct.QueryRowContext(context.Background(), `
+SELECT count(*) FROM api_keys
+WHERE (id='key-a' AND prefix='cdx_original-a') OR (id='key-b' AND prefix='cdx_original-b')`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("failed migration did not roll back both original prefixes: count=%d", count)
+	}
+	if err := direct.QueryRowContext(context.Background(), `SELECT count(*) FROM schema_migrations WHERE version=9`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatal("failed key-prefix migration was recorded as applied")
 	}
 }
 
@@ -433,6 +558,15 @@ func assertPathMode(t *testing.T, path string, fileType os.FileMode, permissions
 	}
 }
 
+func mustDecodeHex(t *testing.T, value string) []byte {
+	t.Helper()
+	decoded, err := hex.DecodeString(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decoded
+}
+
 func tableExists(t *testing.T, database *store.Store, name string) bool {
 	t.Helper()
 	var count int
@@ -507,6 +641,18 @@ func seedLegacyRequestLogDatabase(t *testing.T, dir, subscription string) {
 	statements := []string{
 		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 		`INSERT INTO schema_migrations(version, name) VALUES (1, 'foundation'), (2, 'encrypted_credentials'), (3, 'subscription_model_catalog')`,
+		`CREATE TABLE api_keys (
+    id TEXT PRIMARY KEY,
+    hash BLOB NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    user TEXT NOT NULL,
+    device TEXT NOT NULL,
+    application TEXT NOT NULL,
+    label TEXT NOT NULL,
+    pin_subscription TEXT NULL CHECK (pin_subscription IS NULL OR pin_subscription IN ('pro', 'enterprise')),
+    created_at TEXT NOT NULL,
+    revoked_at TEXT NULL
+)`,
 		`CREATE TABLE request_log (
     request_id TEXT PRIMARY KEY,
     ts TEXT NOT NULL,

@@ -3,8 +3,12 @@ package meter
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"math"
+	"net/url"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -16,6 +20,7 @@ import (
 	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/store"
+	"modernc.org/sqlite"
 )
 
 func openMeterStore(t *testing.T) *store.Store {
@@ -479,6 +484,130 @@ func TestPruneUsesInjectedClockAndTouchesOnlyMeterTables(t *testing.T) {
 	}
 }
 
+func TestPruneScansAndDeletesExpiredRowsInBoundedOrderedBatches(t *testing.T) {
+	var mu sync.Mutex
+	var requestLogScans []string
+	database := openObservedMeterStore(t, func(query string) {
+		if strings.Contains(query, "SELECT request_id, ts FROM request_log") {
+			mu.Lock()
+			requestLogScans = append(requestLogScans, strings.Join(strings.Fields(query), " "))
+			mu.Unlock()
+		}
+	})
+	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+	recorder := NewRecorder(database, RecorderOptions{Now: func() time.Time { return now }})
+	const expiredRows = 257
+	for index := range expiredRows {
+		insertObservedDatedLog(t, database, fmt.Sprintf("expired-%04d", expiredRows-index), now.Add(-2*time.Hour))
+	}
+	insertObservedDatedLog(t, database, "live-middle", now.Add(-time.Minute))
+
+	result, err := recorder.Prune(context.Background(), Retention{RequestLog: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequestLogs != expiredRows {
+		t.Fatalf("deleted request logs = %d, want %d", result.RequestLogs, expiredRows)
+	}
+	assertRequestIDs(t, database, "request_log", []string{"live-middle"})
+	mu.Lock()
+	scans := append([]string(nil), requestLogScans...)
+	mu.Unlock()
+	if len(scans) < 2 {
+		t.Fatalf("request_log scans = %d, want multiple bounded batches", len(scans))
+	}
+	if scans[0] != "SELECT request_id, ts FROM request_log ORDER BY request_id LIMIT ?" ||
+		scans[1] != "SELECT request_id, ts FROM request_log WHERE request_id > ? ORDER BY request_id LIMIT ?" {
+		t.Fatalf("request_log batch queries are not deterministic keyset scans: %q", scans[:2])
+	}
+}
+
+func TestPruneCancellationBetweenBatchesRollsBackAllDeletes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	requestLogScans := 0
+	database := openObservedMeterStore(t, func(query string) {
+		if !strings.Contains(query, "SELECT request_id, ts FROM request_log") {
+			return
+		}
+		mu.Lock()
+		requestLogScans++
+		if requestLogScans == 2 {
+			cancel()
+		}
+		mu.Unlock()
+	})
+	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+	recorder := NewRecorder(database, RecorderOptions{Now: func() time.Time { return now }})
+	const expiredRows = 257
+	for index := range expiredRows {
+		insertObservedDatedLog(t, database, fmt.Sprintf("expired-%04d", index), now.Add(-2*time.Hour))
+	}
+
+	result, err := recorder.Prune(ctx, Retention{RequestLog: time.Hour})
+	if !errors.Is(err, ErrPruneUnavailable) {
+		t.Fatalf("canceled prune error = %v, want ErrPruneUnavailable", err)
+	}
+	if result != (PruneResult{}) {
+		t.Fatalf("canceled prune result = %#v, want zero result", result)
+	}
+	var remaining int
+	if err := database.QueryRowContext(context.Background(), `SELECT count(*) FROM request_log`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != expiredRows {
+		t.Fatalf("canceled transaction retained %d rows, want %d", remaining, expiredRows)
+	}
+}
+
+func TestPruneReservesWriteBeforeReadingWALSnapshot(t *testing.T) {
+	var writer *sql.DB
+	var writerErr error
+	var writerAttempted bool
+	database, path := openObservedMeterStoreAfterFirstRow(t, nil, func(query string) {
+		if !strings.Contains(query, "SELECT request_id, ts FROM request_log") {
+			return
+		}
+		writerAttempted = true
+		_, writerErr = writer.ExecContext(context.Background(), `
+INSERT INTO request_log(request_id, ts) VALUES ('concurrent-live', '2026-09-17T12:00:00Z')`)
+	})
+	writerDSN := (&url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=journal_mode%28WAL%29&_pragma=busy_timeout%280%29",
+	}).String()
+	var err error
+	writer, err = sql.Open("sqlite", writerDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+
+	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+	insertObservedDatedLog(t, database, "expired", now.Add(-2*time.Hour))
+	result, err := NewRecorder(database, RecorderOptions{Now: func() time.Time { return now }}).
+		Prune(context.Background(), Retention{RequestLog: time.Hour})
+	if err != nil {
+		t.Fatalf("prune lost its write upgrade to a concurrent WAL writer: %v", err)
+	}
+	if !writerAttempted {
+		t.Fatal("concurrent writer was not attempted after the retention read snapshot")
+	}
+	if writerErr == nil {
+		t.Fatal("concurrent writer committed after the prune read snapshot instead of observing its write reservation")
+	}
+	if result.RequestLogs != 1 {
+		t.Fatalf("deleted request logs = %d, want 1", result.RequestLogs)
+	}
+	assertRequestIDs(t, database, "request_log", nil)
+	if _, err := writer.ExecContext(context.Background(), `
+INSERT INTO request_log(request_id, ts) VALUES ('post-prune-live', '2026-09-17T12:00:00Z')`); err != nil {
+		t.Fatalf("write reservation was not released after prune commit: %v", err)
+	}
+}
+
 func TestMeterSchemaAndPublicRowsHaveNoSecretOrRawBodySurface(t *testing.T) {
 	database := openMeterStore(t)
 	rows, err := database.QueryContext(context.Background(), "PRAGMA table_info(request_log)")
@@ -529,6 +658,105 @@ func normalizeIdentifier(value string) string {
 		}
 		return -1
 	}, value)
+}
+
+type observingConnector struct {
+	driver.Connector
+	observe       func(string)
+	afterFirstRow func(string)
+	once          *sync.Once
+}
+
+func (c observingConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	connection, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &observingConn{Conn: connection, observe: c.observe, afterFirstRow: c.afterFirstRow, once: c.once}, nil
+}
+
+type observingConn struct {
+	driver.Conn
+	observe       func(string)
+	afterFirstRow func(string)
+	once          *sync.Once
+}
+
+func (c *observingConn) QueryContext(ctx context.Context, query string, arguments []driver.NamedValue) (driver.Rows, error) {
+	if c.observe != nil {
+		c.observe(query)
+	}
+	querier, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	rows, err := querier.QueryContext(ctx, query, arguments)
+	if err != nil || c.afterFirstRow == nil {
+		return rows, err
+	}
+	return &observingRows{Rows: rows, query: query, afterFirstRow: c.afterFirstRow, once: c.once}, nil
+}
+
+func (c *observingConn) ExecContext(ctx context.Context, query string, arguments []driver.NamedValue) (driver.Result, error) {
+	execer, ok := c.Conn.(driver.ExecerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	return execer.ExecContext(ctx, query, arguments)
+}
+
+func openObservedMeterStore(t *testing.T, observe func(string)) *store.Store {
+	t.Helper()
+	database, _ := openObservedMeterStoreAfterFirstRow(t, observe, nil)
+	return database
+}
+
+type observingRows struct {
+	driver.Rows
+	query         string
+	afterFirstRow func(string)
+	once          *sync.Once
+}
+
+func (r *observingRows) Next(values []driver.Value) error {
+	err := r.Rows.Next(values)
+	if err == nil {
+		r.once.Do(func() { r.afterFirstRow(r.query) })
+	}
+	return err
+}
+
+func openObservedMeterStoreAfterFirstRow(t *testing.T, observe, afterFirstRow func(string)) (*store.Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "observed.db")
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=journal_mode%28WAL%29&_pragma=busy_timeout%285000%29",
+	}).String()
+	connector, err := sqlite.NewConnector(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := sql.OpenDB(observingConnector{
+		Connector: connector, observe: observe, afterFirstRow: afterFirstRow, once: &sync.Once{},
+	})
+	database.SetMaxOpenConns(2)
+	t.Cleanup(func() { _ = database.Close() })
+	if _, err := database.ExecContext(context.Background(), `
+CREATE TABLE usage_records (request_id TEXT PRIMARY KEY, ts TEXT NOT NULL);
+CREATE TABLE request_log (request_id TEXT PRIMARY KEY, ts TEXT NOT NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	return &store.Store{DB: database}, path
+}
+
+func insertObservedDatedLog(t *testing.T, database *store.Store, requestID string, timestamp time.Time) {
+	t.Helper()
+	if _, err := database.ExecContext(context.Background(), `
+INSERT INTO request_log(request_id, ts) VALUES (?, ?)`, requestID, timestamp.UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func seedOtherTables(t *testing.T, database *store.Store, now time.Time) {

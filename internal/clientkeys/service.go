@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,7 +88,7 @@ func (s *Service) Issue(ctx context.Context, attributes Attributes) (Issued, err
 	}
 	id := base64.RawURLEncoding.EncodeToString(idBytes)
 	zero(idBytes)
-	prefix := plaintext[:12]
+	prefix := displayPrefix(digest)
 	var pin any
 	if attributes.PinSubscription != "" {
 		pin = attributes.PinSubscription
@@ -101,6 +102,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
 		return Issued{}, errors.New("persist client key")
 	}
 	return Issued{Plaintext: plaintext, ID: id, Prefix: prefix}, nil
+}
+
+func displayPrefix(digest [sha256.Size]byte) string {
+	return "cdx_h_" + hex.EncodeToString(digest[:8])
 }
 
 func (s *Service) List(ctx context.Context) ([]Record, error) {

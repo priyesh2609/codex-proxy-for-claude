@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -44,8 +45,12 @@ func TestIssueStoresOnlyHashAndListsMaskedIdentity(t *testing.T) {
 	if !bytes.Equal(storedHash, digest[:]) || bytes.Contains(storedHash, []byte(issued.Plaintext)) {
 		t.Fatal("database did not store only the full-key SHA-256 digest")
 	}
-	if storedPrefix != issued.Prefix || len(storedPrefix) != 12 || storedPrefix[:4] != "cdx_" {
-		t.Fatal("safe display prefix is incorrect")
+	wantPrefix := "cdx_h_" + hex.EncodeToString(digest[:8])
+	if storedPrefix != wantPrefix || issued.Prefix != wantPrefix {
+		t.Fatalf("hash-derived display prefix = %q/%q, want %q", storedPrefix, issued.Prefix, wantPrefix)
+	}
+	if storedPrefix == issued.Plaintext[:12] || strings.Contains(storedPrefix, issued.Plaintext[4:12]) {
+		t.Fatal("display prefix retained plaintext key material")
 	}
 
 	record, err := service.Lookup(ctx, issued.Plaintext)

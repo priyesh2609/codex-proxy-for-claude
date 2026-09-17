@@ -378,6 +378,8 @@ type PruneResult struct {
 	RequestLogs  int64
 }
 
+const pruneScanBatchSize = 256
+
 // Prune deletes expired rows only from usage_records and request_log. A zero
 // duration disables pruning for that table.
 func (r *Recorder) Prune(ctx context.Context, retention Retention) (PruneResult, error) {
@@ -398,6 +400,9 @@ func (r *Recorder) Prune(ctx context.Context, retention Retention) (PruneResult,
 		return PruneResult{}, ErrPruneUnavailable
 	}
 	defer tx.Rollback()
+	if err := reservePruneWrite(ctx, tx, retention); err != nil {
+		return PruneResult{}, ErrPruneUnavailable
+	}
 	result := PruneResult{}
 	now := r.now().UTC()
 	if retention.Usage > 0 {
@@ -418,57 +423,93 @@ func (r *Recorder) Prune(ctx context.Context, retention Retention) (PruneResult,
 	return result, nil
 }
 
+func reservePruneWrite(ctx context.Context, tx *sql.Tx, retention Retention) error {
+	query := "DELETE FROM request_log WHERE 0"
+	if retention.Usage > 0 {
+		query = "DELETE FROM usage_records WHERE 0"
+	}
+	_, err := tx.ExecContext(ctx, query)
+	return err
+}
+
 func pruneBefore(ctx context.Context, tx *sql.Tx, table string, cutoff time.Time) (int64, error) {
-	var selectQuery, deleteQuery string
+	var firstQuery, nextQuery, deleteQuery string
 	switch table {
 	case "usage_records":
-		selectQuery = "SELECT request_id, ts FROM usage_records"
+		firstQuery = "SELECT request_id, ts FROM usage_records ORDER BY request_id LIMIT ?"
+		nextQuery = "SELECT request_id, ts FROM usage_records WHERE request_id > ? ORDER BY request_id LIMIT ?"
 		deleteQuery = "DELETE FROM usage_records WHERE request_id = ?"
 	case "request_log":
-		selectQuery = "SELECT request_id, ts FROM request_log"
+		firstQuery = "SELECT request_id, ts FROM request_log ORDER BY request_id LIMIT ?"
+		nextQuery = "SELECT request_id, ts FROM request_log WHERE request_id > ? ORDER BY request_id LIMIT ?"
 		deleteQuery = "DELETE FROM request_log WHERE request_id = ?"
 	default:
 		return 0, errors.New("unsupported retention table")
 	}
-	rows, err := tx.QueryContext(ctx, selectQuery)
-	if err != nil {
-		return 0, err
-	}
-	var expired []string
-	for rows.Next() {
-		var requestID, timestampText string
-		if err := rows.Scan(&requestID, &timestampText); err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		timestamp, err := time.Parse(time.RFC3339Nano, timestampText)
-		if err != nil {
-			_ = rows.Close()
-			return 0, err
-		}
-		if timestamp.Before(cutoff) {
-			expired = append(expired, requestID)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return 0, err
-	}
-	if err := rows.Close(); err != nil {
-		return 0, err
-	}
-
 	var deleted int64
-	for _, requestID := range expired {
-		result, err := tx.ExecContext(ctx, deleteQuery, requestID)
+	var cursor string
+	haveCursor := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		query := firstQuery
+		arguments := []any{pruneScanBatchSize}
+		if haveCursor {
+			query = nextQuery
+			arguments = []any{cursor, pruneScanBatchSize}
+		}
+		rows, err := tx.QueryContext(ctx, query, arguments...)
 		if err != nil {
 			return 0, err
 		}
-		count, err := result.RowsAffected()
-		if err != nil || count < 0 || deleted > math.MaxInt64-count {
-			return 0, errors.New("invalid retention delete count")
+		expired := make([]string, 0, pruneScanBatchSize)
+		scanned := 0
+		for rows.Next() {
+			var requestID, timestampText string
+			if err := rows.Scan(&requestID, &timestampText); err != nil {
+				_ = rows.Close()
+				return 0, err
+			}
+			timestamp, err := time.Parse(time.RFC3339Nano, timestampText)
+			if err != nil {
+				_ = rows.Close()
+				return 0, err
+			}
+			cursor = requestID
+			scanned++
+			if timestamp.Before(cutoff) {
+				expired = append(expired, requestID)
+			}
 		}
-		deleted += count
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if err := rows.Close(); err != nil {
+			return 0, err
+		}
+		if scanned == 0 {
+			return deleted, nil
+		}
+
+		for _, requestID := range expired {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			result, err := tx.ExecContext(ctx, deleteQuery, requestID)
+			if err != nil {
+				return 0, err
+			}
+			count, err := result.RowsAffected()
+			if err != nil || count < 0 || deleted > math.MaxInt64-count {
+				return 0, errors.New("invalid retention delete count")
+			}
+			deleted += count
+		}
+		if scanned < pruneScanBatchSize {
+			return deleted, nil
+		}
+		haveCursor = true
 	}
-	return deleted, nil
 }
