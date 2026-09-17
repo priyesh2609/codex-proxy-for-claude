@@ -26,9 +26,19 @@ type keyLookup interface {
 
 type clientKeyContextKey struct{}
 
+type requestIDContextKey struct{}
+
 func ClientKeyFromContext(ctx context.Context) (*clientkeys.Record, bool) {
 	record, ok := ctx.Value(clientKeyContextKey{}).(*clientkeys.Record)
 	return record, ok
+}
+
+func RequestIDFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	requestID, ok := ctx.Value(requestIDContextKey{}).(string)
+	return requestID, ok && requestID != ""
 }
 
 func NewHandlerWithKeys(statuses *health.Registry, maxRequestBody int64, keys keyLookup) http.Handler {
@@ -137,12 +147,11 @@ func WithBodyLimit(limit int64, next http.Handler) http.Handler {
 
 func withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestID := r.Header.Get(requestIDHeader)
-		if requestID == "" {
-			requestID = newULID()
-		}
+		requestID := newULID()
+		r.Header.Set(requestIDHeader, requestID)
 		w.Header().Set(requestIDHeader, requestID)
-		next.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), requestIDContextKey{}, requestID)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

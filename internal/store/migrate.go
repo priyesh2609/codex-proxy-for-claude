@@ -122,6 +122,54 @@ CREATE INDEX subscription_model_catalog_fetched_at
     ON subscription_model_catalog(subscription, fetched_at);
 `,
 	},
+	{
+		version: 4,
+		name:    "request_log_optional_identity",
+		sql: `
+CREATE TABLE request_log_v4 (
+    request_id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    user TEXT NULL,
+    device TEXT NULL,
+    application TEXT NULL,
+    surface TEXT NOT NULL,
+    subscription TEXT NULL CHECK (subscription IS NULL OR subscription IN ('pro', 'enterprise')),
+    session_id TEXT NULL,
+    prompt_cache_key TEXT NULL,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    affinity_target TEXT NULL,
+    origin TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    error_type TEXT NULL,
+    incoming_endpoint TEXT NOT NULL,
+    upstream_endpoint TEXT NULL,
+    CHECK (
+        (user IS NULL AND device IS NULL AND application IS NULL AND subscription IS NULL)
+        OR
+        (user IS NOT NULL AND length(trim(user)) > 0
+         AND device IS NOT NULL AND length(trim(device)) > 0
+         AND application IS NOT NULL AND length(trim(application)) > 0
+         AND subscription IS NOT NULL)
+    )
+);
+
+INSERT INTO request_log_v4(
+    request_id, ts, user, device, application, surface, subscription,
+    session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
+    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
+)
+SELECT
+    request_id, ts, user, device, application, surface, subscription,
+    session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
+    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
+FROM request_log;
+
+DROP TABLE request_log;
+ALTER TABLE request_log_v4 RENAME TO request_log;
+CREATE INDEX request_log_ts ON request_log(ts);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

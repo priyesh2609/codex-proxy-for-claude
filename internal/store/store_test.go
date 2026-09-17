@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +36,101 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 		if logColumns[forbidden] {
 			t.Errorf("request_log contains forbidden column %q", forbidden)
 		}
+	}
+}
+
+func TestOpenMigratesLegacyRequestLogToNullableIdentityAndPreservesRowsAndIndex(t *testing.T) {
+	dir := t.TempDir()
+	seedLegacyRequestLogDatabase(t, dir, "pro")
+	database, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	var user, device, application, subscription, sessionID, promptCacheKey, affinityTarget, errorType, upstreamEndpoint string
+	var cacheRead, cacheWrite, status int64
+	if err := database.QueryRowContext(context.Background(), `
+SELECT user, device, application, subscription, session_id, prompt_cache_key,
+       cache_read_tokens, cache_write_tokens, affinity_target, status, error_type, upstream_endpoint
+FROM request_log WHERE request_id = 'legacy-request'`).Scan(
+		&user, &device, &application, &subscription, &sessionID, &promptCacheKey,
+		&cacheRead, &cacheWrite, &affinityTarget, &status, &errorType, &upstreamEndpoint,
+	); err != nil {
+		t.Fatalf("read preserved request_log row: %v", err)
+	}
+	if user != "legacy-user" || device != "legacy-device" || application != "legacy-app" || subscription != "pro" ||
+		sessionID != "legacy-session" || promptCacheKey != "legacy-cache" || cacheRead != 4 || cacheWrite != 2 ||
+		affinityTarget != "pro:gpt-5.5" || status != 200 || errorType != "legacy-error" || upstreamEndpoint != "/legacy-upstream" {
+		t.Fatalf("legacy request_log row changed during migration: user=%q device=%q application=%q subscription=%q session=%q cache=%q read=%d write=%d affinity=%q status=%d error=%q upstream=%q",
+			user, device, application, subscription, sessionID, promptCacheKey, cacheRead, cacheWrite, affinityTarget, status, errorType, upstreamEndpoint)
+	}
+
+	for _, column := range []string{"user", "device", "application", "subscription"} {
+		if columnNotNull(t, database, "request_log", column) {
+			t.Errorf("request_log.%s remained NOT NULL", column)
+		}
+	}
+	var indexCount, migrationCount int
+	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='request_log_ts'").Scan(&indexCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM schema_migrations WHERE version=4").Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if indexCount != 1 || migrationCount != 1 {
+		t.Fatalf("post-migration index/ledger counts = %d/%d, want 1/1", indexCount, migrationCount)
+	}
+
+	if _, err := database.ExecContext(context.Background(), `
+INSERT INTO request_log(request_id, ts, surface, origin, status, incoming_endpoint)
+VALUES ('pre-auth', '2026-09-17T00:00:00Z', 'anthropic', 'gateway', 401, '/anthropic/v1/messages')`); err != nil {
+		t.Fatalf("all-null pre-auth identity rejected: %v", err)
+	}
+	if _, err := database.ExecContext(context.Background(), `
+INSERT INTO request_log(request_id, ts, user, surface, origin, status, incoming_endpoint)
+VALUES ('partial-identity', '2026-09-17T00:00:00Z', 'u', 'anthropic', 'gateway', 401, '/anthropic/v1/messages')`); err == nil {
+		t.Fatal("partial request identity bypassed request_log constraint")
+	}
+	if _, err := database.ExecContext(context.Background(), `
+INSERT INTO request_log(request_id, ts, user, device, application, subscription, surface, origin, status, incoming_endpoint)
+VALUES ('invalid-subscription', '2026-09-17T00:00:00Z', 'u', 'd', 'a', 'other', 'anthropic', 'gateway', 200, '/anthropic/v1/messages')`); err == nil {
+		t.Fatal("invalid request subscription bypassed request_log constraint")
+	}
+}
+
+func TestRequestLogRebuildRollsBackAtomicallyWhenLegacyDataViolatesNewConstraint(t *testing.T) {
+	dir := t.TempDir()
+	seedLegacyRequestLogDatabase(t, dir, "other")
+	database, err := store.Open(dir)
+	if database != nil {
+		_ = database.Close()
+	}
+	if err == nil {
+		t.Fatal("migration accepted an invalid legacy subscription")
+	}
+
+	direct, err := sql.Open("sqlite", filepath.Join(dir, "codex-proxy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = direct.Close() })
+	var subscription string
+	if err := direct.QueryRowContext(context.Background(), "SELECT subscription FROM request_log WHERE request_id='legacy-request'").Scan(&subscription); err != nil {
+		t.Fatalf("legacy table/row did not survive failed migration: %v", err)
+	}
+	if subscription != "other" {
+		t.Fatalf("legacy subscription after rollback = %q, want other", subscription)
+	}
+	var indexCount, migrationCount int
+	if err := direct.QueryRowContext(context.Background(), "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='request_log_ts'").Scan(&indexCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := direct.QueryRowContext(context.Background(), "SELECT count(*) FROM schema_migrations WHERE version=4").Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if indexCount != 1 || migrationCount != 0 {
+		t.Fatalf("failed migration index/ledger counts = %d/%d, want 1/0", indexCount, migrationCount)
 	}
 }
 
@@ -367,4 +463,91 @@ func tableColumns(t *testing.T, database *store.Store, table string) map[string]
 		t.Fatal(err)
 	}
 	return columns
+}
+
+func columnNotNull(t *testing.T, database *store.Store, table, wantColumn string) bool {
+	t.Helper()
+	rows, err := database.QueryContext(context.Background(), "PRAGMA table_info("+table+")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			t.Fatal(err)
+		}
+		if name == wantColumn {
+			return notNull == 1
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Fatalf("column %s.%s not found", table, wantColumn)
+	return false
+}
+
+func seedLegacyRequestLogDatabase(t *testing.T, dir, subscription string) {
+	t.Helper()
+	path := filepath.Join(dir, "codex-proxy.db")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`INSERT INTO schema_migrations(version, name) VALUES (1, 'foundation'), (2, 'encrypted_credentials'), (3, 'subscription_model_catalog')`,
+		`CREATE TABLE request_log (
+    request_id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    user TEXT NOT NULL,
+    device TEXT NOT NULL,
+    application TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    subscription TEXT NOT NULL,
+    session_id TEXT NULL,
+    prompt_cache_key TEXT NULL,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    affinity_target TEXT NULL,
+    origin TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    error_type TEXT NULL,
+    incoming_endpoint TEXT NOT NULL,
+    upstream_endpoint TEXT NULL
+)`,
+		`CREATE INDEX request_log_ts ON request_log(ts)`,
+	}
+	for _, statement := range statements {
+		if _, err := database.ExecContext(context.Background(), statement); err != nil {
+			_ = database.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.ExecContext(context.Background(), `
+INSERT INTO request_log(
+    request_id, ts, user, device, application, surface, subscription,
+    session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
+    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
+) VALUES (
+    'legacy-request', '2026-09-16T00:00:00Z', 'legacy-user', 'legacy-device', 'legacy-app', 'anthropic', ?,
+    'legacy-session', 'legacy-cache', 4, 2,
+    'pro:gpt-5.5', 'provider', 200, 'legacy-error', '/legacy-incoming', '/legacy-upstream'
+)`, subscription); err != nil {
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

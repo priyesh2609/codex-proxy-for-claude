@@ -7,11 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/clientkeys"
+	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
+	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/store"
 )
 
@@ -177,22 +181,64 @@ func TestProvidersAuthReturnsBothSubscriptions(t *testing.T) {
 	}
 }
 
-func TestRequestIDPreservesIncomingAndGeneratesMissing(t *testing.T) {
+func TestRequestIDIgnoresCallerAndGeneratesFreshServerULIDs(t *testing.T) {
 	handler := httpserver.NewHandler(health.NewRegistry(), 1024)
 
-	incoming := httptest.NewRequest(http.MethodGet, "/health", nil)
-	incoming.Header.Set("X-Request-ID", "caller-request")
-	incomingResponse := httptest.NewRecorder()
-	handler.ServeHTTP(incomingResponse, incoming)
-	if got := incomingResponse.Header().Get("X-Request-ID"); got != "caller-request" {
-		t.Fatalf("incoming request id = %q", got)
+	first := requestIDResponse(t, handler, "caller-request")
+	second := requestIDResponse(t, handler, "caller-request")
+	if first == "caller-request" || second == "caller-request" {
+		t.Fatalf("caller request ID was trusted: first=%q second=%q", first, second)
 	}
+	if first == second {
+		t.Fatalf("two requests received the same server request ID %q", first)
+	}
+}
 
-	generatedResponse := httptest.NewRecorder()
-	handler.ServeHTTP(generatedResponse, httptest.NewRequest(http.MethodGet, "/health", nil))
-	if got := generatedResponse.Header().Get("X-Request-ID"); len(got) != 26 {
-		t.Fatalf("generated request id = %q, want 26-character ULID", got)
+func TestRepeatedCallerRequestIDCanPersistTwoDistinctServerOutcomes(t *testing.T) {
+	handler := httpserver.NewHandler(health.NewRegistry(), 1024)
+	first := requestIDResponse(t, handler, "replayed-caller-id")
+	second := requestIDResponse(t, handler, "replayed-caller-id")
+	database, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = database.Close() })
+	recorder := meter.NewRecorder(database, meter.RecorderOptions{})
+	rows := []meter.UsageRow{
+		{RequestID: first, User: "u", Device: "d", Application: "a", Surface: meter.SurfaceAnthropic, Subscription: credentials.Pro, RequestedModel: "gpt", ActualModel: "first-model", ProviderUsage: canonical.ProviderUsage{InputTokens: 1}, Status: 200},
+		{RequestID: second, User: "u", Device: "d", Application: "a", Surface: meter.SurfaceAnthropic, Subscription: credentials.Pro, RequestedModel: "gpt", ActualModel: "second-model", ProviderUsage: canonical.ProviderUsage{InputTokens: 2}, Status: 400},
+	}
+	for _, row := range rows {
+		if !recorder.RecordUsage(context.Background(), row) {
+			t.Fatalf("persist server request ID %q", row.RequestID)
+		}
+	}
+	var count, distinctOutcomes int
+	if err := database.QueryRowContext(context.Background(), `
+SELECT count(*), count(DISTINCT actual_model || ':' || status) FROM usage_records`).Scan(&count, &distinctOutcomes); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 || distinctOutcomes != 2 {
+		t.Fatalf("persisted outcomes = rows:%d distinct:%d, want 2/2", count, distinctOutcomes)
+	}
+}
+
+func requestIDResponse(t *testing.T, handler http.Handler, callerID string) string {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/health", nil)
+	request.Header.Set("X-Request-ID", callerID)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	requestID := response.Header().Get("X-Request-ID")
+	if len(requestID) != 26 {
+		t.Fatalf("generated request ID = %q, want 26-character ULID", requestID)
+	}
+	for index, character := range requestID {
+		if !strings.ContainsRune("0123456789ABCDEFGHJKMNPQRSTVWXYZ", character) || (index == 0 && character > '7') {
+			t.Fatalf("generated request ID = %q, want canonical ULID", requestID)
+		}
+	}
+	return requestID
 }
 
 func TestBodyLimitRejectsOversizedRequestBeforeHandler(t *testing.T) {

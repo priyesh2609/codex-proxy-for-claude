@@ -57,11 +57,11 @@ type UsageRow struct {
 // values, credentials, or encrypted reasoning fields.
 type RequestLogRow struct {
 	RequestID        string
-	User             string
-	Device           string
-	Application      string
+	User             *string
+	Device           *string
+	Application      *string
 	Surface          Surface
-	Subscription     credentials.Subscription
+	Subscription     *credentials.Subscription
 	SessionID        *string
 	PromptCacheKey   *string
 	CacheReadTokens  int64
@@ -94,9 +94,8 @@ func NewRecorder(database *store.Store, options RecorderOptions) *Recorder {
 	return &Recorder{database: database, now: now, warn: options.Warn}
 }
 
-// RecordUsage completes its INSERT before returning. Duplicate request IDs are
-// successful no-ops so retries are idempotent. Failures are reduced to a
-// static warning and never expose row values or database error text.
+// RecordUsage completes its INSERT before returning. Duplicate request IDs do
+// not create another row, but are reported as a static sanitized warning.
 func (r *Recorder) RecordUsage(ctx context.Context, row UsageRow) bool {
 	if r == nil || r.database == nil || !validUsageRow(row) {
 		return r.recordFailure(WarningUsageRecord)
@@ -104,7 +103,7 @@ func (r *Recorder) RecordUsage(ctx context.Context, row UsageRow) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, err := r.database.ExecContext(ctx, `
+	result, err := r.database.ExecContext(ctx, `
 INSERT INTO usage_records(
     request_id, ts, user, device, application, surface, subscription,
     requested_model, actual_model, input_tokens, output_tokens,
@@ -120,11 +119,15 @@ ON CONFLICT(request_id) DO NOTHING`,
 	if err != nil {
 		return r.recordFailure(WarningUsageRecord)
 	}
+	inserted, err := result.RowsAffected()
+	if err != nil || inserted != 1 {
+		return r.recordFailure(WarningUsageRecord)
+	}
 	return true
 }
 
-// RecordRequestLog completes its INSERT before returning and is idempotent by
-// request ID. Its input type cannot carry raw request/response or secret data.
+// RecordRequestLog completes its INSERT before returning. Duplicate request
+// IDs remain no-ops but are surfaced through the safe warning callback.
 func (r *Recorder) RecordRequestLog(ctx context.Context, row RequestLogRow) bool {
 	if r == nil || r.database == nil || !validRequestLogRow(row) {
 		return r.recordFailure(WarningRequestLog)
@@ -132,20 +135,24 @@ func (r *Recorder) RecordRequestLog(ctx context.Context, row RequestLogRow) bool
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, err := r.database.ExecContext(ctx, `
+	result, err := r.database.ExecContext(ctx, `
 INSERT INTO request_log(
     request_id, ts, user, device, application, surface, subscription,
     session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
     affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(request_id) DO NOTHING`,
-		row.RequestID, r.now().UTC().Format(time.RFC3339Nano), row.User, row.Device,
-		row.Application, row.Surface, row.Subscription, nullableString(row.SessionID),
+		row.RequestID, r.now().UTC().Format(time.RFC3339Nano), nullableString(row.User), nullableString(row.Device),
+		nullableString(row.Application), row.Surface, nullableSubscription(row.Subscription), nullableString(row.SessionID),
 		nullableString(row.PromptCacheKey), row.CacheReadTokens, row.CacheWriteTokens,
 		nullableString(row.AffinityTarget), row.Origin, row.Status, nullableString(row.ErrorType),
 		row.IncomingEndpoint, nullableString(row.UpstreamEndpoint),
 	)
 	if err != nil {
+		return r.recordFailure(WarningRequestLog)
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil || inserted != 1 {
 		return r.recordFailure(WarningRequestLog)
 	}
 	return true
@@ -172,8 +179,12 @@ func validUsageRow(row UsageRow) bool {
 }
 
 func validRequestLogRow(row RequestLogRow) bool {
-	return requiredStrings(row.RequestID, row.User, row.Device, row.Application, row.IncomingEndpoint) &&
-		row.Surface == SurfaceAnthropic && validSubscription(row.Subscription) && validOrigin(row.Origin) &&
+	identityAbsent := row.User == nil && row.Device == nil && row.Application == nil && row.Subscription == nil
+	identityPresent := row.User != nil && row.Device != nil && row.Application != nil && row.Subscription != nil
+	identityValid := identityAbsent || (identityPresent &&
+		requiredStrings(*row.User, *row.Device, *row.Application) && validSubscription(*row.Subscription))
+	return requiredStrings(row.RequestID, row.IncomingEndpoint) && identityValid &&
+		row.Surface == SurfaceAnthropic && validOrigin(row.Origin) &&
 		validStatus(row.Status) && row.CacheReadTokens >= 0 && row.CacheWriteTokens >= 0
 }
 
@@ -212,6 +223,13 @@ func nullableInt64(value *int64) any {
 	return *value
 }
 
+func nullableSubscription(value *credentials.Subscription) any {
+	if value == nil {
+		return nil
+	}
+	return string(*value)
+}
+
 type UsageSummary struct {
 	Subscription     credentials.Subscription
 	ActualModel      string
@@ -224,8 +242,8 @@ type UsageSummary struct {
 	CacheHitRatio    float64
 }
 
-// UsageSummary groups by subscription and actual model. Pro groups sort before
-// Enterprise groups, and models sort lexically within each subscription.
+// UsageSummary groups counts by subscription and actual model. The cache-hit
+// ratio is the higher-authority subscription aggregate repeated on each model.
 func (r *Recorder) UsageSummary(ctx context.Context) ([]UsageSummary, error) {
 	if r == nil || r.database == nil {
 		return nil, ErrUsageSummaryUnavailable
@@ -244,6 +262,11 @@ ORDER BY CASE subscription WHEN 'pro' THEN 0 WHEN 'enterprise' THEN 1 ELSE 2 END
 	}
 	defer rows.Close()
 
+	type subscriptionUsage struct {
+		input     int64
+		cacheRead int64
+	}
+	subscriptionTotals := make(map[credentials.Subscription]*subscriptionUsage, 2)
 	summaries := make([]UsageSummary, 0)
 	for rows.Next() {
 		var subscriptionString, actualModel string
@@ -259,6 +282,14 @@ ORDER BY CASE subscription WHEN 'pro' THEN 0 WHEN 'enterprise' THEN 1 ELSE 2 END
 		if len(summaries) == 0 || summaries[len(summaries)-1].Subscription != subscription || summaries[len(summaries)-1].ActualModel != actualModel {
 			summaries = append(summaries, UsageSummary{Subscription: subscription, ActualModel: actualModel})
 		}
+		totals := subscriptionTotals[subscription]
+		if totals == nil {
+			totals = &subscriptionUsage{}
+			subscriptionTotals[subscription] = totals
+		}
+		if !addNonnegative(&totals.input, input) || !addNonnegative(&totals.cacheRead, cacheRead) {
+			return nil, ErrUsageSummaryOverflow
+		}
 		summary := &summaries[len(summaries)-1]
 		if !addNonnegative(&summary.Requests, 1) ||
 			!addNonnegative(&summary.InputTokens, input) ||
@@ -273,8 +304,9 @@ ORDER BY CASE subscription WHEN 'pro' THEN 0 WHEN 'enterprise' THEN 1 ELSE 2 END
 		return nil, ErrUsageSummaryUnavailable
 	}
 	for index := range summaries {
-		if summaries[index].InputTokens != 0 {
-			summaries[index].CacheHitRatio = float64(summaries[index].CacheReadTokens) / float64(summaries[index].InputTokens)
+		totals := subscriptionTotals[summaries[index].Subscription]
+		if totals != nil && totals.input != 0 {
+			summaries[index].CacheHitRatio = float64(totals.cacheRead) / float64(totals.input)
 		}
 	}
 	return summaries, nil

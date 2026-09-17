@@ -2,6 +2,7 @@ package meter
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"reflect"
@@ -46,18 +47,71 @@ func usageRow(requestID string, subscription credentials.Subscription, model str
 }
 
 func requestLogRow(requestID string, subscription credentials.Subscription) RequestLogRow {
+	user, device, application := "user-a", "device-a", "claude-code"
 	return RequestLogRow{
 		RequestID:        requestID,
-		User:             "user-a",
-		Device:           "device-a",
-		Application:      "claude-code",
+		User:             &user,
+		Device:           &device,
+		Application:      &application,
 		Surface:          SurfaceAnthropic,
-		Subscription:     subscription,
+		Subscription:     &subscription,
 		Origin:           OriginProvider,
 		Status:           200,
 		IncomingEndpoint: "/s/pro/anthropic/v1/messages",
 	}
 }
+
+func TestRecorderWritesPreAuthRequestLogWithNullIdentityBeforeReturning(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	row := RequestLogRow{
+		RequestID:        "pre-auth-request",
+		Surface:          SurfaceAnthropic,
+		Origin:           OriginGateway,
+		Status:           401,
+		IncomingEndpoint: "/anthropic/v1/messages",
+	}
+	if !recorder.RecordRequestLog(context.Background(), row) {
+		t.Fatal("pre-auth request log was rejected")
+	}
+	var user, device, application, subscription sql.NullString
+	if err := database.QueryRowContext(context.Background(), `
+SELECT user, device, application, subscription FROM request_log WHERE request_id='pre-auth-request'`).Scan(
+		&user, &device, &application, &subscription,
+	); err != nil {
+		t.Fatalf("SELECT on line after pre-auth insert: %v", err)
+	}
+	if user.Valid || device.Valid || application.Valid || subscription.Valid {
+		t.Fatalf("pre-auth identity was not NULL: user=%#v device=%#v application=%#v subscription=%#v", user, device, application, subscription)
+	}
+}
+
+func TestRecorderRejectsPartialEmptyAndInvalidRequestLogIdentity(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	user, device, application := "u", "d", "a"
+	blank := " "
+	invalidSubscription := credentials.Subscription("other")
+	cases := []RequestLogRow{
+		{RequestID: "partial", User: &user, Surface: SurfaceAnthropic, Origin: OriginGateway, Status: 401, IncomingEndpoint: "/anthropic/v1/messages"},
+		{RequestID: "blank", User: &blank, Device: &device, Application: &application, Subscription: ptr(credentials.Pro), Surface: SurfaceAnthropic, Origin: OriginGateway, Status: 401, IncomingEndpoint: "/anthropic/v1/messages"},
+		{RequestID: "invalid-sub", User: &user, Device: &device, Application: &application, Subscription: &invalidSubscription, Surface: SurfaceAnthropic, Origin: OriginGateway, Status: 401, IncomingEndpoint: "/anthropic/v1/messages"},
+	}
+	for _, row := range cases {
+		if recorder.RecordRequestLog(context.Background(), row) {
+			t.Errorf("invalid request identity %q was accepted", row.RequestID)
+		}
+	}
+	var count int
+	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM request_log").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("invalid request identity inserted %d rows", count)
+	}
+}
+
+func ptr[T any](value T) *T { return &value }
 
 func TestRecorderWritesUsageAndRequestLogBeforeReturningWithRawAttribution(t *testing.T) {
 	database := openMeterStore(t)
@@ -126,7 +180,8 @@ FROM request_log WHERE request_id = 'req-log'`).Scan(
 func TestRecorderIsStoreScopedAndRequestIDsAreIdempotent(t *testing.T) {
 	first := openMeterStore(t)
 	second := openMeterStore(t)
-	firstRecorder := NewRecorder(first, RecorderOptions{})
+	var duplicateWarnings []string
+	firstRecorder := NewRecorder(first, RecorderOptions{Warn: func(message string) { duplicateWarnings = append(duplicateWarnings, message) }})
 	secondRecorder := NewRecorder(second, RecorderOptions{})
 	initialUsage := usageRow("same-id", credentials.Pro, "gpt-5.5", 10, 1, 4, 0, 0)
 	initialLog := requestLogRow("same-id", credentials.Pro)
@@ -136,8 +191,16 @@ func TestRecorderIsStoreScopedAndRequestIDsAreIdempotent(t *testing.T) {
 	}
 	duplicateUsage := usageRow("same-id", credentials.Enterprise, "different", 999, 999, 999, 999, 999)
 	duplicateLog := requestLogRow("same-id", credentials.Enterprise)
-	if !firstRecorder.RecordUsage(context.Background(), duplicateUsage) || !firstRecorder.RecordRequestLog(context.Background(), duplicateLog) {
-		t.Fatal("idempotent duplicate reported failure")
+	if firstRecorder.RecordUsage(context.Background(), duplicateUsage) || firstRecorder.RecordRequestLog(context.Background(), duplicateLog) {
+		t.Fatal("duplicate request ID was silently reported as a successful insert")
+	}
+	if !reflect.DeepEqual(duplicateWarnings, []string{WarningUsageRecord, WarningRequestLog}) {
+		t.Fatalf("duplicate warnings = %#v, want static safe warnings", duplicateWarnings)
+	}
+	for _, warning := range duplicateWarnings {
+		if strings.Contains(warning, duplicateUsage.RequestID) || strings.Contains(warning, duplicateUsage.ActualModel) {
+			t.Fatalf("duplicate warning %q leaked row values", warning)
+		}
 	}
 
 	for table, database := range map[string]*store.Store{"usage_records": first, "request_log": first} {
@@ -187,7 +250,7 @@ func TestRecorderRejectsInvalidValuesAndPersistsMaxInt64Exactly(t *testing.T) {
 		t.Fatalf("warnings = %#v, want static sanitized warnings", warnings)
 	}
 	for _, warning := range warnings {
-		for _, rowValue := range []string{invalidUsage.RequestID, invalidUsage.ActualModel, invalidLog.RequestID, invalidLog.User} {
+		for _, rowValue := range []string{invalidUsage.RequestID, invalidUsage.ActualModel, invalidLog.RequestID, *invalidLog.User} {
 			if strings.Contains(warning, rowValue) {
 				t.Fatalf("warning %q leaked row value %q", warning, rowValue)
 			}
@@ -208,7 +271,7 @@ FROM usage_records WHERE request_id = 'maximum'`).Scan(&input, &output, &read, &
 		t.Fatalf("maximum values changed: %d %d %d %d %d", input, output, read, write, reasoning)
 	}
 
-	if !recorder.RecordUsage(context.Background(), usageRow("overflow", credentials.Pro, "gpt-max", 1, 0, 0, 0, 0)) {
+	if !recorder.RecordUsage(context.Background(), usageRow("overflow", credentials.Pro, "gpt-other", 1, 0, 0, 0, 0)) {
 		t.Fatal("overflow fixture insert failed")
 	}
 	if _, err := recorder.UsageSummary(context.Background()); !errors.Is(err, ErrUsageSummaryOverflow) {
@@ -296,11 +359,44 @@ func TestUsageSummaryGroupsDeterministicallyBySubscriptionAndActualModel(t *test
 	}
 	want := []UsageSummary{
 		{Subscription: credentials.Pro, ActualModel: "a-model", Requests: 2, InputTokens: 40, OutputTokens: 5, CacheReadTokens: 20, CacheWriteTokens: 5, ReasoningTokens: 3, CacheHitRatio: 0.5},
-		{Subscription: credentials.Pro, ActualModel: "z-model", Requests: 1, InputTokens: 0, OutputTokens: 3, CacheReadTokens: 0, CacheWriteTokens: 1, ReasoningTokens: 1, CacheHitRatio: 0},
+		{Subscription: credentials.Pro, ActualModel: "z-model", Requests: 1, InputTokens: 0, OutputTokens: 3, CacheReadTokens: 0, CacheWriteTokens: 1, ReasoningTokens: 1, CacheHitRatio: 0.5},
 		{Subscription: credentials.Enterprise, ActualModel: "a-model", Requests: 1, InputTokens: 20, OutputTokens: 2, CacheReadTokens: 2, CacheWriteTokens: 0, ReasoningTokens: 0, CacheHitRatio: 0.1},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("UsageSummary = %#v, want %#v", got, want)
+	}
+}
+
+func TestUsageSummaryRepeatsHigherAuthoritySubscriptionHitRatioAcrossModels(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	rows := []UsageRow{
+		usageRow("pro-small", credentials.Pro, "a-model", 10, 1, 10, 0, 0),
+		usageRow("pro-large", credentials.Pro, "b-model", 100, 1, 0, 0, 0),
+		usageRow("enterprise-zero", credentials.Enterprise, "zero-model", 0, 1, 0, 0, 0),
+	}
+	for _, row := range rows {
+		if !recorder.RecordUsage(context.Background(), row) {
+			t.Fatalf("record %q failed", row.RequestID)
+		}
+	}
+
+	got, err := recorder.UsageSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("summary groups = %d, want 3", len(got))
+	}
+	const proRatio = 0.09090909090909091 // 10 cache-read / 110 input across Pro.
+	if got[0].Subscription != credentials.Pro || got[0].ActualModel != "a-model" || got[0].CacheHitRatio != proRatio {
+		t.Fatalf("first Pro model ratio = %#v, want %v", got[0], proRatio)
+	}
+	if got[1].Subscription != credentials.Pro || got[1].ActualModel != "b-model" || got[1].CacheHitRatio != proRatio {
+		t.Fatalf("second Pro model ratio = %#v, want %v", got[1], proRatio)
+	}
+	if got[2].Subscription != credentials.Enterprise || got[2].CacheHitRatio != 0 {
+		t.Fatalf("zero-denominator Enterprise ratio = %#v, want 0", got[2])
 	}
 }
 
