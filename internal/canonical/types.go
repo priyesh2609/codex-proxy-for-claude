@@ -1,0 +1,149 @@
+package canonical
+
+import "encoding/json"
+
+type Effort string
+
+const (
+	EffortNone   Effort = ""
+	EffortLow    Effort = "low"
+	EffortMedium Effort = "medium"
+	EffortHigh   Effort = "high"
+	EffortXHigh  Effort = "xhigh"
+)
+
+type PartKind string
+
+const (
+	PartText       PartKind = "text"
+	PartImage      PartKind = "image"
+	PartToolUse    PartKind = "tool_use"
+	PartToolResult PartKind = "tool_result"
+	PartReasoning  PartKind = "reasoning"
+)
+
+type Image struct {
+	URL       string
+	MediaType string
+	Data      string
+}
+
+type Part struct {
+	Kind       PartKind
+	Text       string
+	Image      Image
+	ToolUseID  string
+	ToolName   string
+	ToolInput  json.RawMessage
+	ToolResult json.RawMessage
+	Signature  string
+}
+
+type Message struct {
+	Role  string
+	Parts []Part
+}
+
+type Tool struct {
+	Name        string
+	Description string
+	InputSchema json.RawMessage
+}
+
+type ToolChoiceKind string
+
+const (
+	ToolChoiceAuto     ToolChoiceKind = "auto"
+	ToolChoiceNone     ToolChoiceKind = "none"
+	ToolChoiceRequired ToolChoiceKind = "required"
+	ToolChoiceNamed    ToolChoiceKind = "named"
+)
+
+type ToolChoice struct {
+	Kind ToolChoiceKind
+	Name string
+}
+
+type Request struct {
+	Model             string
+	Stream            bool
+	System            []string
+	Messages          []Message
+	Tools             []Tool
+	ToolChoice        ToolChoice
+	MaxTokens         *int64
+	MaxOutputTokens   *int64
+	Temperature       *float64
+	TopP              *float64
+	StopSequences     []string
+	Effort            Effort
+	SessionID         string
+	ParallelToolCalls bool
+}
+
+type ModelMetadata struct {
+	MaxInputTokens   int64
+	MaxOutputTokens  int64
+	MaxContextTokens int64
+	ResponsesLite    bool
+}
+
+type PipelineContext struct {
+	Subscription       string
+	KeyID              string
+	DropContinuity     bool
+	PromptCacheKey     string
+	SessionID          string
+	ResolvedModel      string
+	Model              ModelMetadata
+	OneMillionEligible bool
+}
+
+type Usage struct {
+	InputTokens      int64 `json:"input_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_input_tokens,omitempty"`
+	CacheWriteTokens int64 `json:"cache_creation_input_tokens,omitempty"`
+	ReasoningTokens  int64 `json:"-"`
+}
+
+type ProviderUsage struct {
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	ReasoningTokens  int64
+}
+
+type EventKind string
+
+const (
+	EventMessageStart EventKind = "message_start"
+	EventBlockStart   EventKind = "content_block_start"
+	EventBlockDelta   EventKind = "content_block_delta"
+	EventBlockStop    EventKind = "content_block_stop"
+	EventMessageDelta EventKind = "message_delta"
+	EventMessageStop  EventKind = "message_stop"
+)
+
+type Event struct {
+	Kind       EventKind
+	MessageID  string
+	Model      string
+	Index      int
+	BlockType  string
+	Text       string
+	Signature  string
+	ToolUseID  string
+	ToolName   string
+	JSONDelta  string
+	StopReason string
+	Usage      Usage
+	RawUsage   ProviderUsage
+}
+
+type Diagnostics struct {
+	DroppedDocument         bool
+	DroppedRedactedThinking bool
+	DroppedCacheControl     bool
+}

@@ -1,0 +1,263 @@
+package translate_test
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"codex-proxy-for-claude/internal/canonical"
+	"codex-proxy-for-claude/internal/translate"
+)
+
+func parseRequest(t *testing.T, body string, session string) canonical.Request {
+	t.Helper()
+	request, _, err := canonical.ParseAnthropic([]byte(body), session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func newContinuity(t *testing.T) (*translate.SigStore, []byte) {
+	t.Helper()
+	store, err := translate.NewSigStore(time.Minute, translate.SigStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, bytes.Repeat([]byte{7}, 32)
+}
+
+func TestTranslateRequestFrozenShapeAndStablePrefix(t *testing.T) {
+	store, key := newContinuity(t)
+	ctx := canonical.PipelineContext{Subscription: "pro", KeyID: "key-id", SessionID: "session-1", ResolvedModel: "gpt-5.5"}
+	one := parseRequest(t, `{
+  "model":"gpt", "stream":false,
+  "system":[{"type":"text","text":"alpha","cache_control":{"type":"ephemeral"}},{"type":"text","text":"beta"}],
+  "messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}},{"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]}],
+  "tools":[{"name":"tool.one","description":"one","input_schema":{"type":"object"}}],
+  "tool_choice":{"type":"any"}, "output_config":{"effort":"high"},
+  "temperature":0.1, "top_p":0.2, "max_tokens":3, "stop_sequences":["x"],
+  "metadata":{"request":"one"}
+}`, "session-1")
+	two := parseRequest(t, `{
+  "model":"gpt", "stream":true,
+  "system":[{"type":"text","text":"alpha"},{"type":"text","text":"beta"}],
+  "messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]}],
+  "tools":[{"name":"tool.one","description":"one","input_schema":{"type":"object"}}],
+  "tool_choice":{"type":"any"}, "output_config":{"effort":"high"},
+  "diagnostics":{"request":"two"}
+}`, "session-1")
+
+	a, err := translate.ToResponses(one, ctx, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := translate.ToResponses(two, ctx, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PrefixSHA != b.PrefixSHA {
+		t.Fatalf("stripped fields changed prefix: %s != %s", a.PrefixSHA, b.PrefixSHA)
+	}
+	wantOrder := []string{`"model"`, `"stream"`, `"instructions"`, `"input"`, `"tools"`, `"tool_choice"`, `"reasoning"`, `"prompt_cache_key"`, `"parallel_tool_calls"`, `"store"`, `"include"`}
+	last := -1
+	for _, keyName := range wantOrder {
+		index := bytes.Index(a.Body, []byte(keyName))
+		if index <= last {
+			t.Fatalf("field %s out of order in %s", keyName, a.Body)
+		}
+		last = index
+	}
+	text := string(a.Body)
+	for _, forbidden := range []string{"temperature", "top_p", "max_tokens", "stop_sequences", "cache_control", "previous_response_id", "prompt_cache_options", "metadata"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("forbidden field %q in body", forbidden)
+		}
+	}
+	for _, required := range []string{`"model":"gpt-5.5"`, `"stream":true`, `"instructions":"alpha\nbeta"`, `"prompt_cache_key":"session-1"`, `"parallel_tool_calls":true`, `"store":false`, `"include":["reasoning.encrypted_content"]`, `"summary":"auto"`, `"image_url":"https://example.invalid/a.png"`, `data:image/png;base64,YWJj`} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("missing %s in body %s", required, text)
+		}
+	}
+	if a.SessionID != "session-1" || a.ToolNames.Restore("tool_one") != "tool.one" {
+		t.Fatalf("translation metadata mismatch: %#v", a)
+	}
+}
+
+func TestTranslateRequestToolsResultsChoicesAndCollisions(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{
+  "model":"gpt", "messages":[
+    {"role":"assistant","content":[{"type":"text","text":"before"},{"type":"tool_use","id":"call-1","name":"a.b","input":{"z":2,"a":1}},{"type":"tool_use","id":"call-2","name":"a@b","input":{}}]},
+    {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":{"z":2,"a":1}},{"type":"text","text":"after"}]}
+  ],
+  "tools":[{"name":"a.b","input_schema":{"type":"object"}},{"name":"a@b","input_schema":{"type":"object"}}],
+  "tool_choice":{"type":"tool","name":"a@b"}
+}`, "")
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", KeyID: "client", ResolvedModel: "gpt-5.6-luna"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(translated.Body)
+	for _, required := range []string{`"name":"a_b"`, `"name":"a_b_2"`, `"call_id":"call-1"`, `"type":"function_call_output"`, `"output":"{\"a\":1,\"z\":2}"`, `"tool_choice":{"type":"function","name":"a_b_2"}`} {
+		if !strings.Contains(body, required) {
+			t.Fatalf("missing %s in %s", required, body)
+		}
+	}
+	if translated.ToolNames.Restore("a_b") != "a.b" || translated.ToolNames.Restore("a_b_2") != "a@b" {
+		t.Fatalf("reverse names incorrect: %#v", translated.ToolNames)
+	}
+	if translated.SessionID == "" || translated.SessionID != translated.PromptCacheKey {
+		t.Fatalf("fallback cache/session mismatch: %#v", translated)
+	}
+	if strings.Contains(translated.PromptCacheKey, "pro") || strings.Contains(translated.PromptCacheKey, "client") {
+		t.Fatalf("fallback leaked identity: %q", translated.PromptCacheKey)
+	}
+}
+
+func TestTranslateRequestLiteAndToolChoiceVariants(t *testing.T) {
+	store, key := newContinuity(t)
+	for _, test := range []struct {
+		choice string
+		want   string
+	}{
+		{`{"type":"auto"}`, `"tool_choice":"auto"`},
+		{`{"type":"none"}`, `"tool_choice":"none"`},
+		{`{"type":"any"}`, `"tool_choice":"required"`},
+		{`{"type":"future"}`, `"tool_choice":"auto"`},
+	} {
+		request := parseRequest(t, `{"model":"gpt","messages":[],"tool_choice":`+test.choice+`}`, "s")
+		translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s", ResolvedModel: "gpt-5.6-luna", Model: canonical.ModelMetadata{ResponsesLite: true}}, store, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(translated.Body), test.want) || !strings.Contains(string(translated.Body), `"parallel_tool_calls":false`) {
+			t.Fatalf("unexpected body %s", translated.Body)
+		}
+	}
+}
+
+func TestTranslateRequestContinuityIsSubscriptionBoundAndPrefixUsesCiphertextNotHMAC(t *testing.T) {
+	store, key := newContinuity(t)
+	ciphertext := []byte("synthetic-ciphertext")
+	signature, stored := store.Store("pro", ciphertext, key)
+	if !stored {
+		t.Fatal("continuity was not stored")
+	}
+	request := parseRequest(t, `{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":"`+signature+`"}]},{"role":"user","content":"again"}]}`, "s")
+	ctx := canonical.PipelineContext{Subscription: "pro", SessionID: "s", ResolvedModel: "gpt-5.5"}
+	withBlob, err := translate.ToResponses(request, ctx, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(withBlob.Body, ciphertext) || bytes.Contains(withBlob.Body, []byte(signature)) {
+		t.Fatalf("wrong continuity exposure: %s", withBlob.Body)
+	}
+
+	withoutSignature := request
+	withoutSignature.Messages[0].Parts[0].Signature = ""
+	plain, err := translate.ToResponses(withoutSignature, ctx, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withBlob.PrefixSHA == plain.PrefixSHA {
+		t.Fatal("ciphertext did not change model-visible prefix")
+	}
+
+	for _, other := range []canonical.PipelineContext{
+		{Subscription: "enterprise", SessionID: "s", ResolvedModel: "gpt-5.5"},
+		{Subscription: "pro", SessionID: "s", ResolvedModel: "gpt-5.5", DropContinuity: true},
+	} {
+		translated, err := translate.ToResponses(request, other, store, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(translated.Body, ciphertext) || bytes.Contains(translated.Body, []byte(`"type":"reasoning"`)) {
+			t.Fatalf("continuity crossed boundary: %s", translated.Body)
+		}
+	}
+
+	tampered := request
+	tampered.Messages[0].Parts[0].Signature = strings.Repeat("0", 64)
+	translated, err := translate.ToResponses(tampered, ctx, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(translated.Body, ciphertext) {
+		t.Fatal("tampered signature restored continuity")
+	}
+
+	changedEffort := request
+	changedEffort.Effort = canonical.EffortLow
+	changed, err := translate.ToResponses(changedEffort, ctx, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed.PrefixSHA == withBlob.PrefixSHA {
+		t.Fatal("effort did not change prefix")
+	}
+}
+
+func TestMintSignatureFormula(t *testing.T) {
+	key := bytes.Repeat([]byte{4}, 32)
+	ciphertext := []byte("blob")
+	inner := sha256.Sum256(ciphertext)
+	wantPayload := "pro:" + hex.EncodeToString(inner[:])
+	want := translate.HMACSHA256Hex(key, []byte(wantPayload))
+	if got := translate.MintSignature("pro", ciphertext, key); got != want {
+		t.Fatalf("signature=%q, want %q", got, want)
+	}
+}
+
+func TestTranslateRejectsAmbiguousOrUnknownToolReferences(t *testing.T) {
+	store, key := newContinuity(t)
+	for _, body := range []string{
+		`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"x","name":"missing","input":{}}]}],"tools":[]}`,
+		`{"model":"gpt","messages":[],"tools":[{"name":"x","input_schema":{}}],"tool_choice":{"type":"tool","name":"missing"}}`,
+	} {
+		request := parseRequest(t, body, "s")
+		if _, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key); err == nil {
+			t.Fatalf("accepted ambiguous tool reference: %s", body)
+		}
+	}
+}
+
+func TestTranslatedBodyIsValidDeterministicJSON(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{"model":"gpt","messages":[{"role":"user","content":"hello"}]}`, "s")
+	a, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(a.Body) || !bytes.Equal(a.Body, b.Body) {
+		t.Fatalf("non-deterministic body: %s / %s", a.Body, b.Body)
+	}
+}
+
+func TestTranslationFormattingDoesNotExposeContinuity(t *testing.T) {
+	store, key := newContinuity(t)
+	signature, _ := store.Store("pro", []byte("format-secret-ciphertext"), key)
+	request := parseRequest(t, `{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":"`+signature+`"}]}]}`, "s")
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(translated.String(), "format-secret-ciphertext") || strings.Contains(translated.GoString(), "format-secret-ciphertext") {
+		t.Fatal("translation formatting exposed request body")
+	}
+	encoded, err := json.Marshal(translated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "format-secret-ciphertext") || string(encoded) != `"[REDACTED_TRANSLATION]"` {
+		t.Fatalf("translation JSON exposed request body: %s", encoded)
+	}
+}

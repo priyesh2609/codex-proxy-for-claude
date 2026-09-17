@@ -1,0 +1,150 @@
+package translate
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+const SignatureKeyFileName = "signature.key"
+
+type SignatureKeyResult struct {
+	Key     []byte
+	Warning string
+}
+
+func (SignatureKeyResult) String() string   { return "[REDACTED_SIGNATURE_KEY]" }
+func (SignatureKeyResult) GoString() string { return "[REDACTED_SIGNATURE_KEY]" }
+func (SignatureKeyResult) MarshalJSON() ([]byte, error) {
+	return []byte(`"[REDACTED_SIGNATURE_KEY]"`), nil
+}
+
+func LoadSignatureKey(dataDir, encodedEnvironmentKey string) SignatureKeyResult {
+	if err := validateKeyDirectory(dataDir); err != nil {
+		return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
+	}
+	var desired []byte
+	if encodedEnvironmentKey != "" {
+		decoded, err := base64.StdEncoding.DecodeString(encodedEnvironmentKey)
+		if err != nil || len(decoded) < 32 {
+			zero(decoded)
+			return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
+		}
+		desired = decoded
+	}
+	path := filepath.Join(dataDir, SignatureKeyFileName)
+	existing, err := readSignatureKey(path)
+	if err == nil {
+		if len(desired) != 0 && !bytes.Equal(existing, desired) {
+			zero(existing)
+			zero(desired)
+			return SignatureKeyResult{Warning: "thinking continuity key conflicts with existing key"}
+		}
+		zero(desired)
+		return SignatureKeyResult{Key: existing}
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		zero(desired)
+		return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
+	}
+	if len(desired) == 0 {
+		desired = make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, desired); err != nil {
+			zero(desired)
+			return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
+		}
+	}
+	installed, err := installSignatureKey(dataDir, path, desired)
+	zero(desired)
+	if err != nil {
+		return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
+	}
+	return SignatureKeyResult{Key: installed}
+}
+
+func validateKeyDirectory(dataDir string) error {
+	info, err := os.Lstat(dataDir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+		return errors.New("invalid signature key directory")
+	}
+	return nil
+}
+
+func readSignatureKey(path string) ([]byte, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 || before.Mode().Perm() != 0o600 {
+		return nil, errors.New("invalid signature key file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("open signature key")
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || opened.Mode().Perm() != 0o600 || !os.SameFile(before, opened) {
+		return nil, errors.New("signature key changed while opening")
+	}
+	key, err := io.ReadAll(io.LimitReader(file, MaxEncryptedBlobBytes+1))
+	if err != nil {
+		zero(key)
+		return nil, errors.New("read signature key")
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !after.Mode().IsRegular() || after.Mode().Perm() != 0o600 || !os.SameFile(opened, after) || len(key) < 32 || len(key) > MaxEncryptedBlobBytes {
+		zero(key)
+		return nil, errors.New("invalid signature key")
+	}
+	return key, nil
+}
+
+func installSignatureKey(dataDir, path string, key []byte) ([]byte, error) {
+	temporary, err := os.CreateTemp(dataDir, ".signature-key-*")
+	if err != nil {
+		return nil, err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	fail := func(err error) ([]byte, error) {
+		_ = temporary.Close()
+		return nil, err
+	}
+	if err := temporary.Chmod(0o600); err != nil {
+		return fail(err)
+	}
+	if _, err := temporary.Write(key); err != nil {
+		return fail(err)
+	}
+	if err := temporary.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := temporary.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Link(temporaryPath, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			existing, readErr := readSignatureKey(path)
+			if readErr == nil && bytes.Equal(existing, key) {
+				return existing, nil
+			}
+			zero(existing)
+		}
+		return nil, err
+	}
+	directory, err := os.Open(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	syncErr := directory.Sync()
+	_ = directory.Close()
+	if syncErr != nil {
+		return nil, syncErr
+	}
+	return readSignatureKey(path)
+}
