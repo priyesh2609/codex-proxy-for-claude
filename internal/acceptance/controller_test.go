@@ -31,6 +31,9 @@ func TestEnterprisePinnedSuccessPreservesBlocksAndUsesExactlyTwoPosts(t *testing
 		if request.Header.Get("x-api-key") != testAPIKey {
 			t.Error("request did not carry the configured key")
 		}
+		if request.Header.Get(claudeSessionHeader) != enterpriseSessionID {
+			t.Errorf("request %d session ID = %q", call, request.Header.Get(claudeSessionHeader))
+		}
 		var body map[string]any
 		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
 			t.Errorf("decode request %d: %v", call, err)
@@ -103,6 +106,9 @@ func TestOverflowSuccessUsesBareRouteInRequiredOrderAndExactlyTwoPosts(t *testin
 		call := calls.Add(1)
 		if request.Method != http.MethodPost || request.URL.Path != "/anthropic/v1/messages" {
 			t.Errorf("request %d = %s %s", call, request.Method, request.URL.Path)
+		}
+		if request.Header.Get(claudeSessionHeader) != overflowSessionID {
+			t.Errorf("request %d session ID = %q", call, request.Header.Get(claudeSessionHeader))
 		}
 		var body map[string]any
 		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {

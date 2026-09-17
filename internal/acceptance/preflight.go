@@ -108,7 +108,7 @@ func parseLoopbackBaseURL(raw string) (*url.URL, error) {
 	}
 	host := parsed.Hostname()
 	address := net.ParseIP(host)
-	if !strings.EqualFold(host, "localhost") && (address == nil || !address.IsLoopback()) {
+	if address == nil || !address.IsLoopback() {
 		return nil, errors.New("base URL is not local")
 	}
 	return parsed, nil

@@ -470,6 +470,7 @@ func TestConfigurationRejectsMalformedKeysAndUnboundedLimits(t *testing.T) {
 	t.Parallel()
 	tests := []Config{
 		{BaseURL: "http://127.0.0.1:10001", APIKey: "cdx_!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!", StartupID: testStartupID, Limits: testLimits()},
+		{BaseURL: "http://localhost:10001", APIKey: testAPIKey, StartupID: testStartupID, Limits: testLimits()},
 		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, Limits: testLimits()},
 		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, StartupID: "not-a-startup-id", Limits: testLimits()},
 		{BaseURL: "http://127.0.0.1:10001", APIKey: testAPIKey, StartupID: testStartupID, Limits: func() Limits { value := testLimits(); value.MaxBodyBytes = 1 << 40; return value }()},

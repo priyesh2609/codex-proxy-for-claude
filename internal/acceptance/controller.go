@@ -26,6 +26,9 @@ const (
 	subscriptionHeader     = "X-Codex-Proxy-Subscription"
 	upstreamAttemptsHeader = "X-Codex-Proxy-Upstream-Attempts"
 	startupIDHeader        = httpserver.StartupIDHeader
+	claudeSessionHeader    = "X-Claude-Code-Session-ID"
+	enterpriseSessionID    = "00000000-0000-4000-8000-000000000001"
+	overflowSessionID      = "00000000-0000-4000-8000-000000000002"
 )
 
 type Limits struct {
@@ -247,6 +250,7 @@ func (controller *Controller) postStream(ctx context.Context, scenario string, s
 	request.Header.Set("Accept", "text/event-stream")
 	request.Header.Set("anthropic-version", "2023-06-01")
 	request.Header.Set("x-api-key", controller.apiKey)
+	request.Header.Set(claudeSessionHeader, acceptanceSessionID(scenario))
 	request.Header.Set("User-Agent", "codex-proxy-acceptance/1")
 
 	controller.posts.Add(1)
@@ -279,6 +283,13 @@ func (controller *Controller) postStream(ctx context.Context, scenario string, s
 		return streamResponse{}, contextOrStreamError(scenario, step, requestContext, err)
 	}
 	return parsed, nil
+}
+
+func acceptanceSessionID(scenario string) string {
+	if scenario == "enterprise-pinned" {
+		return enterpriseSessionID
+	}
+	return overflowSessionID
 }
 
 func singleHeader(header http.Header, name, expected string) bool {

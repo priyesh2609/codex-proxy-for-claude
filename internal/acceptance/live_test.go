@@ -23,7 +23,7 @@ const (
 func TestLiveAcceptance(t *testing.T) {
 	scenario := Scenario(os.Getenv(liveScenarioEnv))
 	if scenario == "" {
-		t.Skip("live acceptance scenario is not selected")
+		t.Fatal("live acceptance scenario is not selected")
 	}
 	if !validScenario(scenario) {
 		t.Fatal("unknown live acceptance scenario")
