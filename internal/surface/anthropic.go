@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"codex-proxy-for-claude/internal/canonical"
@@ -28,6 +29,8 @@ import (
 const (
 	defaultMaxOutputTokens = 16_384
 	modelCreatedAt         = "2026-09-17T00:00:00Z"
+	subscriptionHeader     = "X-Codex-Proxy-Subscription"
+	upstreamAttemptsHeader = "X-Codex-Proxy-Upstream-Attempts"
 )
 
 type FrameStream interface {
@@ -39,12 +42,17 @@ type StreamResponses func(context.Context, codex.ResponsesRequest) (FrameStream,
 
 type CatalogLookup func(credentials.Subscription) []codex.Model
 
+type LocalLimiter interface {
+	Available(credentials.Subscription, meter.Limits) meter.Decision
+	Acquire(credentials.Subscription, meter.Limits) (*meter.Lease, meter.Decision)
+}
+
 type Dependencies struct {
 	Config         config.Config
 	Catalog        CatalogLookup
 	Router         *router.Router
 	Clients        map[credentials.Subscription]StreamResponses
-	Limiter        *meter.Limiter
+	Limiter        LocalLimiter
 	Limits         meter.Limits
 	Recorder       *meter.Recorder
 	SigStore       *translate.SigStore
@@ -122,7 +130,10 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 	requestedModel := request.Model
 	request.Model = strings.TrimSuffix(request.Model, "[1m]")
 	oneMillion := strings.HasSuffix(requestedModel, "[1m]")
+	catalogs := h.catalogSnapshot()
 	attempts := make([]router.AttemptOutcome, 0, 2)
+	excluded := make(map[router.TargetID]router.UnavailableReason)
+	var upstreamAttempts atomic.Int64
 	maxAttempts := h.aliasAttemptLimit(request.Model)
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -135,7 +146,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		}
 		resolution, resolveErr := h.deps.Router.Resolve(router.Request{
 			Alias: request.Model, Surface: router.SurfaceAnthropic, PathSubscription: pin,
-			SessionID: state.sessionID, Attempts: attempts,
+			SessionID: state.sessionID, Attempts: attempts, ExcludedTargets: excluded, CatalogSnapshot: catalogs,
 			LocalEligible: func(subscription credentials.Subscription) bool {
 				return h.deps.Limiter.Available(subscription, h.deps.Limits).Allowed
 			},
@@ -143,6 +154,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		if resolveErr != nil {
 			state.status = resolveStatus(resolveErr, len(attempts) > 0)
 			state.errorType = resolveErrorType(resolveErr, len(attempts) > 0)
+			setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 			writeResolveOrAttemptError(w, resolveErr, len(attempts) > 0)
 			return
 		}
@@ -152,21 +164,24 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		if !decision.Allowed {
 			h.deps.Router.Release(resolution.Permit)
 			if pin == nil {
+				excluded[resolution.TargetID] = router.UnavailableLocal
 				continue
 			}
 			state.status, state.errorType = http.StatusTooManyRequests, "rate_limit_error"
 			w.Header().Set("Retry-After", retryAfterSeconds(decision.RetryAfter))
+			setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 			writeError(w, state.status, state.errorType, "rate limit exceeded")
 			return
 		}
 
-		metadata := modelMetadata(h.deps.Catalog(resolution.Subscription), resolution.Model)
+		metadata := modelMetadata(catalogs[resolution.Subscription], resolution.Model)
 		pipeline := pipelineContext(resolution, key.ID, state.sessionID, oneMillion, metadata)
 		translation, translateErr := translate.ToResponses(request, pipeline, h.deps.SigStore, h.deps.SignatureKey)
 		if translateErr != nil {
 			lease.Release()
 			h.deps.Router.Release(resolution.Permit)
 			state.status, state.errorType = http.StatusBadRequest, "invalid_request_error"
+			setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 			writeError(w, state.status, state.errorType, "invalid request")
 			return
 		}
@@ -177,11 +192,12 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			lease.Release()
 			h.deps.Router.Release(resolution.Permit)
 			state.status, state.errorType = http.StatusServiceUnavailable, "api_error"
+			setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 			writeError(w, state.status, state.errorType, "service unavailable")
 			return
 		}
 		startedAt := time.Now()
-		stream, upstreamErr := client(r.Context(), codex.ResponsesRequest{SessionID: translation.SessionID, Body: translation.Body})
+		stream, upstreamErr := client(r.Context(), codex.ResponsesRequest{SessionID: translation.SessionID, Body: translation.Body, OnAttempt: func() { upstreamAttempts.Add(1) }})
 		zero(translation.Body)
 		state.upstream = true
 		if upstreamErr != nil {
@@ -189,7 +205,19 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			if canceled(r.Context(), upstreamErr) {
 				h.deps.Router.Release(resolution.Permit)
 				state.status, state.origin, state.errorType = 499, meter.OriginClient, "client_canceled"
+				setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 				writeError(w, state.status, state.errorType, "client canceled request")
+				return
+			}
+			if providerErrorKind(upstreamErr) == codex.ErrorAuth {
+				h.deps.Router.Release(resolution.Permit)
+				if pin == nil {
+					excluded[resolution.TargetID] = router.UnavailableNeedsReauth
+					continue
+				}
+				state.origin = meter.OriginProvider
+				setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
+				h.writeProviderError(w, state, upstreamErr)
 				return
 			}
 			outcome, retry := h.settleFailure(resolution.Permit, upstreamErr)
@@ -198,26 +226,34 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 				continue
 			}
 			state.origin = meter.OriginProvider
+			setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 			h.writeProviderError(w, state, upstreamErr)
 			return
 		}
 
-		result := h.consumeStream(w, r, request.Stream, stream, pipeline, requestedModel, translation.ToolNames, startedAt)
+		result := h.consumeStream(w, r, request.Stream, stream, pipeline, requestedModel, translation.ToolNames, startedAt, resolution.Subscription, &upstreamAttempts)
 		_ = stream.Close()
 		lease.Release()
 		if result.err != nil {
-			if canceled(r.Context(), result.err) {
+			if result.downstream {
 				h.deps.Router.Release(resolution.Permit)
 				state.status, state.origin, state.errorType = 499, meter.OriginClient, "client_canceled"
 				if !result.committed {
+					setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 					writeError(w, state.status, state.errorType, "client canceled request")
 				}
 				return
 			}
-			failure := result.err
-			if !isProviderFailure(failure) {
-				failure = &codex.ProviderError{Kind: codex.ErrorMalformedStream}
+			if canceled(r.Context(), result.err) {
+				h.deps.Router.Release(resolution.Permit)
+				state.status, state.origin, state.errorType = 499, meter.OriginClient, "client_canceled"
+				if !result.committed {
+					setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
+					writeError(w, state.status, state.errorType, "client canceled request")
+				}
+				return
 			}
+			failure := classifiedStreamFailure(result.err)
 			outcome, retry := h.settleFailure(resolution.Permit, failure)
 			if retry && pin == nil && !result.committed {
 				attempts = append(attempts, outcome)
@@ -227,6 +263,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 			if result.committed {
 				writeStreamError(w, "api_error", "upstream stream failed")
 			} else {
+				setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 				writeError(w, state.status, state.errorType, "upstream request failed")
 			}
 			return
@@ -249,17 +286,19 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		return
 	}
 	state.status, state.errorType = http.StatusBadGateway, "api_error"
+	setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
 	writeError(w, state.status, state.errorType, "upstream request failed")
 }
 
 type consumeResult struct {
-	raw       canonical.ProviderUsage
-	ttft      *int64
-	err       error
-	committed bool
+	raw        canonical.ProviderUsage
+	ttft       *int64
+	err        error
+	committed  bool
+	downstream bool
 }
 
-func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streaming bool, stream FrameStream, pipeline canonical.PipelineContext, requestedModel string, names translate.ToolNameMap, started time.Time) consumeResult {
+func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streaming bool, stream FrameStream, pipeline canonical.PipelineContext, requestedModel string, names translate.ToolNameMap, started time.Time, subscription credentials.Subscription, upstreamAttempts *atomic.Int64) consumeResult {
 	translator := translate.NewEventTranslator(pipeline, requestedModel, names, h.deps.SigStore, h.deps.SignatureKey, translate.EventOptions{ScaleDiagnostics: h.deps.Scale})
 	events := make([]canonical.Event, 0, 16)
 	result := consumeResult{}
@@ -287,11 +326,16 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			}
 			events = append(events, event)
 			if streaming {
-				if err := writeSSEEvent(w, event); err != nil {
+				if !result.committed {
+					setEvidenceHeaders(w, subscriptionPointer(subscription), upstreamAttempts.Load())
+				}
+				committed, downstream, err := writeSSEEvent(w, event)
+				result.committed = result.committed || committed
+				if err != nil {
 					result.err = err
+					result.downstream = downstream
 					return result
 				}
-				result.committed = true
 			}
 			if event.Kind == canonical.EventMessageStop {
 				if err := translator.Finish(); err != nil {
@@ -305,13 +349,18 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 						return result
 					}
 					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusOK)
-					_, err = w.Write(append(body, '\n'))
-					if err != nil {
-						result.err = err
+					setEvidenceHeaders(w, subscriptionPointer(subscription), upstreamAttempts.Load())
+					payload := append(body, '\n')
+					written, writeErr := w.Write(payload)
+					result.committed = written > 0
+					if writeErr == nil && written != len(payload) {
+						writeErr = io.ErrShortWrite
+					}
+					if writeErr != nil {
+						result.err = writeErr
+						result.downstream = true
 						return result
 					}
-					result.committed = true
 				}
 				return result
 			}
@@ -319,21 +368,30 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 	}
 }
 
-func writeSSEEvent(w http.ResponseWriter, event canonical.Event) error {
+func setEvidenceHeaders(w http.ResponseWriter, subscription *credentials.Subscription, upstreamAttempts int64) {
+	if subscription != nil {
+		w.Header().Set(subscriptionHeader, string(*subscription))
+	}
+	w.Header().Set(upstreamAttemptsHeader, strconv.FormatInt(upstreamAttempts, 10))
+}
+
+func writeSSEEvent(w http.ResponseWriter, event canonical.Event) (committed bool, downstream bool, err error) {
 	payload, err := translate.MarshalAnthropicEvent(event)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Kind, payload); err != nil {
-		return err
+	written, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Kind, payload)
+	committed = written > 0
+	if err != nil {
+		return committed, true, err
 	}
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return committed, true, err
 	}
-	return nil
+	return committed, false, nil
 }
 
 func writeStreamError(w http.ResponseWriter, errorType, message string) {
@@ -447,6 +505,25 @@ func isProviderFailure(err error) bool {
 	return errors.As(err, &provider)
 }
 
+func providerErrorKind(err error) string {
+	var provider *codex.ProviderError
+	if errors.As(err, &provider) {
+		return provider.Kind
+	}
+	return ""
+}
+
+func classifiedStreamFailure(err error) error {
+	if isProviderFailure(err) {
+		return err
+	}
+	var streamError interface{ Kind() string }
+	if errors.As(err, &streamError) && streamError.Kind() == translate.StreamFailed {
+		return &codex.ProviderError{Kind: codex.ErrorUpstream5xx}
+	}
+	return &codex.ProviderError{Kind: codex.ErrorMalformedStream}
+}
+
 func subscriptionPointer(value credentials.Subscription) *credentials.Subscription {
 	copy := value
 	return &copy
@@ -545,17 +622,17 @@ type contextManagementCaps struct {
 }
 
 func (h *Handler) listModels(w http.ResponseWriter, pin *credentials.Subscription) {
-	models := h.models(pin)
+	models := h.models(pin, h.catalogSnapshot())
 	writeJSON(w, http.StatusOK, struct {
 		Data    []modelView `json:"data"`
 		HasMore bool        `json:"has_more"`
-		FirstID string      `json:"first_id,omitempty"`
-		LastID  string      `json:"last_id,omitempty"`
+		FirstID *string     `json:"first_id"`
+		LastID  *string     `json:"last_id"`
 	}{Data: models, HasMore: false, FirstID: firstModelID(models), LastID: lastModelID(models)})
 }
 
 func (h *Handler) modelDetail(w http.ResponseWriter, pin *credentials.Subscription, id string) {
-	for _, model := range h.models(pin) {
+	for _, model := range h.models(pin, h.catalogSnapshot()) {
 		if model.ID == id {
 			writeJSON(w, http.StatusOK, model)
 			return
@@ -564,7 +641,7 @@ func (h *Handler) modelDetail(w http.ResponseWriter, pin *credentials.Subscripti
 	writeError(w, http.StatusNotFound, "not_found_error", "model not found")
 }
 
-func (h *Handler) models(pin *credentials.Subscription) []modelView {
+func (h *Handler) models(pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) []modelView {
 	aliases := make([]string, 0, len(h.deps.Config.Aliases))
 	for alias := range h.deps.Config.Aliases {
 		aliases = append(aliases, alias)
@@ -573,15 +650,20 @@ func (h *Handler) models(pin *credentials.Subscription) []modelView {
 	views := make([]modelView, 0, len(aliases))
 	for _, name := range aliases {
 		alias := h.deps.Config.Aliases[name]
-		models := h.filteredAliasModels(alias, pin)
+		targets := h.filteredAliasTargets(alias, pin, catalogs)
+		models := modelsForTargets(targets)
 		if len(models) == 0 {
 			continue
 		}
-		view := modelView{Type: "model", ID: name, DisplayName: alias.DisplayName, CreatedAt: modelCreatedAt, Capabilities: modelCapabilities{ImageInput: true}}
+		maxInput := minimumInput(models)
+		if maxInput <= 0 {
+			continue
+		}
+		view := modelView{Type: "model", ID: name, DisplayName: alias.DisplayName, CreatedAt: modelCreatedAt, Capabilities: modelCapabilities{ImageInput: everyImage(models)}}
 		if view.DisplayName == "" {
 			view.DisplayName = name
 		}
-		view.MaxInputTokens = minimumInput(models)
+		view.MaxInputTokens = maxInput
 		view.MaxTokens = minimumOutput(models)
 		views = append(views, view)
 		if everyMillion(models) {
@@ -594,7 +676,13 @@ func (h *Handler) models(pin *credentials.Subscription) []modelView {
 	return views
 }
 
-func (h *Handler) filteredAliasModels(alias config.Alias, pin *credentials.Subscription) []codex.Model {
+type filteredTarget struct {
+	target router.Target
+	model  codex.Model
+	weight int
+}
+
+func (h *Handler) filteredAliasTargets(alias config.Alias, pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) []filteredTarget {
 	if len(alias.Surfaces) != 0 && !contains(alias.Surfaces, string(router.SurfaceAnthropic)) {
 		return nil
 	}
@@ -603,7 +691,7 @@ func (h *Handler) filteredAliasModels(alias config.Alias, pin *credentials.Subsc
 	for _, value := range h.deps.Config.Denylist {
 		denied[value] = struct{}{}
 	}
-	var result []codex.Model
+	var result []filteredTarget
 	for _, candidate := range alias.Targets {
 		target, err := router.ParseTarget(candidate.Target, h.deps.Config.ModelNamespaceSeparator)
 		if err != nil || (pin != nil && target.Subscription != *pin) {
@@ -619,14 +707,29 @@ func (h *Handler) filteredAliasModels(alias config.Alias, pin *credentials.Subsc
 		if !exists || (!models.Auto && !contains(models.IDs, target.Model)) {
 			continue
 		}
-		for _, live := range h.deps.Catalog(target.Subscription) {
+		for _, live := range catalogs[target.Subscription] {
 			if live.ID == target.Model {
-				result = append(result, live)
+				result = append(result, filteredTarget{target: target, model: live, weight: candidate.Weight})
 				break
 			}
 		}
 	}
 	return result
+}
+
+func modelsForTargets(targets []filteredTarget) []codex.Model {
+	models := make([]codex.Model, 0, len(targets))
+	for _, target := range targets {
+		models = append(models, target.model)
+	}
+	return models
+}
+
+func (h *Handler) catalogSnapshot() map[credentials.Subscription][]codex.Model {
+	return map[credentials.Subscription][]codex.Model{
+		credentials.Pro:        append([]codex.Model(nil), h.deps.Catalog(credentials.Pro)...),
+		credentials.Enterprise: append([]codex.Model(nil), h.deps.Catalog(credentials.Enterprise)...),
+	}
 }
 
 func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clientkeys.Record, pin *credentials.Subscription) {
@@ -636,6 +739,7 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid request")
 		return
 	}
+	defer zero(data)
 	sessionID := r.Header.Get("x-claude-code-session-id")
 	request, _, err := canonical.ParseAnthropic(data, sessionID)
 	if err != nil {
@@ -644,13 +748,20 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	}
 	requestedModel := request.Model
 	request.Model = strings.TrimSuffix(request.Model, "[1m]")
-	resolution, err := h.deps.Router.Resolve(router.Request{Alias: request.Model, Surface: router.SurfaceAnthropic, PathSubscription: pin, SessionID: sessionID})
-	if err != nil {
-		writeResolveError(w, err)
+	catalogs := h.catalogSnapshot()
+	alias, exists := h.deps.Config.Aliases[request.Model]
+	if !exists {
+		writeError(w, http.StatusNotFound, "not_found_error", "model not found")
 		return
 	}
-	h.deps.Router.Release(resolution.Permit)
-	metadata := modelMetadata(h.deps.Catalog(resolution.Subscription), resolution.Model)
+	targets := h.filteredAliasTargets(alias, pin, catalogs)
+	chosen, ok := statelessTarget(targets)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found_error", "model not found")
+		return
+	}
+	resolution := router.Resolution{Subscription: chosen.target.Subscription, Model: chosen.target.Model}
+	metadata := modelMetadata(catalogs[resolution.Subscription], resolution.Model)
 	context := pipelineContext(resolution, key.ID, sessionID, strings.HasSuffix(requestedModel, "[1m]"), metadata)
 	local, err := translate.CountLocalTokensWithContext(request, context, h.deps.SigStore, h.deps.SignatureKey)
 	if err != nil {
@@ -661,6 +772,18 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	writeJSON(w, http.StatusOK, struct {
 		InputTokens int64 `json:"input_tokens"`
 	}{InputTokens: count})
+}
+
+func statelessTarget(targets []filteredTarget) (filteredTarget, bool) {
+	for _, target := range targets {
+		if target.weight > 0 {
+			return target, true
+		}
+	}
+	if len(targets) == 0 {
+		return filteredTarget{}, false
+	}
+	return targets[0], true
 }
 
 func pipelineContext(resolution router.Resolution, keyID, sessionID string, oneMillion bool, metadata canonical.ModelMetadata) canonical.PipelineContext {
@@ -729,6 +852,18 @@ func everyMillion(models []codex.Model) bool {
 	return true
 }
 
+func everyImage(models []codex.Model) bool {
+	if len(models) == 0 {
+		return false
+	}
+	for _, model := range models {
+		if !model.SupportsImage {
+			return false
+		}
+	}
+	return true
+}
+
 func contains(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {
@@ -738,18 +873,20 @@ func contains(values []string, want string) bool {
 	return false
 }
 
-func firstModelID(models []modelView) string {
+func firstModelID(models []modelView) *string {
 	if len(models) == 0 {
-		return ""
+		return nil
 	}
-	return models[0].ID
+	value := models[0].ID
+	return &value
 }
 
-func lastModelID(models []modelView) string {
+func lastModelID(models []modelView) *string {
 	if len(models) == 0 {
-		return ""
+		return nil
 	}
-	return models[len(models)-1].ID
+	value := models[len(models)-1].ID
+	return &value
 }
 
 func readRequestBody(r *http.Request) ([]byte, error) {

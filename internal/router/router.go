@@ -37,6 +37,10 @@ type Request struct {
 	SessionID        string
 	LocalEligible    LocalEligibility
 	Attempts         []AttemptOutcome
+	ExcludedTargets  map[TargetID]UnavailableReason
+	// CatalogSnapshot freezes model eligibility for one downstream request. It
+	// is optional so existing router callers retain the live catalog behavior.
+	CatalogSnapshot map[credentials.Subscription][]codex.Model
 }
 
 type Resolution struct {
@@ -190,7 +194,10 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 		if catalogLoaded[subscription] {
 			return catalogs[subscription]
 		}
-		models := r.catalog(subscription)
+		models := request.CatalogSnapshot[subscription]
+		if request.CatalogSnapshot == nil {
+			models = r.catalog(subscription)
+		}
 		ids := make(map[string]struct{}, len(models))
 		for _, model := range models {
 			ids[model.ID] = struct{}{}
@@ -257,6 +264,10 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 			} else {
 				reasons[item.id] = UnavailableAuth
 			}
+			continue
+		}
+		if reason, excluded := request.ExcludedTargets[item.id]; excluded {
+			reasons[item.id] = reason
 			continue
 		}
 		if request.LocalEligible != nil && !request.LocalEligible(item.target.Subscription) {

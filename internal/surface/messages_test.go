@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/surface"
 )
@@ -31,6 +33,9 @@ func TestMessagesNonStreamTranslatesModelAndPersistsRawUsage(t *testing.T) {
 	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
 	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response.Header().Get("X-Codex-Proxy-Subscription") != "pro" || response.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "1" {
+		t.Fatalf("evidence headers = %#v", response.Header())
 	}
 	var upstream struct {
 		Model          string `json:"model"`
@@ -62,6 +67,34 @@ func TestMessagesNonStreamTranslatesModelAndPersistsRawUsage(t *testing.T) {
 	}
 	if subscription != "pro" || input != 11 || output != 3 {
 		t.Fatalf("usage=%s/%d/%d", subscription, input, output)
+	}
+}
+
+func TestDirectOneMillionAliasScalesUsageWhenNotAdvertised(t *testing.T) {
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: textFrames("scaled", 272000, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	listed := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
+	if strings.Contains(listed.Body.String(), `gpt-pro[1m]`) {
+		t.Fatalf("ineligible one-million alias was advertised: %s", listed.Body.String())
+	}
+	response := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"gpt-pro[1m]","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var message struct {
+		Usage struct {
+			InputTokens int64 `json:"input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &message); err != nil {
+		t.Fatal(err)
+	}
+	if message.Usage.InputTokens != 1_000_000 {
+		t.Fatalf("scaled input=%d, want 1000000", message.Usage.InputTokens)
 	}
 }
 
@@ -119,6 +152,9 @@ func TestOverflowRebuildsRequestAndDropsCrossSubscriptionContinuity(t *testing.T
 	h.handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response.Header().Get("X-Codex-Proxy-Subscription") != "enterprise" || response.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "2" {
+		t.Fatalf("overflow evidence headers = %#v", response.Header())
 	}
 	var enterprise struct {
 		Input []struct {
@@ -215,6 +251,165 @@ func TestBufferedMalformedStreamRetriesButCommittedStreamDoesNot(t *testing.T) {
 	streamed := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	if streamed.Code != http.StatusOK || proCalls != 1 || enterpriseCalls != 0 || !strings.Contains(streamed.Body.String(), "event: error") {
 		t.Fatalf("streamed=%d calls=%d/%d body=%s", streamed.Code, proCalls, enterpriseCalls, streamed.Body.String())
+	}
+	if streamed.Header().Get("X-Codex-Proxy-Subscription") != "pro" || streamed.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "1" {
+		t.Fatalf("committed failure evidence headers = %#v", streamed.Header())
+	}
+}
+
+func TestLocalAcquireRaceExcludesTargetAndUsesSiblingWithoutBreakerStrike(t *testing.T) {
+	var proCalls, enterpriseCalls int
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls++
+			return &sliceStream{frames: textFrames("wrong", 1, 1)}, nil
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls++
+			return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+		},
+	}
+	limiter := &acquireRaceLimiter{delegate: meter.NewLimiter(meter.LimiterOptions{})}
+	h := newHarnessWithLimiter(t, testConfig(), testCatalogs(), clients, limiter)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK || proCalls != 0 || enterpriseCalls != 1 {
+		t.Fatalf("status=%d calls=%d/%d body=%s", response.Code, proCalls, enterpriseCalls, response.Body.String())
+	}
+	if response.Header().Get("X-Codex-Proxy-Subscription") != "enterprise" || response.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "1" {
+		t.Fatalf("local overflow evidence headers = %#v", response.Header())
+	}
+	if got := h.breaker.StrikeCount(); got != 0 {
+		t.Fatalf("local acquire race recorded %d breaker strikes", got)
+	}
+}
+
+func TestProviderAuthFailureOverflowsBareWithoutStrikeButPinnedReturns401(t *testing.T) {
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			if request.OnAttempt != nil {
+				request.OnAttempt()
+			}
+			return nil, &codex.ProviderError{StatusCode: http.StatusUnauthorized, Kind: codex.ErrorAuth}
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+		},
+	}
+	bare := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := bare.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK || bare.breaker.StrikeCount() != 0 {
+		t.Fatalf("bare auth response=%d strikes=%d body=%s", response.Code, bare.breaker.StrikeCount(), response.Body.String())
+	}
+
+	pinned := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response = pinned.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusUnauthorized || pinned.breaker.StrikeCount() != 0 || !strings.Contains(response.Body.String(), `"type":"authentication_error"`) {
+		t.Fatalf("pinned auth response=%d strikes=%d body=%s", response.Code, pinned.breaker.StrikeCount(), response.Body.String())
+	}
+	if response.Header().Get("X-Codex-Proxy-Subscription") != "pro" || response.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "2" {
+		t.Fatalf("pinned auth evidence headers = %#v", response.Header())
+	}
+}
+
+func TestResponseFailedIsServerFailureAndRetriesOnlyBeforeCommit(t *testing.T) {
+	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"error":{"code":"upstream_error"}}}`)}
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: []codex.Frame{failed}}, nil
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	snapshot := h.breaker.Snapshot()["pro:gpt-5.5"]
+	if snapshot.FailureKind != router.FailureServer {
+		t.Fatalf("response.failed classified as %q, want server", snapshot.FailureKind)
+	}
+}
+
+type failingResponseWriter struct {
+	header      http.Header
+	status      int
+	remaining   int
+	writeErr    error
+	flushErr    error
+	writtenByte int
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failingResponseWriter) WriteHeader(status int) { w.status = status }
+
+func (w *failingResponseWriter) Write(data []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.writeErr == nil {
+		w.writtenByte += len(data)
+		return len(data), nil
+	}
+	count := w.remaining
+	if count > len(data) {
+		count = len(data)
+	}
+	if count < 0 {
+		count = 0
+	}
+	w.remaining -= count
+	w.writtenByte += count
+	return count, w.writeErr
+}
+
+func (w *failingResponseWriter) FlushError() error { return w.flushErr }
+
+func TestDownstreamWriteAndFlushFailuresNeverOverflowOrStrike(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		stream    bool
+		remaining int
+		writeErr  error
+		flushErr  error
+	}{
+		{name: "stream partial write", stream: true, remaining: 1, writeErr: errors.New("client writer closed")},
+		{name: "stream flush", stream: true, flushErr: errors.New("client flush failed")},
+		{name: "buffered partial write", remaining: 1, writeErr: errors.New("client writer closed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var enterpriseCalls int
+			clients := map[credentials.Subscription]surface.StreamResponses{
+				credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+					return &sliceStream{frames: textFrames("hello", 2, 1)}, nil
+				},
+				credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+					enterpriseCalls++
+					return &sliceStream{frames: textFrames("wrong", 2, 1)}, nil
+				},
+			}
+			h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+			writer := &failingResponseWriter{remaining: test.remaining, writeErr: test.writeErr, flushErr: test.flushErr}
+			body := fmt.Sprintf(`{"model":"gpt","stream":%t,"messages":[{"role":"user","content":"hi"}]}`, test.stream)
+			request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(body))
+			request.Header.Set("x-api-key", h.token)
+			request.Header.Set("content-type", "application/json")
+			h.handler.ServeHTTP(writer, request)
+			if enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
+				t.Fatalf("enterprise calls=%d strikes=%d", enterpriseCalls, h.breaker.StrikeCount())
+			}
+			var usage int
+			if err := h.db.QueryRow(`SELECT count(*) FROM usage_records`).Scan(&usage); err != nil || usage != 0 {
+				t.Fatalf("usage=%d err=%v", usage, err)
+			}
+		})
 	}
 }
 

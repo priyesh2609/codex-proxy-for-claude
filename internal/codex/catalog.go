@@ -23,6 +23,7 @@ type Model struct {
 	MaxContextTokens      int
 	DefaultReasoningLevel string
 	UseResponsesLite      bool
+	SupportsImage         bool
 }
 
 type Catalog struct {
@@ -38,7 +39,7 @@ func NewCatalog(ctx context.Context, database *store.Store) (*Catalog, error) {
 	catalog := &Catalog{database: database, models: make(map[credentials.Subscription][]Model)}
 	rows, err := database.QueryContext(ctx, `
 SELECT subscription, model_id, max_input_tokens, max_output_tokens,
-       max_context_tokens, default_reasoning_level, use_responses_lite
+       max_context_tokens, default_reasoning_level, use_responses_lite, supports_image
 FROM subscription_model_catalog
 ORDER BY subscription, position`)
 	if err != nil {
@@ -48,7 +49,7 @@ ORDER BY subscription, position`)
 	for rows.Next() {
 		var subscription credentials.Subscription
 		var model Model
-		if err := rows.Scan(&subscription, &model.ID, &model.MaxInputTokens, &model.MaxOutputTokens, &model.MaxContextTokens, &model.DefaultReasoningLevel, &model.UseResponsesLite); err != nil {
+		if err := rows.Scan(&subscription, &model.ID, &model.MaxInputTokens, &model.MaxOutputTokens, &model.MaxContextTokens, &model.DefaultReasoningLevel, &model.UseResponsesLite, &model.SupportsImage); err != nil {
 			return nil, errors.New("load model catalog")
 		}
 		if err := validateModel(model); err != nil {
@@ -89,10 +90,10 @@ func (c *Catalog) Replace(ctx context.Context, subscription credentials.Subscrip
 	for position, model := range copyModels {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO subscription_model_catalog(
-  subscription, model_id, position, max_input_tokens, max_output_tokens,
-  max_context_tokens, default_reasoning_level, fetched_at, use_responses_lite
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, subscription, model.ID, position, model.MaxInputTokens,
-			model.MaxOutputTokens, model.MaxContextTokens, model.DefaultReasoningLevel, stamp, model.UseResponsesLite); err != nil {
+	  subscription, model_id, position, max_input_tokens, max_output_tokens,
+	  max_context_tokens, default_reasoning_level, fetched_at, use_responses_lite, supports_image
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, subscription, model.ID, position, model.MaxInputTokens,
+			model.MaxOutputTokens, model.MaxContextTokens, model.DefaultReasoningLevel, stamp, model.UseResponsesLite, model.SupportsImage); err != nil {
 			return errors.New("replace model catalog")
 		}
 	}
@@ -132,11 +133,12 @@ func ParseCatalog(reader io.Reader) ([]Model, error) {
 	}
 	var wire struct {
 		Models []struct {
-			Slug                  string `json:"slug"`
-			ContextWindow         int    `json:"context_window"`
-			MaxContextWindow      int    `json:"max_context_window"`
-			DefaultReasoningLevel string `json:"default_reasoning_level"`
-			UseResponsesLite      bool   `json:"use_responses_lite"`
+			Slug                  string   `json:"slug"`
+			ContextWindow         int      `json:"context_window"`
+			MaxContextWindow      int      `json:"max_context_window"`
+			DefaultReasoningLevel string   `json:"default_reasoning_level"`
+			UseResponsesLite      bool     `json:"use_responses_lite"`
+			InputModalities       []string `json:"input_modalities"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil || wire.Models == nil {
@@ -151,6 +153,7 @@ func ParseCatalog(reader io.Reader) ([]Model, error) {
 			MaxContextTokens:      item.MaxContextWindow,
 			DefaultReasoningLevel: item.DefaultReasoningLevel,
 			UseResponsesLite:      item.UseResponsesLite,
+			SupportsImage:         containsString(item.InputModalities, "image"),
 		}
 		if err := validateModel(model); err != nil {
 			return nil, err
@@ -162,6 +165,15 @@ func ParseCatalog(reader io.Reader) ([]Model, error) {
 		models = append(models, model)
 	}
 	return models, nil
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func validateModel(model Model) error {

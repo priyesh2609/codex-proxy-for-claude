@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +33,8 @@ type harness struct {
 	token    string
 	db       *store.Store
 	breaker  *router.Breaker
-	limiter  *meter.Limiter
+	affinity *router.Affinity
+	limiter  surface.LocalLimiter
 	sigStore *translate.SigStore
 	sigKey   []byte
 }
@@ -42,6 +44,17 @@ func newHarness(t *testing.T, cfg config.Config, catalogs map[credentials.Subscr
 }
 
 func newHarnessWith(t *testing.T, cfg config.Config, catalogs map[credentials.Subscription][]codex.Model, clients map[credentials.Subscription]surface.StreamResponses) harness {
+	return newHarnessWithLimiter(t, cfg, catalogs, clients, nil)
+}
+
+func newHarnessWithLimiter(t *testing.T, cfg config.Config, catalogs map[credentials.Subscription][]codex.Model, clients map[credentials.Subscription]surface.StreamResponses, injected surface.LocalLimiter) harness {
+	lookup := func(subscription credentials.Subscription) []codex.Model {
+		return append([]codex.Model(nil), catalogs[subscription]...)
+	}
+	return newHarnessWithCatalogLookup(t, cfg, lookup, clients, injected)
+}
+
+func newHarnessWithCatalogLookup(t *testing.T, cfg config.Config, lookup surface.CatalogLookup, clients map[credentials.Subscription]surface.StreamResponses, injected surface.LocalLimiter) harness {
 	t.Helper()
 	database, err := store.Open(t.TempDir())
 	if err != nil {
@@ -69,10 +82,8 @@ func newHarnessWith(t *testing.T, cfg config.Config, catalogs map[credentials.Su
 		t.Fatal(err)
 	}
 	routerInstance, err := router.New(router.Options{
-		Config: cfg,
-		Catalog: func(subscription credentials.Subscription) []codex.Model {
-			return append([]codex.Model(nil), catalogs[subscription]...)
-		},
+		Config:  cfg,
+		Catalog: router.CatalogLookup(lookup),
 		AuthStatus: func(subscription credentials.Subscription) string {
 			for _, status := range statuses.All() {
 				if status.Name == string(subscription) {
@@ -99,15 +110,25 @@ func newHarnessWith(t *testing.T, cfg config.Config, catalogs map[credentials.Su
 	if err != nil {
 		t.Fatal(err)
 	}
-	limiter := meter.NewLimiter(meter.LimiterOptions{})
+	limiter := injected
+	if limiter == nil {
+		limiter = meter.NewLimiter(meter.LimiterOptions{})
+	}
 	sigKey := make([]byte, 32)
 	recorder := meter.NewRecorder(database, meter.RecorderOptions{})
+	wrappedClients := make(map[credentials.Subscription]surface.StreamResponses, len(clients))
+	for subscription := range clients {
+		subscription := subscription
+		wrappedClients[subscription] = func(ctx context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			if request.OnAttempt != nil {
+				request.OnAttempt()
+			}
+			return clients[subscription](ctx, request)
+		}
+	}
 	anthropic, err := surface.New(surface.Dependencies{
-		Config: cfg,
-		Catalog: func(subscription credentials.Subscription) []codex.Model {
-			return append([]codex.Model(nil), catalogs[subscription]...)
-		},
-		Router: routerInstance, Clients: clients, Limiter: limiter, Limits: limits,
+		Config: cfg, Catalog: lookup,
+		Router: routerInstance, Clients: wrappedClients, Limiter: limiter, Limits: limits,
 		Recorder: recorder, SigStore: sigStore,
 		SignatureKey: sigKey, ProviderTotals: providerTotals,
 	})
@@ -117,7 +138,23 @@ func newHarnessWith(t *testing.T, cfg config.Config, catalogs map[credentials.Su
 	handler := httpserver.NewHandlerWithOptions(statuses, cfg.Settings.MaxRequestBody, httpserver.HandlerOptions{
 		Keys: clientkeys.New(database), Anthropic: anthropic, Recorder: recorder,
 	})
-	return harness{t: t, handler: handler, token: issued.Plaintext, db: database, breaker: breaker, limiter: limiter, sigStore: sigStore, sigKey: sigKey}
+	return harness{t: t, handler: handler, token: issued.Plaintext, db: database, breaker: breaker, affinity: affinity, limiter: limiter, sigStore: sigStore, sigKey: sigKey}
+}
+
+type acquireRaceLimiter struct {
+	delegate *meter.Limiter
+	denied   atomic.Bool
+}
+
+func (l *acquireRaceLimiter) Available(subscription credentials.Subscription, limits meter.Limits) meter.Decision {
+	return l.delegate.Available(subscription, limits)
+}
+
+func (l *acquireRaceLimiter) Acquire(subscription credentials.Subscription, limits meter.Limits) (*meter.Lease, meter.Decision) {
+	if subscription == credentials.Pro && l.denied.CompareAndSwap(false, true) {
+		return nil, meter.Decision{RetryAfter: time.Second, Reason: meter.LimitSubscriptionConcurrency}
+	}
+	return l.delegate.Acquire(subscription, limits)
 }
 
 func testConfig() config.Config {
@@ -168,8 +205,8 @@ func textFrames(text string, input, output int64) []codex.Frame {
 
 func testCatalogs() map[credentials.Subscription][]codex.Model {
 	return map[credentials.Subscription][]codex.Model{
-		credentials.Pro:        {{ID: "gpt-5.5", MaxInputTokens: 272000, MaxContextTokens: 272000}},
-		credentials.Enterprise: {{ID: "gpt-5.5", MaxInputTokens: 272000, MaxOutputTokens: 8192, MaxContextTokens: 272000}},
+		credentials.Pro:        {{ID: "gpt-5.5", MaxInputTokens: 272000, MaxContextTokens: 272000, SupportsImage: true}},
+		credentials.Enterprise: {{ID: "gpt-5.5", MaxInputTokens: 272000, MaxOutputTokens: 8192, MaxContextTokens: 272000, SupportsImage: true}},
 	}
 }
 
@@ -210,6 +247,124 @@ func TestModelsAreAliasOnlyPinnedAndUseFrozenOutputFallback(t *testing.T) {
 		if model.Type != "model" || model.MaxInputTokens != 272000 || model.MaxTokens != 16384 {
 			t.Fatalf("model=%#v, want numeric limits and 16384 output fallback", model)
 		}
+	}
+}
+
+func TestModelsExposeExactCapabilitiesAndNullEmptyPagination(t *testing.T) {
+	catalogs := testCatalogs()
+	catalogs[credentials.Enterprise][0].SupportsImage = false
+	h := newHarness(t, testConfig(), catalogs)
+	response := h.request(http.MethodGet, "/anthropic/v1/models", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Data []struct {
+			ID           string `json:"id"`
+			Capabilities struct {
+				Batch             bool `json:"batch"`
+				Citations         bool `json:"citations"`
+				ImageInput        bool `json:"image_input"`
+				ContextManagement struct {
+					ClearThinking bool `json:"clear_thinking_20251015"`
+					ClearToolUses bool `json:"clear_tool_uses_20250919"`
+				} `json:"context_management"`
+			} `json:"capabilities"`
+		} `json:"data"`
+		HasMore bool    `json:"has_more"`
+		FirstID *string `json:"first_id"`
+		LastID  *string `json:"last_id"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.FirstID == nil || payload.LastID == nil || *payload.FirstID != "gpt" || *payload.LastID != "gpt-pro" || payload.HasMore {
+		t.Fatalf("pagination = first=%v last=%v has_more=%v", payload.FirstID, payload.LastID, payload.HasMore)
+	}
+	for _, model := range payload.Data {
+		if model.Capabilities.Batch || model.Capabilities.Citations || model.Capabilities.ContextManagement.ClearThinking || model.Capabilities.ContextManagement.ClearToolUses {
+			t.Fatalf("unsupported capability advertised for %s: %#v", model.ID, model.Capabilities)
+		}
+		if model.ID == "gpt" && model.Capabilities.ImageInput {
+			t.Fatalf("overflow alias advertised image when one target is text-only: %#v", model.Capabilities)
+		}
+		if model.ID == "gpt-pro" && !model.Capabilities.ImageInput {
+			t.Fatalf("Pro-only alias lost image capability: %#v", model.Capabilities)
+		}
+	}
+	var raw struct {
+		Data []struct {
+			ID           string                     `json:"id"`
+			Capabilities map[string]json.RawMessage `json:"capabilities"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range raw.Data {
+		if len(model.Capabilities) != 4 {
+			t.Fatalf("%s capabilities keys = %#v", model.ID, model.Capabilities)
+		}
+		for _, key := range []string{"batch", "citations", "image_input", "context_management"} {
+			if _, exists := model.Capabilities[key]; !exists {
+				t.Fatalf("%s missing capability %q: %#v", model.ID, key, model.Capabilities)
+			}
+		}
+		var contextCaps map[string]bool
+		if err := json.Unmarshal(model.Capabilities["context_management"], &contextCaps); err != nil || len(contextCaps) != 2 || contextCaps["clear_thinking_20251015"] || contextCaps["clear_tool_uses_20250919"] {
+			t.Fatalf("%s context management = %#v err=%v", model.ID, contextCaps, err)
+		}
+	}
+
+	empty := newHarness(t, testConfig(), map[credentials.Subscription][]codex.Model{})
+	emptyResponse := empty.request(http.MethodGet, "/anthropic/v1/models", nil)
+	if got := strings.TrimSpace(emptyResponse.Body.String()); got != `{"data":[],"has_more":false,"first_id":null,"last_id":null}` {
+		t.Fatalf("empty pagination = %s", got)
+	}
+}
+
+func TestModelsSkipAliasesWithoutPositiveInputLimit(t *testing.T) {
+	catalogs := testCatalogs()
+	catalogs[credentials.Pro][0].MaxInputTokens = 0
+	h := newHarness(t, testConfig(), catalogs)
+	response := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
+	if got := strings.TrimSpace(response.Body.String()); got != `{"data":[],"has_more":false,"first_id":null,"last_id":null}` {
+		t.Fatalf("zero-input models = %s", got)
+	}
+}
+
+func TestEachRequestUsesOneCatalogSnapshotPerSubscription(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		method  string
+		path    string
+		body    []byte
+		clients map[credentials.Subscription]surface.StreamResponses
+	}{
+		{name: "models", method: http.MethodGet, path: "/anthropic/v1/models"},
+		{name: "count", method: http.MethodPost, path: "/anthropic/v1/messages/count_tokens", body: []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`)},
+		{name: "messages", method: http.MethodPost, path: "/anthropic/v1/messages", body: []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`), clients: map[credentials.Subscription]surface.StreamResponses{
+			credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+				return &sliceStream{frames: textFrames("ok", 1, 1)}, nil
+			},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			catalogs := testCatalogs()
+			calls := map[credentials.Subscription]int{}
+			lookup := func(subscription credentials.Subscription) []codex.Model {
+				calls[subscription]++
+				return append([]codex.Model(nil), catalogs[subscription]...)
+			}
+			h := newHarnessWithCatalogLookup(t, testConfig(), lookup, test.clients, nil)
+			response := h.request(test.method, test.path, test.body)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			if calls[credentials.Pro] != 1 || calls[credentials.Enterprise] != 1 {
+				t.Fatalf("catalog calls=%#v, want one immutable snapshot per subscription", calls)
+			}
+		})
 	}
 }
 
@@ -260,6 +415,29 @@ func TestModelDetailUnknownAndCountTokensAreNativeAnthropic(t *testing.T) {
 	}
 	if err := json.Unmarshal(count.Body.Bytes(), &counted); err != nil || counted.InputTokens < 1 {
 		t.Fatalf("count=%#v err=%v", counted, err)
+	}
+}
+
+func TestCountTokensDoesNotCreateOrRefreshSessionAffinity(t *testing.T) {
+	h := newHarness(t, testConfig(), testCatalogs())
+	h.affinity.Set("existing", "enterprise:gpt-5.5")
+	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages/count_tokens", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("x-api-key", h.token)
+	request.Header.Set("content-type", "application/json")
+	request.Header.Set("x-claude-code-session-id", "count-session")
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if h.affinity.Len() != 1 {
+		t.Fatalf("count_tokens mutated affinity size to %d", h.affinity.Len())
+	}
+	if target, ok := h.affinity.Get("existing"); !ok || target != "enterprise:gpt-5.5" {
+		t.Fatalf("existing affinity changed: %q %v", target, ok)
+	}
+	if _, ok := h.affinity.Get("count-session"); ok {
+		t.Fatal("count_tokens created session affinity")
 	}
 }
 

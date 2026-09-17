@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"codex-proxy-for-claude/internal/cli"
+	"codex-proxy-for-claude/internal/health"
+	"codex-proxy-for-claude/internal/httpserver"
+	"codex-proxy-for-claude/internal/router"
 )
 
 const subscriptionsHealthOutput = "name\tstatus\tplan\n" +
@@ -102,6 +105,45 @@ func TestSubscriptionsHealthProductionFetchIsLoopbackAndBounded(t *testing.T) {
 	want := "name\tstatus\tplan\npro\tok\tpro\nenterprise\tok\tbusiness\ntarget\tbreaker\npro:gpt-5.5\tclosed\n"
 	if stdout.String() != want {
 		t.Fatalf("production output = %q, want %q", stdout.String(), want)
+	}
+}
+
+func TestSubscriptionsHealthConsumesRealHandlerBreakerSnapshot(t *testing.T) {
+	now := time.Date(2026, 9, 17, 0, 0, 0, 0, time.UTC)
+	breaker, err := router.NewBreaker(router.BreakerOptions{Clock: func() time.Time { return now }, StrikeThreshold: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openTarget := router.TargetID("pro:gpt-5.6")
+	halfTarget := router.TargetID("enterprise:gpt-5.5")
+	for target, retry := range map[router.TargetID]time.Duration{openTarget: time.Hour, halfTarget: time.Second} {
+		permit, admitted := breaker.Attempt(target)
+		if !admitted {
+			t.Fatalf("target %s was not admitted", target)
+		}
+		if _, struck := breaker.Strike(permit, router.FailureRateLimit, retry); !struck {
+			t.Fatalf("target %s was not struck", target)
+		}
+	}
+	now = now.Add(2 * time.Second)
+	statuses := health.NewRegistry()
+	if err := statuses.Set("pro", "ok", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := statuses.Set("enterprise", "needs-reauth", ""); err != nil {
+		t.Fatal(err)
+	}
+	handler := httpserver.NewHandlerWithOptions(statuses, 1024, httpserver.HandlerOptions{
+		BreakerSnapshot: breaker.Snapshot,
+		BreakerTargets:  []router.TargetID{openTarget, halfTarget, "pro:gpt-5.5"},
+	})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	setHealthPort(t, server)
+	var stdout, stderr bytes.Buffer
+	code := cli.RunWithOptions(context.Background(), []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{})
+	if code != 0 || stderr.Len() != 0 || stdout.String() != subscriptionsHealthOutput {
+		t.Fatalf("real handler health code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
 

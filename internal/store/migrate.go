@@ -237,6 +237,14 @@ ALTER TABLE request_log_v6 RENAME TO request_log;
 CREATE INDEX request_log_ts ON request_log(ts);
 `,
 	},
+	{
+		version: 7,
+		name:    "catalog_image_capability",
+		sql: `
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN supports_image INTEGER NOT NULL DEFAULT 0 CHECK (supports_image IN (0, 1));
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

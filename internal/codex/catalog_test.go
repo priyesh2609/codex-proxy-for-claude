@@ -35,7 +35,7 @@ func TestParseExactCatalogFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(models) != 6 || models[0].ID != "gpt-reserve" || models[0].MaxInputTokens != 272000 || models[0].MaxContextTokens != 872000 || models[0].MaxOutputTokens != 0 || !models[0].UseResponsesLite || models[4].UseResponsesLite {
+			if len(models) != 6 || models[0].ID != "gpt-reserve" || models[0].MaxInputTokens != 272000 || models[0].MaxContextTokens != 872000 || models[0].MaxOutputTokens != 0 || !models[0].UseResponsesLite || models[4].UseResponsesLite || !models[0].SupportsImage {
 				t.Fatalf("parsed models = %#v", models)
 			}
 			if subscription == credentials.Pro && models[4].DefaultReasoningLevel != "medium" {
@@ -69,6 +69,19 @@ func TestParseCatalogRejectsInvalidAndDuplicateModels(t *testing.T) {
 	}
 }
 
+func TestParseCatalogPersistsOnlyAdvertisedImageCapability(t *testing.T) {
+	models, err := ParseCatalog(strings.NewReader(`{"models":[
+  {"slug":"text-only","context_window":10,"max_context_window":20,"input_modalities":["text"]},
+  {"slug":"vision","context_window":10,"max_context_window":20,"input_modalities":["text","image"]}
+]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || models[0].SupportsImage || !models[1].SupportsImage {
+		t.Fatalf("image capabilities = %#v", models)
+	}
+}
+
 func TestCatalogReplaceIsIsolatedPersistentAndDefensive(t *testing.T) {
 	database, _, _ := testManager(t)
 	catalog, err := NewCatalog(context.Background(), database)
@@ -79,7 +92,7 @@ func TestCatalogReplaceIsIsolatedPersistentAndDefensive(t *testing.T) {
 	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{{ID: "pro-only", MaxInputTokens: 10, MaxContextTokens: 20, DefaultReasoningLevel: "low"}}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.Replace(context.Background(), credentials.Enterprise, []Model{{ID: "ent-only", MaxInputTokens: 30, MaxContextTokens: 40, DefaultReasoningLevel: "xhigh", UseResponsesLite: true}}, now); err != nil {
+	if err := catalog.Replace(context.Background(), credentials.Enterprise, []Model{{ID: "ent-only", MaxInputTokens: 30, MaxContextTokens: 40, DefaultReasoningLevel: "xhigh", UseResponsesLite: true, SupportsImage: true}}, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{{ID: "pro-new", MaxInputTokens: 50, MaxContextTokens: 60}}, now.Add(time.Minute)); err != nil {
@@ -97,7 +110,7 @@ func TestCatalogReplaceIsIsolatedPersistentAndDefensive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := reloaded.Models(credentials.Enterprise); len(got) != 1 || got[0].ID != "ent-only" || !got[0].UseResponsesLite {
+	if got := reloaded.Models(credentials.Enterprise); len(got) != 1 || got[0].ID != "ent-only" || !got[0].UseResponsesLite || !got[0].SupportsImage {
 		t.Fatalf("Enterprise catalog was not persisted independently: %#v", got)
 	}
 	if got := reloaded.Models(credentials.Subscription("missing")); got != nil {

@@ -72,6 +72,9 @@ func (e *ProviderError) Error() string {
 type ResponsesRequest struct {
 	SessionID string
 	Body      []byte
+	// OnAttempt is invoked immediately before each actual Responses POST. It
+	// is local instrumentation only and is never serialized or sent upstream.
+	OnAttempt func()
 }
 
 type ClientOptions struct {
@@ -183,7 +186,7 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 		sessionID = c.sessionID()
 	}
 	response, err := c.refresher.Do(ctx, c.subscription, func(attemptCtx context.Context, credential *credentials.Credential) (*http.Response, error) {
-		return c.do(attemptCtx, http.MethodPost, ResponsesURL, sessionID, body, credential, true)
+		return c.do(attemptCtx, http.MethodPost, ResponsesURL, sessionID, body, credential, true, request.OnAttempt)
 	})
 	zero(body)
 	if err != nil {
@@ -216,7 +219,7 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 func (c *Client) RefreshCatalog(ctx context.Context) ([]Model, error) {
 	sessionID := c.sessionID()
 	response, err := c.refresher.Do(ctx, c.subscription, func(attemptCtx context.Context, credential *credentials.Credential) (*http.Response, error) {
-		return c.do(attemptCtx, http.MethodGet, CatalogURL, sessionID, nil, credential, false)
+		return c.do(attemptCtx, http.MethodGet, CatalogURL, sessionID, nil, credential, false, nil)
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -279,7 +282,7 @@ func durableAuthFailure(err error) bool {
 	return errors.Is(err, oauth.ErrPermanentRefresh) && !errors.Is(err, oauth.ErrAuthStatePersistence)
 }
 
-func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, body []byte, credential *credentials.Credential, contentType bool) (*http.Response, error) {
+func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, body []byte, credential *credentials.Credential, contentType bool, onAttempt func()) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -301,6 +304,9 @@ func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, bod
 		request.Header.Set("Content-Type", "application/json")
 	} else {
 		request.Header.Set("Accept", "application/json")
+	}
+	if method == http.MethodPost && onAttempt != nil {
+		onAttempt()
 	}
 	response, err := c.httpClient.Do(request)
 	scrubIdentityHeaders(request.Header)

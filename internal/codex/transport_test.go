@@ -282,7 +282,8 @@ func TestResponses401RetryRebuildsHeadersAndBodyFromRefreshedSnapshot(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "session", Body: []byte(`{"input":["same"]}`)})
+	var reportedAttempts atomic.Int64
+	stream, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "session", Body: []byte(`{"input":["same"]}`), OnAttempt: func() { reportedAttempts.Add(1) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,6 +296,9 @@ func TestResponses401RetryRebuildsHeadersAndBodyFromRefreshedSnapshot(t *testing
 	}
 	if len(bodies) != 2 || bodies[0] != bodies[1] {
 		t.Fatalf("retry did not replay body: %q", bodies)
+	}
+	if got := reportedAttempts.Load(); got != 2 {
+		t.Fatalf("reported Responses POST attempts = %d, want 2", got)
 	}
 }
 
@@ -715,6 +719,31 @@ func TestUsageLimitSSEIsRateLimited(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "private quota details") {
 		t.Fatal("usage-limit error disclosed upstream data")
+	}
+}
+
+func TestUsageLimitSSEMessageVariantsAreRateLimited(t *testing.T) {
+	for _, message := range []string{
+		"You have reached your usage limit",
+		"Usage quota exceeded for this plan",
+		"Your weekly limit has been reached",
+		"Plan limit reached",
+	} {
+		t.Run(message, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]any{
+				"type":     "response.failed",
+				"response": map[string]any{"error": map[string]string{"message": message}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := testStream(t, "event: response.failed\ndata: "+string(payload)+"\n\n", nil)
+			_, streamErr := stream.Next()
+			var provider *ProviderError
+			if !errors.As(streamErr, &provider) || provider.Kind != ErrorRateLimit {
+				t.Fatalf("message %q error = %#v", message, streamErr)
+			}
+		})
 	}
 }
 
