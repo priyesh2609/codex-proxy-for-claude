@@ -52,6 +52,13 @@ Correlate Claude's `request_id` with the local record:
 tail -n 20 '<absolute-data-dir>/diagnostics/errors.jsonl'
 ```
 
+For a streamed failure, correlate Claude's displayed `request_id` and inspect
+only the matching JSONL line. `provider.kind` and `provider.code` identify the
+safe failure class; `stream.last_event`, `frames`, `bytes`, `elapsed_ms`, and
+`committed` locate the failure within the upstream stream. The request shape
+also records `requested_max_output_tokens`. None of these fields contain event
+payloads, prompts, tool arguments/results, credentials, or encrypted reasoning.
+
 The record contains structural counts, field presence, a request-body hash, and
 safe provider error identifiers. It deliberately excludes all message content,
 tool input/output, credentials, account IDs, headers, signatures, and encrypted

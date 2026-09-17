@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"codex-proxy-for-claude/internal/canonical"
@@ -737,7 +738,7 @@ func (s *Stream) Next() (Frame, error) {
 				return frame, nil
 			}
 			_ = s.Close()
-			return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+			return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_eof_before_terminal"}
 		}
 		content := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
 		if content == "" {
@@ -746,7 +747,7 @@ func (s *Stream) Next() (Frame, error) {
 				s.frameBytes = 0
 				if eof {
 					_ = s.Close()
-					return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+					return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_eof_before_terminal"}
 				}
 				continue
 			}
@@ -759,21 +760,21 @@ func (s *Stream) Next() (Frame, error) {
 		if strings.HasPrefix(content, ":") {
 			if eof {
 				_ = s.Close()
-				return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+				return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_eof_before_terminal"}
 			}
 			continue
 		}
 		key, value, found := strings.Cut(content, ":")
 		if !found {
 			_ = s.Close()
-			return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+			return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_invalid_field"}
 		}
 		value = strings.TrimPrefix(value, " ")
 		switch key {
 		case "event":
 			if s.event != "" {
 				_ = s.Close()
-				return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+				return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_duplicate_event_field"}
 			}
 			s.event = value
 		case "data":
@@ -781,12 +782,12 @@ func (s *Stream) Next() (Frame, error) {
 		case "id", "retry":
 		default:
 			_ = s.Close()
-			return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+			return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_invalid_field"}
 		}
 		if eof {
 			if len(s.data) == 0 {
 				_ = s.Close()
-				return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+				return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_eof_before_terminal"}
 			}
 			frame, frameErr := s.dispatch()
 			if frameErr != nil {
@@ -820,7 +821,14 @@ func (s *Stream) readLine() ([]byte, bool, error) {
 			return line, true, nil
 		}
 		if err != nil {
-			return nil, false, &ProviderError{Kind: ErrorTransport}
+			code := "sse_read_error"
+			var netError net.Error
+			if errors.As(err, &netError) && netError.Timeout() {
+				code = "sse_read_timeout"
+			} else if errors.Is(err, syscall.ECONNRESET) {
+				code = "sse_connection_reset"
+			}
+			return nil, false, &ProviderError{Kind: ErrorTransport, Code: code}
 		}
 		return line, false, nil
 	}
@@ -834,14 +842,18 @@ func (s *Stream) dispatch() (Frame, error) {
 	s.frameBytes = 0
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		_ = s.Close()
-		return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+		return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_done_before_terminal"}
 	}
 	var shape struct {
 		Type string `json:"type"`
 	}
-	if json.Unmarshal(payload, &shape) != nil || shape.Type == "" || (event != "" && event != shape.Type) {
+	if json.Unmarshal(payload, &shape) != nil || shape.Type == "" {
 		_ = s.Close()
-		return Frame{}, &ProviderError{Kind: ErrorMalformedStream}
+		return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_invalid_json"}
+	}
+	if event != "" && event != shape.Type {
+		_ = s.Close()
+		return Frame{}, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_event_mismatch"}
 	}
 	if event == "" {
 		event = shape.Type
@@ -868,47 +880,47 @@ func (s *Stream) validateIdentities(event string, payload []byte) error {
 			Item json.RawMessage `json:"item"`
 		}
 		if json.Unmarshal(payload, &envelope) != nil || !jsonObject(envelope.Item) {
-			return &ProviderError{Kind: ErrorMalformedStream}
+			return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_output_item_invalid"}
 		}
 		var item struct {
 			ID string `json:"id"`
 		}
 		if json.Unmarshal(envelope.Item, &item) != nil || strings.TrimSpace(item.ID) == "" {
-			return &ProviderError{Kind: ErrorMalformedStream}
+			return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_output_item_invalid"}
 		}
 		if _, duplicate := s.seenItems[item.ID]; duplicate {
-			return &ProviderError{Kind: ErrorMalformedStream}
+			return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_duplicate_item"}
 		}
 		s.seenItems[item.ID] = struct{}{}
 	}
 	if event == "response.completed" {
 		response, err := terminalResponse(payload)
 		if err != nil {
-			return &ProviderError{Kind: ErrorMalformedStream}
+			return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_terminal_shape_invalid"}
 		}
 		var completed struct {
 			Output json.RawMessage `json:"output"`
 		}
 		if json.Unmarshal(response, &completed) != nil || !jsonArray(completed.Output) {
-			return &ProviderError{Kind: ErrorMalformedStream}
+			return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_terminal_shape_invalid"}
 		}
 		var items []json.RawMessage
 		if json.Unmarshal(completed.Output, &items) != nil {
-			return &ProviderError{Kind: ErrorMalformedStream}
+			return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_terminal_shape_invalid"}
 		}
 		seen := make(map[string]struct{}, len(items))
 		for _, rawItem := range items {
 			if !jsonObject(rawItem) {
-				return &ProviderError{Kind: ErrorMalformedStream}
+				return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_terminal_shape_invalid"}
 			}
 			var item struct {
 				ID string `json:"id"`
 			}
 			if json.Unmarshal(rawItem, &item) != nil || strings.TrimSpace(item.ID) == "" {
-				return &ProviderError{Kind: ErrorMalformedStream}
+				return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_terminal_shape_invalid"}
 			}
 			if _, duplicate := seen[item.ID]; duplicate {
-				return &ProviderError{Kind: ErrorMalformedStream}
+				return &ProviderError{Kind: ErrorMalformedStream, Code: "sse_duplicate_terminal_item"}
 			}
 			seen[item.ID] = struct{}{}
 		}
@@ -926,7 +938,7 @@ func terminalResponse(payload []byte) (json.RawMessage, error) {
 		Response json.RawMessage `json:"response"`
 	}
 	if json.Unmarshal(payload, &envelope) != nil || !jsonObject(envelope.Response) {
-		return nil, &ProviderError{Kind: ErrorMalformedStream}
+		return nil, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_terminal_shape_invalid"}
 	}
 	return envelope.Response, nil
 }

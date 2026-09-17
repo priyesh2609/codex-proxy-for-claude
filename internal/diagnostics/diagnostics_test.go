@@ -96,10 +96,11 @@ func TestFileReporterWritesBoundedSanitizedErrorEvent(t *testing.T) {
 		Alias: "gpt-claude-pro-5-6-sol-normal[1m]", ActualModel: "gpt-5.6-sol",
 		ErrorType: "invalid_request_error",
 		Provider: diagnostics.ProviderError{
-			Type: "invalid_request_error", Code: "missing_required_parameter", Param: "input[2].output",
+			Kind: "malformed_stream", Type: "invalid_request_error", Code: "missing_required_parameter", Param: "input[2].output",
 			Message: "Missing required parameter: 'input[2].output'.",
 		},
-		Shape: diagnostics.RequestShape{Model: "gpt-5.6-sol", InputItems: 3, MissingRequired: []string{"input[2].output"}},
+		Stream: diagnostics.StreamFailure{LastEvent: "response.output_text.delta", Frames: 47, Bytes: 8192, ElapsedMillis: 412300, Committed: true},
+		Shape:  diagnostics.RequestShape{Model: "gpt-5.6-sol", RequestedMaxOutputTokens: 32768, InputItems: 3, MissingRequired: []string{"input[2].output"}},
 	})
 	reporter.Capture(diagnostics.Event{Timestamp: now, RequestID: "success", Status: 200})
 	if err := reporter.Close(context.Background()); err != nil {
@@ -124,7 +125,10 @@ func TestFileReporterWritesBoundedSanitizedErrorEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 1 || !strings.Contains(lines[0], `"param":"input[2].output"`) || !strings.Contains(lines[0], `"request_id":"request-1"`) {
+	if len(lines) != 1 || !strings.Contains(lines[0], `"kind":"malformed_stream"`) || !strings.Contains(lines[0], `"param":"input[2].output"`) ||
+		!strings.Contains(lines[0], `"last_event":"response.output_text.delta"`) || !strings.Contains(lines[0], `"frames":47`) ||
+		!strings.Contains(lines[0], `"elapsed_ms":412300`) || !strings.Contains(lines[0], `"committed":true`) ||
+		!strings.Contains(lines[0], `"requested_max_output_tokens":32768`) || !strings.Contains(lines[0], `"request_id":"request-1"`) {
 		t.Fatalf("diagnostic lines=%q", lines)
 	}
 	for _, forbidden := range []string{"Bearer ", "cdx_", "access_token", "refresh_token", "encrypted_content"} {

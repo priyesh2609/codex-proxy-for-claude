@@ -35,6 +35,18 @@ func (err *StreamError) Kind() string {
 	return StreamMalformed
 }
 
+func (err *StreamError) Code() string {
+	if err == nil {
+		return "translator_malformed_stream"
+	}
+	switch err.kind {
+	case "delta", "duplicate", "failed", "item", "json", "ordering", "part", "terminal", "usage":
+		return "translator_" + err.kind
+	default:
+		return "translator_malformed_stream"
+	}
+}
+
 func streamError(kind string) error { return &StreamError{kind: kind} }
 
 type EventOptions struct {

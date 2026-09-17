@@ -250,6 +250,11 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		}
 		initialUsage := h.messageStartUsage(request, pipeline)
 		if shape, shapeErr := diagnostics.SummarizeResponses(translation.Body); shapeErr == nil {
+			if request.MaxOutputTokens != nil {
+				shape.RequestedMaxOutputTokens = *request.MaxOutputTokens
+			} else if request.MaxTokens != nil {
+				shape.RequestedMaxOutputTokens = *request.MaxTokens
+			}
 			httpserver.SetRequestShape(r.Context(), shape)
 		}
 		state.promptCacheKey = translation.PromptCacheKey
@@ -362,6 +367,14 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 				attempts = append(attempts, outcome)
 				continue
 			}
+			elapsedMillis := time.Since(startedAt).Milliseconds()
+			if elapsedMillis < 0 {
+				elapsedMillis = 0
+			}
+			httpserver.SetRequestStreamFailure(r.Context(), diagnostics.StreamFailure{
+				LastEvent: result.lastEvent, Frames: result.frames, Bytes: result.bytes,
+				ElapsedMillis: elapsedMillis, Committed: result.committed,
+			})
 			state.origin = meter.OriginProvider
 			if result.committed {
 				h.recordProviderError(r.Context(), failure)
@@ -369,6 +382,9 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 				state.status, state.errorType, message = providerResponse(failure)
 				if imageUnsupported(message) {
 					state.addDiagnostic(r.Context(), meter.DiagnosticImageUnsupported)
+				}
+				if correlation := requestID(r); correlation != "" {
+					message += " (request_id=" + correlation + ")"
 				}
 				writeStreamError(w, state.errorType, message)
 			} else {
@@ -402,6 +418,9 @@ type consumeResult struct {
 	committed    bool
 	downstream   bool
 	diagnostics  []string
+	lastEvent    string
+	frames       int
+	bytes        int
 }
 
 func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streaming bool, stream FrameStream, pipeline canonical.PipelineContext, requestedModel string, names translate.ToolNameMap, initialUsage canonical.Usage, started time.Time, subscription credentials.Subscription, upstreamAttempts *atomic.Int64) consumeResult {
@@ -423,6 +442,9 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			result.err = err
 			return result
 		}
+		result.lastEvent = frame.Event
+		result.frames++
+		result.bytes += len(frame.Data)
 		if result.ttft == nil {
 			millis := time.Since(started).Milliseconds()
 			if millis < 0 {
@@ -603,7 +625,7 @@ func (h *Handler) recordProviderError(ctx context.Context, err error) *codex.Pro
 		return nil
 	}
 	httpserver.SetRequestProviderError(ctx, diagnostics.ProviderError{
-		Type: provider.Type, Code: provider.Code, Param: provider.Param, Message: provider.Message,
+		Kind: provider.Kind, Type: provider.Type, Code: provider.Code, Param: provider.Param, Message: provider.Message,
 	})
 	return provider
 }
@@ -778,14 +800,28 @@ func providerErrorKind(err error) string {
 }
 
 func classifiedStreamFailure(err error) error {
-	if isProviderFailure(err) {
-		return err
+	var provider *codex.ProviderError
+	if errors.As(err, &provider) {
+		if provider.Code != "" {
+			return err
+		}
+		copy := *provider
+		copy.Code = "unclassified_stream_error"
+		return &copy
 	}
 	var streamError interface{ Kind() string }
-	if errors.As(err, &streamError) && streamError.Kind() == translate.StreamFailed {
-		return &codex.ProviderError{Kind: codex.ErrorUpstream5xx}
+	if errors.As(err, &streamError) {
+		code := "translator_malformed_stream"
+		var coded interface{ Code() string }
+		if errors.As(err, &coded) && coded.Code() != "" {
+			code = coded.Code()
+		}
+		if streamError.Kind() == translate.StreamFailed {
+			return &codex.ProviderError{Kind: codex.ErrorUpstream5xx, Code: code}
+		}
+		return &codex.ProviderError{Kind: codex.ErrorMalformedStream, Code: code}
 	}
-	return &codex.ProviderError{Kind: codex.ErrorMalformedStream}
+	return &codex.ProviderError{Kind: codex.ErrorMalformedStream, Code: "unclassified_stream_error"}
 }
 
 func subscriptionPointer(value credentials.Subscription) *credentials.Subscription {

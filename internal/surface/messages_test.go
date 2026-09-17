@@ -517,6 +517,17 @@ func TestBufferedMalformedStreamRetriesButCommittedStreamDoesNot(t *testing.T) {
 	if streamed.Header().Get("X-Codex-Proxy-Subscription") != "pro" || streamed.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "1" {
 		t.Fatalf("committed failure evidence headers = %#v", streamed.Header())
 	}
+	requestID := streamed.Header().Get("X-Request-ID")
+	if requestID == "" || !strings.Contains(streamed.Body.String(), "request_id="+requestID) {
+		t.Fatalf("streamed failure omitted correlation id: id=%q body=%s", requestID, streamed.Body.String())
+	}
+	events := h.logs.snapshot()
+	if len(events) != 2 || events[1].Provider.Kind != codex.ErrorMalformedStream || events[1].Provider.Code != "unclassified_stream_error" {
+		t.Fatalf("stream failure classification=%#v", events)
+	}
+	if events[1].Stream.LastEvent != "response.output_item.done" || events[1].Stream.Frames != 1 || events[1].Stream.Bytes == 0 || !events[1].Stream.Committed {
+		t.Fatalf("stream failure position=%#v", events[1].Stream)
+	}
 }
 
 func TestLocalAcquireRaceExcludesTargetAndUsesSiblingWithoutBreakerStrike(t *testing.T) {
@@ -1054,7 +1065,7 @@ func TestMissingRequiredParameterReturnsSafeParamAndCorrelationID(t *testing.T) 
 		},
 	}
 	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
-	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","max_tokens":32768,"messages":[{"role":"user","content":"hi"}]}`))
 	requestID := response.Header().Get("X-Request-ID")
 	if response.Code != http.StatusBadRequest || requestID == "" ||
 		!strings.Contains(response.Body.String(), "param=input[2].output") ||
@@ -1065,7 +1076,7 @@ func TestMissingRequiredParameterReturnsSafeParamAndCorrelationID(t *testing.T) 
 	if len(events) != 1 || events[0].Provider.Code != "missing_required_parameter" || events[0].Provider.Param != "input[2].output" {
 		t.Fatalf("provider completion=%#v", events)
 	}
-	if events[0].Shape.Model != "gpt-5.5" || events[0].Shape.InputTypes["message"] != 1 || len(events[0].Shape.MissingRequired) != 0 {
+	if events[0].Shape.Model != "gpt-5.5" || events[0].Shape.RequestedMaxOutputTokens != 32768 || events[0].Shape.InputTypes["message"] != 1 || len(events[0].Shape.MissingRequired) != 0 {
 		t.Fatalf("request shape=%#v", events[0].Shape)
 	}
 }

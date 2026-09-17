@@ -28,36 +28,46 @@ const (
 )
 
 type RequestShape struct {
-	BodyBytes             int            `json:"body_bytes"`
-	BodySHA256            string         `json:"body_sha256"`
-	TopLevelKeys          []string       `json:"top_level_keys,omitempty"`
-	Model                 string         `json:"model,omitempty"`
-	Stream                bool           `json:"stream"`
-	ServiceTier           string         `json:"service_tier,omitempty"`
-	ReasoningEffort       string         `json:"reasoning_effort,omitempty"`
-	PromptCacheKeyPresent bool           `json:"prompt_cache_key_present"`
-	InstructionsPresent   bool           `json:"instructions_present"`
-	InstructionsBytes     int            `json:"instructions_bytes"`
-	InputItems            int            `json:"input_items"`
-	InputTypes            map[string]int `json:"input_types,omitempty"`
-	TextParts             int            `json:"text_parts"`
-	TextBytes             int            `json:"text_bytes"`
-	ImageParts            int            `json:"image_parts"`
-	FunctionCalls         int            `json:"function_calls"`
-	FunctionOutputs       int            `json:"function_outputs"`
-	ToolArgumentBytes     int            `json:"tool_argument_bytes"`
-	ToolOutputBytes       int            `json:"tool_output_bytes"`
-	ReasoningItems        int            `json:"reasoning_items"`
-	ToolDefinitions       int            `json:"tool_definitions"`
-	ToolNames             []string       `json:"tool_names,omitempty"`
-	MissingRequired       []string       `json:"missing_required,omitempty"`
+	BodyBytes                int            `json:"body_bytes"`
+	BodySHA256               string         `json:"body_sha256"`
+	TopLevelKeys             []string       `json:"top_level_keys,omitempty"`
+	Model                    string         `json:"model,omitempty"`
+	Stream                   bool           `json:"stream"`
+	ServiceTier              string         `json:"service_tier,omitempty"`
+	ReasoningEffort          string         `json:"reasoning_effort,omitempty"`
+	RequestedMaxOutputTokens int64          `json:"requested_max_output_tokens,omitempty"`
+	PromptCacheKeyPresent    bool           `json:"prompt_cache_key_present"`
+	InstructionsPresent      bool           `json:"instructions_present"`
+	InstructionsBytes        int            `json:"instructions_bytes"`
+	InputItems               int            `json:"input_items"`
+	InputTypes               map[string]int `json:"input_types,omitempty"`
+	TextParts                int            `json:"text_parts"`
+	TextBytes                int            `json:"text_bytes"`
+	ImageParts               int            `json:"image_parts"`
+	FunctionCalls            int            `json:"function_calls"`
+	FunctionOutputs          int            `json:"function_outputs"`
+	ToolArgumentBytes        int            `json:"tool_argument_bytes"`
+	ToolOutputBytes          int            `json:"tool_output_bytes"`
+	ReasoningItems           int            `json:"reasoning_items"`
+	ToolDefinitions          int            `json:"tool_definitions"`
+	ToolNames                []string       `json:"tool_names,omitempty"`
+	MissingRequired          []string       `json:"missing_required,omitempty"`
 }
 
 type ProviderError struct {
+	Kind    string `json:"kind,omitempty"`
 	Type    string `json:"type,omitempty"`
 	Code    string `json:"code,omitempty"`
 	Param   string `json:"param,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+type StreamFailure struct {
+	LastEvent     string `json:"last_event,omitempty"`
+	Frames        int    `json:"frames"`
+	Bytes         int    `json:"bytes"`
+	ElapsedMillis int64  `json:"elapsed_ms"`
+	Committed     bool   `json:"committed"`
 }
 
 type Event struct {
@@ -70,6 +80,7 @@ type Event struct {
 	ErrorType    string        `json:"error_type,omitempty"`
 	Diagnostics  []string      `json:"diagnostics,omitempty"`
 	Provider     ProviderError `json:"provider,omitempty"`
+	Stream       StreamFailure `json:"stream,omitempty"`
 	Shape        RequestShape  `json:"request_shape,omitempty"`
 }
 
@@ -93,6 +104,7 @@ func SummarizeResponses(body []byte) (RequestShape, error) {
 	shape.Model = decodedSafeString(root["model"])
 	_ = json.Unmarshal(root["stream"], &shape.Stream)
 	shape.ServiceTier = decodedSafeString(root["service_tier"])
+	_ = json.Unmarshal(root["max_output_tokens"], &shape.RequestedMaxOutputTokens)
 	shape.PromptCacheKeyPresent = nonemptyString(root["prompt_cache_key"])
 	if instructions, ok := decodedString(root["instructions"]); ok {
 		shape.InstructionsPresent = true
@@ -670,6 +682,7 @@ func sanitizeEvent(event Event, now time.Time) Event {
 	}
 	event.Diagnostics = diagnostics
 	event.Provider.Type = safeIdentifier(event.Provider.Type, 64)
+	event.Provider.Kind = safeIdentifier(event.Provider.Kind, 64)
 	event.Provider.Code = safeIdentifier(event.Provider.Code, 64)
 	event.Provider.Param = safeParameter(event.Provider.Param)
 	if event.Provider.Code == "missing_required_parameter" && event.Provider.Param != "" {
@@ -677,12 +690,17 @@ func sanitizeEvent(event Event, now time.Time) Event {
 	} else {
 		event.Provider.Message = ""
 	}
+	event.Stream.LastEvent = safeIdentifier(event.Stream.LastEvent, 128)
+	event.Stream.Frames = nonNegative(event.Stream.Frames)
+	event.Stream.Bytes = nonNegative(event.Stream.Bytes)
+	event.Stream.ElapsedMillis = int64(nonNegativeInt64(event.Stream.ElapsedMillis))
 	event.Shape = sanitizeRequestShape(event.Shape)
 	return event
 }
 
 func sanitizeRequestShape(shape RequestShape) RequestShape {
 	shape.BodyBytes = nonNegative(shape.BodyBytes)
+	shape.RequestedMaxOutputTokens = nonNegativeInt64(shape.RequestedMaxOutputTokens)
 	if len(shape.BodySHA256) != sha256.Size*2 {
 		shape.BodySHA256 = ""
 	} else {
@@ -741,6 +759,13 @@ func sanitizeIdentifiers(values []string, maximum, limit int) []string {
 }
 
 func nonNegative(value int) int {
+	if value < 0 {
+		return 0
+	}
+	return value
+}
+
+func nonNegativeInt64(value int64) int64 {
 	if value < 0 {
 		return 0
 	}

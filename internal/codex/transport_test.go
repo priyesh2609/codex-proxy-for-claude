@@ -602,12 +602,12 @@ func TestStreamRejectsMalformedAndOversizedInput(t *testing.T) {
 		input string
 		code  string
 	}{
-		"corrupt JSON":   {input: "data: not-json\n\n"},
-		"field":          {input: "data broken\n\n"},
-		"event mismatch": {input: "event: response.created\ndata: {\"type\":\"response.completed\"}\n\n"},
+		"corrupt JSON":   {input: "data: not-json\n\n", code: "sse_invalid_json"},
+		"field":          {input: "data broken\n\n", code: "sse_invalid_field"},
+		"event mismatch": {input: "event: response.created\ndata: {\"type\":\"response.completed\"}\n\n", code: "sse_event_mismatch"},
 		"duplicate item": {input: "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"same\"}}\n\n" +
-			"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"same\"}}\n\n"},
-		"duplicate terminal output": {input: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"same\"},{\"id\":\"same\"}]}}\n\n"},
+			"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"same\"}}\n\n", code: "sse_duplicate_item"},
+		"duplicate terminal output": {input: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"same\"},{\"id\":\"same\"}]}}\n\n", code: "sse_duplicate_terminal_item"},
 		"overlong line":             {input: "data: " + strings.Repeat("x", MaxLineBytes+1) + "\n\n", code: "sse_line_too_large"},
 		"overlong frame":            {input: strings.Repeat("data: x\n", MaxFrameBytes/8+2) + "\n", code: "sse_frame_too_large"},
 		"overlong total":            {input: strings.Repeat(": x\n\n", MaxBodyBytes/5+2), code: "sse_body_too_large"},
@@ -633,29 +633,35 @@ func TestStreamRejectsMalformedAndOversizedInput(t *testing.T) {
 }
 
 func TestStreamRejectsInvalidCompletionShapesImmediately(t *testing.T) {
-	tests := map[string]string{
-		"done missing item id":        "data: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n",
-		"done blank item id":          "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"  \"}}\n\n",
-		"completed missing response":  "data: {\"type\":\"response.completed\"}\n\n",
-		"completed null response":     "data: {\"type\":\"response.completed\",\"response\":null}\n\n",
-		"completed missing output":    "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
-		"completed null output":       "data: {\"type\":\"response.completed\",\"response\":{\"output\":null}}\n\n",
-		"completed wrong output":      "data: {\"type\":\"response.completed\",\"response\":{\"output\":{}}}\n\n",
-		"completed object without id": "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{}]}}\n\n",
-		"completed null item":         "data: {\"type\":\"response.completed\",\"response\":{\"output\":[null]}}\n\n",
-		"completed blank item id":     "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"  \"}]}}\n\n",
-		"failed missing response":     "data: {\"type\":\"response.failed\"}\n\n",
-		"failed null response":        "data: {\"type\":\"response.failed\",\"response\":null}\n\n",
-		"incomplete wrong response":   "data: {\"type\":\"response.incomplete\",\"response\":[]}\n\n",
-		"truncated terminal":          "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]",
+	tests := map[string]struct {
+		input string
+		code  string
+	}{
+		"done missing item id":        {input: "data: {\"type\":\"response.output_item.done\",\"item\":{}}\n\n", code: "sse_output_item_invalid"},
+		"done blank item id":          {input: "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"  \"}}\n\n", code: "sse_output_item_invalid"},
+		"completed missing response":  {input: "data: {\"type\":\"response.completed\"}\n\n", code: "sse_terminal_shape_invalid"},
+		"completed null response":     {input: "data: {\"type\":\"response.completed\",\"response\":null}\n\n", code: "sse_terminal_shape_invalid"},
+		"completed missing output":    {input: "data: {\"type\":\"response.completed\",\"response\":{}}\n\n", code: "sse_terminal_shape_invalid"},
+		"completed null output":       {input: "data: {\"type\":\"response.completed\",\"response\":{\"output\":null}}\n\n", code: "sse_terminal_shape_invalid"},
+		"completed wrong output":      {input: "data: {\"type\":\"response.completed\",\"response\":{\"output\":{}}}\n\n", code: "sse_terminal_shape_invalid"},
+		"completed object without id": {input: "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{}]}}\n\n", code: "sse_terminal_shape_invalid"},
+		"completed null item":         {input: "data: {\"type\":\"response.completed\",\"response\":{\"output\":[null]}}\n\n", code: "sse_terminal_shape_invalid"},
+		"completed blank item id":     {input: "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"  \"}]}}\n\n", code: "sse_terminal_shape_invalid"},
+		"failed missing response":     {input: "data: {\"type\":\"response.failed\"}\n\n", code: "sse_terminal_shape_invalid"},
+		"failed null response":        {input: "data: {\"type\":\"response.failed\",\"response\":null}\n\n", code: "sse_terminal_shape_invalid"},
+		"incomplete wrong response":   {input: "data: {\"type\":\"response.incomplete\",\"response\":[]}\n\n", code: "sse_terminal_shape_invalid"},
+		"truncated terminal":          {input: "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]", code: "sse_invalid_json"},
 	}
-	for name, input := range tests {
+	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			stream := testStream(t, input, nil)
+			stream := testStream(t, test.input, nil)
 			_, err := stream.Next()
 			var provider *ProviderError
 			if !errors.As(err, &provider) || provider.Kind != ErrorMalformedStream {
 				t.Fatalf("first frame error = %v, want malformed stream", err)
+			}
+			if provider.Code != test.code {
+				t.Fatalf("code = %q, want %q", provider.Code, test.code)
 			}
 		})
 	}
@@ -692,6 +698,11 @@ func TestStreamReadErrorAndCancellationCloseBody(t *testing.T) {
 	stream := testStreamReader(t, &errorReadCloser{}, nil)
 	if _, err := stream.Next(); err == nil {
 		t.Fatal("body read error was accepted")
+	} else {
+		var provider *ProviderError
+		if !errors.As(err, &provider) || provider.Kind != ErrorTransport || provider.Code != "sse_read_error" {
+			t.Fatalf("read error = %#v, want classified transport error", err)
+		}
 	}
 
 	for range 50 {

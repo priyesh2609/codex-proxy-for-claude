@@ -187,18 +187,19 @@ func TestEventTranslatorRejectsMalformedOrderingAndFailuresSafely(t *testing.T) 
 	tests := []struct {
 		name   string
 		frames []codex.Frame
+		code   string
 	}{
-		{"malformed JSON", []codex.Frame{{Event: "x", Data: []byte(`{"type":`)}}},
-		{"event mismatch", []codex.Frame{{Event: "response.created", Data: []byte(`{"type":"response.completed","response":{}}`)}}},
-		{"missing item id", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"type":"message"}`)}},
-		{"duplicate start", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`)}},
-		{"duplicate index", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_item.added", `"output_index":0,"item":{"id":"y","type":"message"}`)}},
-		{"cross item delta", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"y","delta":"bad"`)}},
-		{"duplicate completion", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"message","content":[]}`), frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"message","content":[]}`)}},
-		{"incomplete active item", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.completed", `"response":{"status":"completed","output":[]}`)}},
-		{"bad function arguments", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{"}`)}},
-		{"unknown function name", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{}"}`)}},
-		{"missing content index", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_text.delta", `"output_index":0,"item_id":"x","delta":"bad"`)}},
+		{"malformed JSON", []codex.Frame{{Event: "x", Data: []byte(`{"type":`)}}, "translator_json"},
+		{"event mismatch", []codex.Frame{{Event: "response.created", Data: []byte(`{"type":"response.completed","response":{}}`)}}, "translator_json"},
+		{"missing item id", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"type":"message"}`)}, "translator_item"},
+		{"duplicate start", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`)}, "translator_ordering"},
+		{"duplicate index", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_item.added", `"output_index":0,"item":{"id":"y","type":"message"}`)}, "translator_ordering"},
+		{"cross item delta", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"y","delta":"bad"`)}, "translator_ordering"},
+		{"duplicate completion", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"message","content":[]}`), frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"message","content":[]}`)}, "translator_ordering"},
+		{"incomplete active item", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.completed", `"response":{"status":"completed","output":[]}`)}, "translator_ordering"},
+		{"bad function arguments", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{"}`)}, "translator_item"},
+		{"unknown function name", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{}"}`)}, "translator_item"},
+		{"missing content index", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_text.delta", `"output_index":0,"item_id":"x","delta":"bad"`)}, "translator_ordering"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -219,6 +220,9 @@ func TestEventTranslatorRejectsMalformedOrderingAndFailuresSafely(t *testing.T) 
 			}
 			if streamError.Kind() == "" {
 				t.Fatal("typed stream error omitted its safe kind")
+			}
+			if streamError.Code() != test.code {
+				t.Fatalf("diagnostic code=%q want=%q", streamError.Code(), test.code)
 			}
 		})
 	}

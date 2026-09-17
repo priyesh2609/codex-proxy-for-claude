@@ -49,6 +49,7 @@ type RequestCompletion struct {
 	ErrorType    string                    `json:"error_type,omitempty"`
 	Diagnostics  []string                  `json:"diagnostics,omitempty"`
 	Provider     diagnostics.ProviderError `json:"provider,omitempty"`
+	Stream       diagnostics.StreamFailure `json:"stream,omitempty"`
 	Shape        diagnostics.RequestShape  `json:"request_shape,omitempty"`
 }
 
@@ -72,6 +73,7 @@ type requestAudit struct {
 	status       int
 	errorType    string
 	provider     diagnostics.ProviderError
+	stream       diagnostics.StreamFailure
 	shape        diagnostics.RequestShape
 	diagnostics  map[string]struct{}
 }
@@ -177,6 +179,16 @@ func SetRequestProviderError(ctx context.Context, provider diagnostics.ProviderE
 	audit.mu.Unlock()
 }
 
+func SetRequestStreamFailure(ctx context.Context, stream diagnostics.StreamFailure) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.stream = stream
+	audit.mu.Unlock()
+}
+
 func SetRequestShape(ctx context.Context, shape diagnostics.RequestShape) {
 	audit := requestAuditFromContext(ctx)
 	if audit == nil {
@@ -221,7 +233,7 @@ func auditSnapshot(ctx context.Context) RequestCompletion {
 	return RequestCompletion{
 		Subscription: audit.subscription, Alias: audit.alias, ActualModel: audit.actualModel,
 		Status: audit.status, ErrorType: audit.errorType, Diagnostics: diagnostics,
-		Provider: audit.provider, Shape: cloneRequestShape(audit.shape),
+		Provider: audit.provider, Stream: audit.stream, Shape: cloneRequestShape(audit.shape),
 	}
 }
 
