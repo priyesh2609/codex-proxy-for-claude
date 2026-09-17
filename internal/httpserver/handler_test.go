@@ -214,6 +214,32 @@ func TestMiddlewareRejectsMalformedUnknownAndRevokedKeysButLeavesOperationsOpen(
 	}
 }
 
+func TestAuthenticationFailureLogsCanonicalEndpointWithoutPathTail(t *testing.T) {
+	database, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	recorder := meter.NewRecorder(database, meter.RecorderOptions{})
+	handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{Recorder: recorder})
+	secretTail := strings.Repeat("credential-shaped-path-tail", 64)
+	request := httptest.NewRequest(http.MethodGet, "/s/enterprise/anthropic/v1/"+secretTail, nil)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var endpoint string
+	if err := database.QueryRow(`SELECT incoming_endpoint FROM request_log`).Scan(&endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if endpoint != "/s/enterprise/anthropic/unknown" || strings.Contains(endpoint, secretTail) || len(endpoint) > 64 {
+		t.Fatalf("incoming endpoint was not bounded and canonical: %q", endpoint)
+	}
+}
+
 func assertAuthenticationError(t *testing.T, response *httptest.ResponseRecorder) {
 	t.Helper()
 	if response.Code != http.StatusUnauthorized {

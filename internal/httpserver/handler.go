@@ -291,9 +291,36 @@ func writeClientCanceled(w http.ResponseWriter) {
 }
 
 func isProtectedAnthropicPath(path string) bool {
-	return path == "/anthropic" || strings.HasPrefix(path, "/anthropic/") ||
-		path == "/s/pro/anthropic" || strings.HasPrefix(path, "/s/pro/anthropic/") ||
-		path == "/s/enterprise/anthropic" || strings.HasPrefix(path, "/s/enterprise/anthropic/")
+	_, ok := CanonicalAnthropicEndpoint(path)
+	return ok
+}
+
+// CanonicalAnthropicEndpoint returns a bounded route identifier for protected
+// Anthropic paths. Dynamic model identifiers and unknown path tails are never
+// retained in request logs.
+func CanonicalAnthropicEndpoint(path string) (string, bool) {
+	for _, base := range []string{"/anthropic", "/s/pro/anthropic", "/s/enterprise/anthropic"} {
+		if path == base {
+			return base + "/unknown", true
+		}
+		rest, ok := strings.CutPrefix(path, base+"/")
+		if !ok {
+			continue
+		}
+		switch {
+		case rest == "v1/messages":
+			return base + "/v1/messages", true
+		case rest == "v1/messages/count_tokens":
+			return base + "/v1/messages/count_tokens", true
+		case rest == "v1/models":
+			return base + "/v1/models", true
+		case strings.HasPrefix(rest, "v1/models/"):
+			return base + "/v1/models/{model}", true
+		default:
+			return base + "/unknown", true
+		}
+	}
+	return "", false
 }
 
 func clientKeyToken(header http.Header) (string, bool) {
@@ -556,7 +583,8 @@ func pathSubscription(path string) *credentials.Subscription {
 }
 
 func recordAudit(r *http.Request, recorder *meter.Recorder, key *clientkeys.Record, subscription *credentials.Subscription, status int, origin meter.LogOrigin, errorType string, upstream *string) {
-	if recorder == nil || RequestLogged(r.Context()) || !isProtectedAnthropicPath(r.URL.Path) {
+	incomingEndpoint, protected := CanonicalAnthropicEndpoint(r.URL.Path)
+	if recorder == nil || RequestLogged(r.Context()) || !protected {
 		return
 	}
 	var user, device, application *string
@@ -576,7 +604,7 @@ func recordAudit(r *http.Request, recorder *meter.Recorder, key *clientkeys.Reco
 	recorder.RecordRequestLog(ctx, meter.RequestLogRow{
 		RequestID: requestID, User: user, Device: device, Application: application,
 		Surface: meter.SurfaceAnthropic, Subscription: subscription, Origin: origin,
-		Status: status, ErrorType: errorPointer, IncomingEndpoint: r.URL.Path, UpstreamEndpoint: upstream,
+		Status: status, ErrorType: errorPointer, IncomingEndpoint: incomingEndpoint, UpstreamEndpoint: upstream,
 		Diagnostics: diagnostics,
 	})
 	MarkRequestLogged(r.Context())

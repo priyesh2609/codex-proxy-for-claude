@@ -438,6 +438,46 @@ func TestModelDetailUnknownAndCountTokensAreNativeAnthropic(t *testing.T) {
 	}
 }
 
+func TestRequestLogUsesCanonicalBoundedEndpointIdentifiers(t *testing.T) {
+	secretTail := strings.Repeat("credential-shaped-path-tail", 64)
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: textFrames("ok", 1, 1)}, nil
+		},
+	}
+	for _, test := range []struct {
+		name   string
+		method string
+		path   string
+		body   []byte
+		want   string
+	}{
+		{name: "messages", method: http.MethodPost, path: "/anthropic/v1/messages", body: []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`), want: "/anthropic/v1/messages"},
+		{name: "count pinned", method: http.MethodPost, path: "/s/pro/anthropic/v1/messages/count_tokens", body: []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`), want: "/s/pro/anthropic/v1/messages/count_tokens"},
+		{name: "models pinned", method: http.MethodGet, path: "/s/enterprise/anthropic/v1/models", want: "/s/enterprise/anthropic/v1/models"},
+		{name: "model detail", method: http.MethodGet, path: "/anthropic/v1/models/" + secretTail, want: "/anthropic/v1/models/{model}"},
+		{name: "unknown pinned", method: http.MethodGet, path: "/s/pro/anthropic/v1/" + secretTail, want: "/s/pro/anthropic/unknown"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+			response := h.request(test.method, test.path, test.body)
+			if response.Code < 200 || response.Code > 499 {
+				t.Fatalf("unexpected status=%d body=%s", response.Code, response.Body.String())
+			}
+			var got string
+			if err := h.db.QueryRow(`SELECT incoming_endpoint FROM request_log`).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != test.want {
+				t.Fatalf("incoming endpoint=%q, want %q", got, test.want)
+			}
+			if len(got) > 64 || strings.Contains(got, secretTail) {
+				t.Fatalf("incoming endpoint retained an unbounded path tail: %q", got)
+			}
+		})
+	}
+}
+
 func TestUnknownModelIsNotCopiedIntoCompletionLog(t *testing.T) {
 	h := newHarness(t, testConfig(), testCatalogs())
 	unknown := strings.Repeat("credential-shaped-model", 64)
@@ -477,7 +517,7 @@ func TestCountTokensDoesNotCreateOrRefreshSessionAffinity(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages/count_tokens", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
 	request.Header.Set("x-api-key", h.token)
 	request.Header.Set("content-type", "application/json")
-	request.Header.Set("x-claude-code-session-id", "count-session")
+	request.Header.Set("x-claude-code-session-id", "00000000-0000-4000-8000-000000000020")
 	response := httptest.NewRecorder()
 	h.handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -489,7 +529,7 @@ func TestCountTokensDoesNotCreateOrRefreshSessionAffinity(t *testing.T) {
 	if target, ok := h.affinity.Get("existing"); !ok || target != "enterprise:gpt-5.5" {
 		t.Fatalf("existing affinity changed: %q %v", target, ok)
 	}
-	if _, ok := h.affinity.Get("count-session"); ok {
+	if _, ok := h.affinity.Get("00000000-0000-4000-8000-000000000020"); ok {
 		t.Fatal("count_tokens created session affinity")
 	}
 }

@@ -83,6 +83,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid api key")
 		return
 	}
+	if _, ok := canonicalizeClaudeSessionID(r.Header); !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid request")
+		return
+	}
 	switch {
 	case r.Method == http.MethodGet && endpoint == "models":
 		h.listModels(w, pathSubscription)
@@ -95,6 +99,40 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, "not_found_error", "endpoint not found")
 	}
+}
+
+func canonicalizeClaudeSessionID(header http.Header) (string, bool) {
+	values := make([]string, 0, 1)
+	for name, candidates := range header {
+		if strings.EqualFold(name, "x-claude-code-session-id") {
+			values = append(values, candidates...)
+			delete(header, name)
+		}
+	}
+	if len(values) == 0 || (len(values) == 1 && values[0] == "") {
+		return "", true
+	}
+	if len(values) != 1 || !canonicalUUID(values[0]) {
+		return "", false
+	}
+	canonical := strings.ToLower(values[0])
+	header.Set("x-claude-code-session-id", canonical)
+	return canonical, true
+}
+
+func canonicalUUID(value string) bool {
+	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+		return false
+	}
+	for index, character := range []byte(value) {
+		if index == 8 || index == 13 || index == 18 || index == 23 {
+			continue
+		}
+		if !((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 type messageState struct {
@@ -520,6 +558,10 @@ func (h *Handler) recordMessageLog(r *http.Request, key *clientkeys.Record, stat
 		value := codex.ResponsesURL
 		upstream = &value
 	}
+	incomingEndpoint, ok := httpserver.CanonicalAnthropicEndpoint(r.URL.Path)
+	if !ok {
+		return
+	}
 	httpserver.SetRequestOutcome(r.Context(), state.status)
 	recordContext, cancelRecord := detachedContext(r.Context())
 	h.deps.Recorder.RecordRequestLog(recordContext, meter.RequestLogRow{
@@ -527,7 +569,7 @@ func (h *Handler) recordMessageLog(r *http.Request, key *clientkeys.Record, stat
 		Surface: meter.SurfaceAnthropic, Subscription: state.subscription, SessionID: sessionID,
 		PromptCacheKey: promptCacheKey, CacheReadTokens: state.cacheRead, CacheWriteTokens: state.cacheWrite,
 		AffinityTarget: affinity, Origin: state.origin, Status: state.status, ErrorType: errorType,
-		IncomingEndpoint: r.URL.Path, UpstreamEndpoint: upstream,
+		IncomingEndpoint: incomingEndpoint, UpstreamEndpoint: upstream,
 		Diagnostics: state.diagnosticList(),
 	})
 	cancelRecord()

@@ -90,7 +90,7 @@ func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer
 			fmt.Fprintf(stderr, "%s: not implemented\n", args[0])
 			return 2
 		}
-		fmt.Fprintf(stderr, "%s: unknown command %q\n", binaryName, args[0])
+		fmt.Fprintf(stderr, "%s: unknown command\n", binaryName)
 		return 2
 	}
 }

@@ -71,6 +71,122 @@ func TestMessagesNonStreamTranslatesModelAndPersistsRawUsage(t *testing.T) {
 	}
 }
 
+func TestSessionHeaderRejectsMalformedValuesBeforeStatefulUse(t *testing.T) {
+	for _, path := range []string{
+		"/anthropic/v1/messages",
+		"/anthropic/v1/messages/count_tokens",
+	} {
+		t.Run(path, func(t *testing.T) {
+			var upstreamCalls int
+			clients := map[credentials.Subscription]surface.StreamResponses{
+				credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+					upstreamCalls++
+					return &sliceStream{frames: textFrames("must not run", 1, 1)}, nil
+				},
+			}
+			h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+			request.Header.Set("x-api-key", h.token)
+			request.Header.Set("content-type", "application/json")
+			request.Header.Set("x-claude-code-session-id", strings.Repeat("credential-shaped-session", 64))
+			response := httptest.NewRecorder()
+
+			h.handler.ServeHTTP(response, request)
+
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) {
+				t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
+			}
+			if upstreamCalls != 0 || h.affinity.Len() != 0 {
+				t.Fatalf("malformed session reached stateful use: upstream=%d affinity=%d", upstreamCalls, h.affinity.Len())
+			}
+			if values := request.Header.Values("x-claude-code-session-id"); len(values) != 0 {
+				t.Fatalf("malformed session retained on request: %#v", values)
+			}
+			var retained int
+			if err := h.db.QueryRow(`SELECT count(*) FROM request_log WHERE session_id IS NOT NULL OR prompt_cache_key IS NOT NULL`).Scan(&retained); err != nil {
+				t.Fatal(err)
+			}
+			if retained != 0 {
+				t.Fatalf("malformed session was retained in %d request log rows", retained)
+			}
+		})
+	}
+}
+
+func TestSessionHeaderRejectsMultipleValues(t *testing.T) {
+	var upstreamCalls int
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			upstreamCalls++
+			return &sliceStream{frames: textFrames("must not run", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("x-api-key", h.token)
+	request.Header.Set("content-type", "application/json")
+	request.Header["X-Claude-Code-Session-Id"] = []string{
+		"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		"credential-shaped-second-value",
+	}
+	response := httptest.NewRecorder()
+
+	h.handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadRequest || upstreamCalls != 0 || len(request.Header.Values("x-claude-code-session-id")) != 0 {
+		t.Fatalf("response=%d upstream=%d retained=%#v body=%s", response.Code, upstreamCalls, request.Header.Values("x-claude-code-session-id"), response.Body.String())
+	}
+}
+
+func TestSessionHeaderCanonicalizesUUIDBeforeAffinityCacheLogAndUpstream(t *testing.T) {
+	const canonicalSession = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	var posted codex.ResponsesRequest
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			posted = request
+			posted.Body = append([]byte(nil), request.Body...)
+			return &sliceStream{frames: textFrames("ok", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("x-api-key", h.token)
+	request.Header.Set("content-type", "application/json")
+	request.Header.Set("x-claude-code-session-id", strings.ToUpper(canonicalSession))
+	response := httptest.NewRecorder()
+
+	h.handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("response=%d body=%s", response.Code, response.Body.String())
+	}
+	if got := request.Header.Get("x-claude-code-session-id"); got != canonicalSession {
+		t.Fatalf("canonical request header=%q, want %q", got, canonicalSession)
+	}
+	var wire struct {
+		PromptCacheKey string `json:"prompt_cache_key"`
+	}
+	if err := json.Unmarshal(posted.Body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if posted.SessionID != canonicalSession || wire.PromptCacheKey != canonicalSession {
+		t.Fatalf("upstream session=%q cache=%q", posted.SessionID, wire.PromptCacheKey)
+	}
+	if target, ok := h.affinity.Get(canonicalSession); !ok || target != "pro:gpt-5.5" {
+		t.Fatalf("canonical affinity=%q present=%v", target, ok)
+	}
+	if _, ok := h.affinity.Get(strings.ToUpper(canonicalSession)); ok {
+		t.Fatal("non-canonical session retained in affinity")
+	}
+	var storedSession, storedCache string
+	if err := h.db.QueryRow(`SELECT session_id,prompt_cache_key FROM request_log`).Scan(&storedSession, &storedCache); err != nil {
+		t.Fatal(err)
+	}
+	if storedSession != canonicalSession || storedCache != canonicalSession {
+		t.Fatalf("stored session=%q cache=%q", storedSession, storedCache)
+	}
+}
+
 func TestDirectOneMillionAliasScalesUsageWhenNotAdvertised(t *testing.T) {
 	clients := map[credentials.Subscription]surface.StreamResponses{
 		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
@@ -148,7 +264,7 @@ func TestOverflowRebuildsRequestAndDropsCrossSubscriptionContinuity(t *testing.T
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(string(body)))
 	request.Header.Set("x-api-key", h.token)
 	request.Header.Set("content-type", "application/json")
-	request.Header.Set("x-claude-code-session-id", "session-1")
+	request.Header.Set("x-claude-code-session-id", "00000000-0000-4000-8000-000000000010")
 	response := httptest.NewRecorder()
 	h.handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
@@ -178,7 +294,7 @@ func TestOverflowRebuildsRequestAndDropsCrossSubscriptionContinuity(t *testing.T
 		var wire struct {
 			PromptCacheKey string `json:"prompt_cache_key"`
 		}
-		if err := json.Unmarshal(body, &wire); err != nil || wire.PromptCacheKey != "session-1" {
+		if err := json.Unmarshal(body, &wire); err != nil || wire.PromptCacheKey != "00000000-0000-4000-8000-000000000010" {
 			t.Fatalf("cache key=%q err=%v body=%s", wire.PromptCacheKey, err, body)
 		}
 	}
@@ -218,7 +334,7 @@ FROM request_log l JOIN usage_records u ON u.request_id=l.request_id`).Scan(
 	countRequest := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages/count_tokens", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"same session"}]}`))
 	countRequest.Header.Set("x-api-key", h.token)
 	countRequest.Header.Set("content-type", "application/json")
-	countRequest.Header.Set("x-claude-code-session-id", "session-1")
+	countRequest.Header.Set("x-claude-code-session-id", "00000000-0000-4000-8000-000000000010")
 	countResponse := httptest.NewRecorder()
 	h.handler.ServeHTTP(countResponse, countRequest)
 	var count struct {
