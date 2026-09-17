@@ -289,13 +289,23 @@ func TestRefreshAcceptsStandardResponseMetadataAndCollapsesConcurrentFailure(t *
 	refresher := New(manager, client, "https://oauth.test/token")
 	const waiters = 10
 	errs := make(chan error, waiters)
-	for range waiters {
+	go func() {
+		_, err := refresher.Refresh(context.Background(), credentials.Pro)
+		errs <- err
+	}()
+	<-started
+	waiting := make([]*observedContext, 0, waiters-1)
+	for range waiters - 1 {
+		waiterContext := &observedContext{Context: context.Background(), doneObserved: make(chan struct{})}
+		waiting = append(waiting, waiterContext)
 		go func() {
-			_, err := refresher.Refresh(context.Background(), credentials.Pro)
+			_, err := refresher.Refresh(waiterContext, credentials.Pro)
 			errs <- err
 		}()
 	}
-	<-started
+	for _, waiterContext := range waiting {
+		<-waiterContext.doneObserved
+	}
 	close(release)
 	for range waiters {
 		if err := <-errs; !errors.Is(err, ErrTransientRefresh) {
