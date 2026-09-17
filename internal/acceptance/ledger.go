@@ -95,6 +95,14 @@ func ConsumeArm(dataDir, armPath string, scenario Scenario, runtime RuntimeState
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return armingError(scenario)
 	}
+	if scenario == ScenarioEnterprisePinnedRetry {
+		originalPath := filepath.Join(ledgerDir, string(ScenarioEnterprisePinned)+".json")
+		original, err := readLedgerDocument(originalPath)
+		if err != nil || original.Version != 1 || original.Scenario != ScenarioEnterprisePinned ||
+			!validStartupID(original.StartupID) || !validLedgerHash(original.NonceSHA256) || !validLedgerTime(original.ConsumedAt) {
+			return armingError(scenario)
+		}
+	}
 	document, armInfo, err := readArmDocument(armPath)
 	if err != nil || document.Version != 1 || document.Scenario != scenario || document.StartupID != runtime.StartupID {
 		return armingError(scenario)
@@ -225,6 +233,49 @@ func decodeArmDocument(body []byte) (armDocument, error) {
 		return armDocument{}, errors.New("invalid arm document")
 	}
 	return document, nil
+}
+
+func readLedgerDocument(path string) (ledgerDocument, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 || info.Size() <= 0 || info.Size() > 4096 {
+		return ledgerDocument{}, errors.New("invalid ledger file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ledgerDocument{}, errors.New("invalid ledger file")
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() || opened.Mode().Perm() != 0o600 {
+		return ledgerDocument{}, errors.New("invalid ledger file")
+	}
+	body, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err != nil || len(body) > 4096 {
+		return ledgerDocument{}, errors.New("invalid ledger file")
+	}
+	defer clear(body)
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	var document ledgerDocument
+	if decoder.Decode(&document) != nil {
+		return ledgerDocument{}, errors.New("invalid ledger file")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return ledgerDocument{}, errors.New("invalid ledger file")
+	}
+	return document, nil
+}
+
+func validLedgerHash(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	valid := err == nil && len(decoded) == sha256.Size && value == strings.ToLower(value)
+	clear(decoded)
+	return valid
+}
+
+func validLedgerTime(value string) bool {
+	_, err := time.Parse(time.RFC3339Nano, value)
+	return err == nil
 }
 
 func createLedger(directory, path string, document ledgerDocument) error {

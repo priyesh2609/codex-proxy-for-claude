@@ -251,6 +251,34 @@ func TestEnterpriseFinalThinkingAndTextAreAccepted(t *testing.T) {
 	}
 }
 
+func TestEnterpriseFinalTextBeforeThinkingIsRejected(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			writeStream(t, writer, "enterprise", enterpriseFirstFrames("first-signature", false))
+			return
+		}
+		writeStream(t, writer, "enterprise", []string{
+			messageStartFrame("gpt-ent"),
+			blockStartFrame(0, map[string]any{"type": "text", "text": ""}),
+			blockDeltaFrame(0, map[string]any{"type": "text_delta", "text": enterpriseResultMarker}),
+			blockStopFrame(0),
+			blockStartFrame(1, map[string]any{"type": "thinking", "thinking": ""}),
+			blockDeltaFrame(1, map[string]any{"type": "thinking_delta", "thinking": "late"}),
+			blockDeltaFrame(1, map[string]any{"type": "signature_delta", "signature": "late-signature"}),
+			blockStopFrame(1),
+			messageDeltaFrame("end_turn"),
+			messageStopFrame(),
+		})
+	}))
+	defer server.Close()
+	controller := mustController(t, server.URL, testLimits())
+	defer controller.Close()
+	_, err := controller.RunEnterprisePinned(context.Background())
+	assertErrorCode(t, err, ErrorResponse)
+}
+
 func textFrames(model, text string) []string {
 	return []string{
 		messageStartFrame(model),

@@ -360,6 +360,7 @@ func TestEnterpriseInvalidFirstResponseSuppressesContinuation(t *testing.T) {
 	}{
 		{"missing thinking and tool", textFrames("gpt-ent", "only text")},
 		{"duplicate tool block", enterpriseFirstFrames("sig", true)},
+		{"tool before thinking", enterpriseReversedFirstFrames("sig")},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -523,4 +524,19 @@ func enterpriseFirstFrames(signature string, duplicateTool bool) []string {
 		)
 	}
 	return append(frames, messageDeltaFrame("tool_use"), messageStopFrame())
+}
+
+func enterpriseReversedFirstFrames(signature string) []string {
+	return []string{
+		messageStartFrame("gpt-ent"),
+		blockStartFrame(0, map[string]any{"type": "tool_use", "id": "toolu_acceptance", "name": enterpriseToolName, "input": map[string]any{}}),
+		blockDeltaFrame(0, map[string]any{"type": "input_json_delta", "partial_json": `{"value":"` + enterpriseToolArgument + `"}`}),
+		blockStopFrame(0),
+		blockStartFrame(1, map[string]any{"type": "thinking", "thinking": ""}),
+		blockDeltaFrame(1, map[string]any{"type": "thinking_delta", "thinking": "considered"}),
+		blockDeltaFrame(1, map[string]any{"type": "signature_delta", "signature": signature}),
+		blockStopFrame(1),
+		messageDeltaFrame("tool_use"),
+		messageStopFrame(),
+	}
 }

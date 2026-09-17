@@ -167,6 +167,20 @@ func TestTranslateRequestLiteAndToolChoiceVariants(t *testing.T) {
 	}
 }
 
+func TestTranslateRequestHonorsAnthropicDisableParallelToolUseOnFullModel(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{"model":"gpt","messages":[],"tools":[{"name":"probe","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`, "s")
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{
+		Subscription: "pro", SessionID: "s", ResolvedModel: "gpt-5.5",
+	}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(translated.Body), `"parallel_tool_calls":false`) {
+		t.Fatalf("disable_parallel_tool_use was not preserved upstream: %s", translated.Body)
+	}
+}
+
 func TestTranslateRequestContinuityIsSubscriptionBoundAndPrefixUsesCiphertextNotHMAC(t *testing.T) {
 	store, key := newContinuity(t)
 	ciphertext := []byte("synthetic-ciphertext")

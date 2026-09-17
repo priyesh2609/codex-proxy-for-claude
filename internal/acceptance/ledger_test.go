@@ -70,6 +70,20 @@ func TestTargetedEnterpriseRetryHasAnIndependentOneShotLedger(t *testing.T) {
 	}
 }
 
+func TestTargetedEnterpriseRetryRequiresOriginalAttemptLedger(t *testing.T) {
+	t.Parallel()
+	dataDir := privateDirectory(t)
+	armPath := writeArm(t, dataDir, ScenarioEnterprisePinnedRetry, testStartupID, testArmNonce)
+	err := ConsumeArm(dataDir, armPath, ScenarioEnterprisePinnedRetry, RuntimeState{StartupID: testStartupID})
+	assertErrorCode(t, err, ErrorArming)
+	if _, statErr := os.Stat(filepath.Join(dataDir, acceptanceLedgerDirectory, string(ScenarioEnterprisePinnedRetry)+".json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("retry without original attempt created a ledger: %v", statErr)
+	}
+	if _, statErr := os.Stat(armPath); statErr != nil {
+		t.Fatalf("rejected retry arm was modified: %v", statErr)
+	}
+}
+
 func TestConsumeArmUsesExclusiveCreationUnderConcurrency(t *testing.T) {
 	t.Parallel()
 	dataDir := privateDirectory(t)

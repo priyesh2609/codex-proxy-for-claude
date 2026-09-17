@@ -104,7 +104,8 @@ func pinnedSecondRequest(first streamResponse, model string) map[string]any {
 }
 
 func validatePinnedFirst(response streamResponse, model string) error {
-	if response.Model != model || response.StopReason != "tool_use" || len(response.Blocks) != 2 {
+	if response.Model != model || response.StopReason != "tool_use" || len(response.Blocks) != 2 ||
+		response.Blocks[0].Type != "thinking" || response.Blocks[1].Type != "tool_use" {
 		return errInvalidStream
 	}
 	counts := map[string]int{}
@@ -134,26 +135,19 @@ func validatePinnedFirst(response streamResponse, model string) error {
 }
 
 func validFinalText(response streamResponse, model, marker string) bool {
-	if response.Model != model || response.StopReason != "end_turn" {
+	if response.Model != model || response.StopReason != "end_turn" || len(response.Blocks) < 1 || len(response.Blocks) > 2 {
 		return false
 	}
-	textBlocks, thinkingBlocks := 0, 0
-	text := ""
-	for _, block := range response.Blocks {
-		switch block.Type {
-		case "text":
-			textBlocks++
-			text += block.Text
-		case "thinking":
-			thinkingBlocks++
-			if strings.TrimSpace(block.Thinking) == "" || block.Signature == "" {
-				return false
-			}
-		default:
+	textIndex := 0
+	if len(response.Blocks) == 2 {
+		thinking := response.Blocks[0]
+		if thinking.Type != "thinking" || strings.TrimSpace(thinking.Thinking) == "" || thinking.Signature == "" {
 			return false
 		}
+		textIndex = 1
 	}
-	return textBlocks == 1 && thinkingBlocks <= 1 && strings.TrimSpace(text) == marker
+	text := response.Blocks[textIndex]
+	return text.Type == "text" && strings.TrimSpace(text.Text) == marker
 }
 
 func (controller *Controller) RunOverflow(ctx context.Context) (Result, error) {

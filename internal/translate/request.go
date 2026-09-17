@@ -160,7 +160,7 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 	if model == "" {
 		model = request.Model
 	}
-	parallel := !context.Model.ResponsesLite && !strings.Contains(strings.ToLower(model), "lite")
+	parallel := request.ParallelToolCalls && !context.Model.ResponsesLite && !strings.Contains(strings.ToLower(model), "lite")
 	bodyObject := responseRequest{
 		Model: model, Stream: true, Instructions: instructions, Input: input, Tools: tools,
 		ToolChoice: responseToolChoice(request.ToolChoice, names), Reasoning: reasoning,
