@@ -19,8 +19,9 @@ const acceptanceLedgerDirectory = "acceptance-ledger"
 type Scenario string
 
 const (
-	ScenarioEnterprisePinned Scenario = "enterprise-pinned"
-	ScenarioOverflow         Scenario = "overflow"
+	ScenarioEnterprisePinned      Scenario = "enterprise-pinned"
+	ScenarioEnterprisePinnedRetry Scenario = "enterprise-pinned-retry"
+	ScenarioOverflow              Scenario = "overflow"
 )
 
 type ArmedConfig struct {
@@ -127,7 +128,7 @@ func ConsumeArm(dataDir, armPath string, scenario Scenario, runtime RuntimeState
 }
 
 func validScenario(scenario Scenario) bool {
-	return scenario == ScenarioEnterprisePinned || scenario == ScenarioOverflow
+	return scenario == ScenarioEnterprisePinned || scenario == ScenarioEnterprisePinnedRetry || scenario == ScenarioOverflow
 }
 
 func validatePrivateDataDirectory(path string) error {

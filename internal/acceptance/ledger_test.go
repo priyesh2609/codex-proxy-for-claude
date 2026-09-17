@@ -55,6 +55,21 @@ func TestConsumeArmDurablyPreventsRerunWithoutStoringNonce(t *testing.T) {
 	assertErrorCode(t, err, ErrorAlreadyRun)
 }
 
+func TestTargetedEnterpriseRetryHasAnIndependentOneShotLedger(t *testing.T) {
+	t.Parallel()
+	dataDir := privateDirectory(t)
+	state := RuntimeState{StartupID: testStartupID}
+	for _, scenario := range []Scenario{ScenarioEnterprisePinned, ScenarioEnterprisePinnedRetry} {
+		armPath := writeArm(t, dataDir, scenario, testStartupID, strings.Repeat("ab", 32))
+		if err := ConsumeArm(dataDir, armPath, scenario, state); err != nil {
+			t.Fatalf("ConsumeArm(%s): %v", scenario, err)
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, acceptanceLedgerDirectory, string(scenario)+".json")); err != nil {
+			t.Fatalf("ledger(%s): %v", scenario, err)
+		}
+	}
+}
+
 func TestConsumeArmUsesExclusiveCreationUnderConcurrency(t *testing.T) {
 	t.Parallel()
 	dataDir := privateDirectory(t)

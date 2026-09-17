@@ -511,18 +511,15 @@ func enterpriseFirstFrames(signature string, duplicateTool bool) []string {
 		blockDeltaFrame(0, map[string]any{"type": "thinking_delta", "thinking": "considered"}),
 		blockDeltaFrame(0, map[string]any{"type": "signature_delta", "signature": signature}),
 		blockStopFrame(0),
-		blockStartFrame(1, map[string]any{"type": "text", "text": ""}),
-		blockDeltaFrame(1, map[string]any{"type": "text_delta", "text": "calling tool"}),
+		blockStartFrame(1, map[string]any{"type": "tool_use", "id": "toolu_acceptance", "name": enterpriseToolName, "input": map[string]any{}}),
+		blockDeltaFrame(1, map[string]any{"type": "input_json_delta", "partial_json": `{"value":"` + enterpriseToolArgument + `"}`}),
 		blockStopFrame(1),
-		blockStartFrame(2, map[string]any{"type": "tool_use", "id": "toolu_acceptance", "name": enterpriseToolName, "input": map[string]any{}}),
-		blockDeltaFrame(2, map[string]any{"type": "input_json_delta", "partial_json": `{"marker":"` + enterpriseToolArgument + `"}`}),
-		blockStopFrame(2),
 	}
 	if duplicateTool {
 		frames = append(frames,
-			blockStartFrame(3, map[string]any{"type": "tool_use", "id": "toolu_duplicate", "name": enterpriseToolName, "input": map[string]any{}}),
-			blockDeltaFrame(3, map[string]any{"type": "input_json_delta", "partial_json": `{"marker":"` + enterpriseToolArgument + `"}`}),
-			blockStopFrame(3),
+			blockStartFrame(2, map[string]any{"type": "tool_use", "id": "toolu_duplicate", "name": enterpriseToolName, "input": map[string]any{}}),
+			blockDeltaFrame(2, map[string]any{"type": "input_json_delta", "partial_json": `{"value":"` + enterpriseToolArgument + `"}`}),
+			blockStopFrame(2),
 		)
 	}
 	return append(frames, messageDeltaFrame("tool_use"), messageStopFrame())

@@ -44,8 +44,12 @@ func TestEnterprisePinnedSuccessPreservesBlocksAndUsesExactlyTwoPosts(t *testing
 		}
 		if call == 1 {
 			choice, _ := body["tool_choice"].(map[string]any)
-			if choice["type"] != "tool" || choice["name"] != enterpriseToolName {
+			if choice["type"] != "auto" || choice["disable_parallel_tool_use"] != true {
 				t.Errorf("first request tool choice = %#v", choice)
+			}
+			outputConfig, _ := body["output_config"].(map[string]any)
+			if outputConfig["effort"] != "high" || body["system"] != enterpriseSystemPrompt {
+				t.Errorf("first request reasoning contract = output=%#v system=%#v", outputConfig, body["system"])
 			}
 			writeStream(t, w, "enterprise", []string{
 				messageStartFrame("gpt-ent"),
@@ -53,12 +57,9 @@ func TestEnterprisePinnedSuccessPreservesBlocksAndUsesExactlyTwoPosts(t *testing
 				blockDeltaFrame(0, map[string]any{"type": "thinking_delta", "thinking": "considered"}),
 				blockDeltaFrame(0, map[string]any{"type": "signature_delta", "signature": signature}),
 				blockStopFrame(0),
-				blockStartFrame(1, map[string]any{"type": "text", "text": ""}),
-				blockDeltaFrame(1, map[string]any{"type": "text_delta", "text": "calling tool"}),
+				blockStartFrame(1, map[string]any{"type": "tool_use", "id": toolID, "name": enterpriseToolName, "input": map[string]any{}}),
+				blockDeltaFrame(1, map[string]any{"type": "input_json_delta", "partial_json": `{"value":"` + enterpriseToolArgument + `"}`}),
 				blockStopFrame(1),
-				blockStartFrame(2, map[string]any{"type": "tool_use", "id": toolID, "name": enterpriseToolName, "input": map[string]any{}}),
-				blockDeltaFrame(2, map[string]any{"type": "input_json_delta", "partial_json": `{"marker":"` + enterpriseToolArgument + `"}`}),
-				blockStopFrame(2),
 				messageDeltaFrame("tool_use"),
 				messageStopFrame(),
 			})
@@ -69,7 +70,7 @@ func TestEnterprisePinnedSuccessPreservesBlocksAndUsesExactlyTwoPosts(t *testing
 			writeStream(t, w, "enterprise", []string{
 				messageStartFrame("gpt-ent"),
 				blockStartFrame(0, map[string]any{"type": "text", "text": ""}),
-				blockDeltaFrame(0, map[string]any{"type": "text_delta", "text": "completed " + enterpriseResultMarker}),
+				blockDeltaFrame(0, map[string]any{"type": "text_delta", "text": enterpriseResultMarker}),
 				blockStopFrame(0),
 				messageDeltaFrame("end_turn"),
 				messageStopFrame(),
@@ -145,6 +146,79 @@ func TestOverflowSuccessUsesBareRouteInRequiredOrderAndExactlyTwoPosts(t *testin
 	}
 }
 
+func TestEnterprisePinnedRetryUsesDistinctScenarioAndExactlyTwoPosts(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		call := calls.Add(1)
+		if request.URL.Path != "/s/enterprise/anthropic/v1/messages" {
+			t.Errorf("request %d path = %q", call, request.URL.Path)
+		}
+		if request.Header.Get(claudeSessionHeader) != enterpriseRetrySessionID {
+			t.Errorf("request %d session ID = %q", call, request.Header.Get(claudeSessionHeader))
+		}
+		if call == 1 {
+			writeStream(t, writer, "enterprise", enterpriseFirstFrames("retry-signature", false))
+			return
+		}
+		writeStream(t, writer, "enterprise", textFrames("gpt-ent", enterpriseResultMarker))
+	}))
+	defer server.Close()
+	controller := mustController(t, server.URL, testLimits())
+	defer controller.Close()
+	result, err := controller.RunEnterprisePinnedRetry(context.Background())
+	if err != nil {
+		t.Fatalf("RunEnterprisePinnedRetry: %v", err)
+	}
+	if calls.Load() != 2 || result.LocalPOSTs != 2 || result.UpstreamAttempts != 2 {
+		t.Fatalf("calls/result = %d/%#v", calls.Load(), result)
+	}
+}
+
+func TestPinnedScenarioCanBeProValidatedBeforeEnterpriseRetry(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		call := calls.Add(1)
+		if request.URL.Path != "/s/pro/anthropic/v1/messages" {
+			t.Errorf("request %d path = %q", call, request.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["model"] != "gpt-pro" {
+			t.Errorf("request %d model = %#v", call, body["model"])
+		}
+		if call == 1 {
+			writeStream(t, writer, "pro", proDiagnosticFirstFrames("pro-signature"))
+			return
+		}
+		writeStream(t, writer, "pro", textFrames("gpt-pro", enterpriseResultMarker))
+	}))
+	defer server.Close()
+	controller := mustController(t, server.URL, testLimits())
+	defer controller.Close()
+	result, err := controller.runPinned(context.Background(), proDiagnosticScenario, "/s/pro/anthropic/v1/messages", "pro", "gpt-pro")
+	if err != nil {
+		t.Fatalf("runPinned: %v", err)
+	}
+	if calls.Load() != 2 || fmt.Sprint(result.Subscriptions) != "[pro pro]" {
+		t.Fatalf("calls/result = %d/%#v", calls.Load(), result)
+	}
+}
+
+func proDiagnosticFirstFrames(signature string) []string {
+	frames := enterpriseFirstFrames(signature, false)
+	var start map[string]any
+	if err := json.Unmarshal([]byte(frames[0]), &start); err != nil {
+		panic(err)
+	}
+	start["message"].(map[string]any)["model"] = "gpt-pro"
+	frames[0] = marshalFrame(start)
+	return frames
+}
+
 func TestEnterpriseFinalThinkingAndTextAreAccepted(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int64
@@ -160,7 +234,7 @@ func TestEnterpriseFinalThinkingAndTextAreAccepted(t *testing.T) {
 			blockDeltaFrame(0, map[string]any{"type": "signature_delta", "signature": "second-signature"}),
 			blockStopFrame(0),
 			blockStartFrame(1, map[string]any{"type": "text", "text": ""}),
-			blockDeltaFrame(1, map[string]any{"type": "text_delta", "text": "completed " + enterpriseResultMarker}),
+			blockDeltaFrame(1, map[string]any{"type": "text_delta", "text": enterpriseResultMarker}),
 			blockStopFrame(1),
 			messageDeltaFrame("end_turn"),
 			messageStopFrame(),
@@ -266,17 +340,13 @@ func assertEnterpriseContinuation(t *testing.T, body map[string]any, signature, 
 	}
 	assistant := messages[1].(map[string]any)
 	blocks := assistant["content"].([]any)
-	if len(blocks) != 3 {
+	if len(blocks) != 2 {
 		t.Fatalf("assistant blocks = %#v", blocks)
 	}
 	thinking := blocks[0].(map[string]any)
-	text := blocks[1].(map[string]any)
-	tool := blocks[2].(map[string]any)
+	tool := blocks[1].(map[string]any)
 	if thinking["thinking"] != "considered" || thinking["signature"] != signature {
 		t.Fatalf("thinking was not preserved: %#v", thinking)
-	}
-	if text["text"] != "calling tool" {
-		t.Fatalf("text was not preserved: %#v", text)
 	}
 	if tool["id"] != toolID || tool["name"] != enterpriseToolName {
 		t.Fatalf("tool use was not preserved: %#v", tool)

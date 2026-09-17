@@ -23,12 +23,14 @@ import (
 )
 
 const (
-	subscriptionHeader     = "X-Codex-Proxy-Subscription"
-	upstreamAttemptsHeader = "X-Codex-Proxy-Upstream-Attempts"
-	startupIDHeader        = httpserver.StartupIDHeader
-	claudeSessionHeader    = "X-Claude-Code-Session-ID"
-	enterpriseSessionID    = "00000000-0000-4000-8000-000000000001"
-	overflowSessionID      = "00000000-0000-4000-8000-000000000002"
+	subscriptionHeader       = "X-Codex-Proxy-Subscription"
+	upstreamAttemptsHeader   = "X-Codex-Proxy-Upstream-Attempts"
+	startupIDHeader          = httpserver.StartupIDHeader
+	claudeSessionHeader      = "X-Claude-Code-Session-ID"
+	enterpriseSessionID      = "00000000-0000-4000-8000-000000000001"
+	overflowSessionID        = "00000000-0000-4000-8000-000000000002"
+	enterpriseRetrySessionID = "00000000-0000-4000-8000-000000000003"
+	proDiagnosticSessionID   = "00000000-0000-4000-8000-000000000004"
 )
 
 type Limits struct {
@@ -286,8 +288,14 @@ func (controller *Controller) postStream(ctx context.Context, scenario string, s
 }
 
 func acceptanceSessionID(scenario string) string {
-	if scenario == "enterprise-pinned" {
+	if scenario == string(ScenarioEnterprisePinned) {
 		return enterpriseSessionID
+	}
+	if scenario == string(ScenarioEnterprisePinnedRetry) {
+		return enterpriseRetrySessionID
+	}
+	if scenario == proDiagnosticScenario {
+		return proDiagnosticSessionID
 	}
 	return overflowSessionID
 }
