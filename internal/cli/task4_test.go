@@ -32,7 +32,11 @@ subscriptions:
     models: auto
     concurrency_limit: 0
     rpm_limit: 0
-aliases: {}
+aliases:
+  gpt-pro:
+    display_name: GPT Pro
+    targets: ["pro:gpt-5.5"]
+    surfaces: [anthropic]
 denylist: []
 settings:
   keepalive_interval: "0"
@@ -45,6 +49,20 @@ settings:
 	baseOptions := cli.Options{DataDir: dataDir, ConfigPath: configPath}
 	if code := cli.RunWithOptions(context.Background(), []string{"auth", "import", "--subscription", "pro", "--auth-file", source}, &stdout, &stderr, baseOptions); code != 0 {
 		t.Fatalf("auth import failed: code=%d stderr=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := cli.RunWithOptions(context.Background(), []string{"keys", "issue", "--user", "operator", "--device", "laptop", "--application", "claude-code"}, &stdout, &stderr, baseOptions); code != 0 {
+		t.Fatalf("key issue failed: code=%d stderr=%q", code, stderr.String())
+	}
+	var clientKey string
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		if value, ok := strings.CutPrefix(line, "key="); ok {
+			clientKey = value
+		}
+	}
+	if !strings.HasPrefix(clientKey, "cdx_") {
+		t.Fatal("test key missing")
 	}
 	stdout.Reset()
 	stderr.Reset()
@@ -95,6 +113,23 @@ settings:
 	if response.StatusCode != http.StatusOK {
 		cancel()
 		t.Fatalf("ready status = %d, want 200", response.StatusCode)
+	}
+	request, err := http.NewRequest(http.MethodGet, "http://"+listener.Addr().String()+"/anthropic/v1/models/gpt-pro", nil)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	request.Header.Set("x-api-key", clientKey)
+	modelsResponse, err := http.DefaultClient.Do(request)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	modelBody, _ := io.ReadAll(modelsResponse.Body)
+	_ = modelsResponse.Body.Close()
+	if modelsResponse.StatusCode != http.StatusOK || !strings.Contains(string(modelBody), `"id":"gpt-pro"`) || !strings.Contains(string(modelBody), `"max_tokens":16384`) {
+		cancel()
+		t.Fatalf("serve did not mount live catalog surface: status=%d body=%s", modelsResponse.StatusCode, modelBody)
 	}
 	cancel()
 	select {

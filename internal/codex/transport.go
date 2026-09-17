@@ -54,6 +54,9 @@ type ProviderError struct {
 	StatusCode int
 	Kind       string
 	RetryAfter time.Duration
+	// Message is populated only for a small allowlist of bounded provider
+	// capability/context errors. Error deliberately never includes it.
+	Message string
 }
 
 func (e *ProviderError) Error() string {
@@ -199,8 +202,13 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 		if response.StatusCode == http.StatusUnauthorized {
 			c.markRuntimeNeedsReauth()
 		}
-		discardBounded(response.Body)
-		return nil, classifyResponseError(response.StatusCode, response.Header, c.now())
+		message := readProviderErrorMessage(response.Body)
+		errorValue := classifyResponseError(response.StatusCode, response.Header, c.now())
+		var provider *ProviderError
+		if errors.As(errorValue, &provider) {
+			provider.Message = message
+		}
+		return nil, errorValue
 	}
 	return newStream(ctx, response.Body)
 }
@@ -391,6 +399,52 @@ func discardBounded(body io.ReadCloser) {
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxErrorBodyBytes))
 	_ = body.Close()
+}
+
+func readProviderErrorMessage(body io.ReadCloser) string {
+	if body == nil {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(body, maxErrorBodyBytes+1))
+	_ = body.Close()
+	if err != nil || len(data) > maxErrorBodyBytes {
+		zero(data)
+		return ""
+	}
+	defer zero(data)
+	var envelope struct {
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &envelope) != nil {
+		return ""
+	}
+	message := strings.TrimSpace(envelope.Error.Message)
+	if message == "" {
+		message = strings.TrimSpace(envelope.Message)
+	}
+	if !safeProviderDetail(message) {
+		return ""
+	}
+	return message
+}
+
+func safeProviderDetail(message string) bool {
+	if message == "" || len(message) > 512 || strings.ContainsAny(message, "\r\n\x00") {
+		return false
+	}
+	lower := strings.ToLower(message)
+	for _, forbidden := range []string{"bearer ", "authorization", "refresh_token", "access_token", "id_token", "cdx_", "sk-", "eyj"} {
+		if strings.Contains(lower, forbidden) {
+			return false
+		}
+	}
+	contextError := strings.Contains(lower, "context window") || strings.Contains(lower, "maximum context length") || strings.Contains(lower, "too many tokens")
+	imageError := (strings.Contains(lower, "image input") || strings.Contains(lower, "images")) &&
+		(strings.Contains(lower, "not supported") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "does not support"))
+	return contextError || imageError
 }
 
 type Stream struct {
@@ -683,6 +737,16 @@ func findUsageLimit(value any) bool {
 					normalized := strings.ToLower(strings.ReplaceAll(text, "-", "_"))
 					if strings.Contains(normalized, "usage_limit") {
 						return true
+					}
+				}
+			}
+			if key == "message" {
+				if text, ok := nested.(string); ok {
+					normalized := strings.ToLower(strings.ReplaceAll(text, "-", "_"))
+					for _, marker := range []string{"usage limit", "usage_limit", "usage quota", "quota exceeded", "weekly limit", "plan limit"} {
+						if strings.Contains(normalized, marker) {
+							return true
+						}
 					}
 				}
 			}

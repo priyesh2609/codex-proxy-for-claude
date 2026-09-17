@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"codex-proxy-for-claude/internal/clientkeys"
@@ -19,7 +20,10 @@ import (
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/oauth"
+	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/store"
+	"codex-proxy-for-claude/internal/surface"
+	"codex-proxy-for-claude/internal/translate"
 )
 
 const (
@@ -154,7 +158,8 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 		return err
 	}
 	refresher := oauth.New(credentialStore, options.HTTPClient, options.OAuthEndpoint)
-	clients := make(map[credentials.Subscription]codex.CatalogRefresher, len(cfg.Subscriptions))
+	lifecycleClients := make(map[credentials.Subscription]codex.CatalogRefresher, len(cfg.Subscriptions))
+	runtimeClients := make(map[credentials.Subscription]*codex.Client, len(cfg.Subscriptions))
 	var providedClient *http.Client
 	for _, subscriptionConfig := range cfg.Subscriptions {
 		subscription := credentials.Subscription(subscriptionConfig.Name)
@@ -169,7 +174,8 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		clients[subscription] = client
+		lifecycleClients[subscription] = client
+		runtimeClients[subscription] = client
 	}
 	keepalive, err := config.ParseDuration(cfg.Settings.KeepaliveInterval)
 	if err != nil {
@@ -179,7 +185,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("models refresh: %w", err)
 	}
-	lifecycle, err := codex.NewLifecycle(credentialStore, statuses, clients, codex.LifecycleOptions{
+	lifecycle, err := codex.NewLifecycle(credentialStore, statuses, lifecycleClients, codex.LifecycleOptions{
 		KeepaliveInterval: keepalive,
 		ModelsRefresh:     modelsRefresh,
 		Warn:              warn,
@@ -195,6 +201,75 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	lifecycleDone := make(chan error, 1)
 	go func() { lifecycleDone <- lifecycle.Run(runtimeContext) }()
 
+	routes, err := router.New(router.Options{
+		Config:  cfg,
+		Catalog: catalog.Models,
+		AuthStatus: func(subscription credentials.Subscription) string {
+			for _, status := range statuses.All() {
+				if status.Name == string(subscription) {
+					return status.Status
+				}
+			}
+			return "unknown"
+		},
+	})
+	if err != nil {
+		stopRuntime()
+		<-lifecycleDone
+		return err
+	}
+	limits, err := meter.LimitsFromConfig(cfg)
+	if err != nil {
+		stopRuntime()
+		<-lifecycleDone
+		return err
+	}
+	affinityTTL := 30 * time.Minute
+	if cfg.Settings.AffinityIdleTTL != "" {
+		affinityTTL, err = config.ParseDuration(cfg.Settings.AffinityIdleTTL)
+		if err != nil || affinityTTL <= 0 {
+			stopRuntime()
+			<-lifecycleDone
+			return errors.New("affinity idle TTL must be positive")
+		}
+	}
+	sigStore, err := translate.NewSigStore(affinityTTL, translate.SigStoreOptions{})
+	if err != nil {
+		stopRuntime()
+		<-lifecycleDone
+		return err
+	}
+	providerTotals, err := translate.NewProviderTotalCache(affinityTTL, router.DefaultAffinityCapacity, nil)
+	if err != nil {
+		stopRuntime()
+		<-lifecycleDone
+		return err
+	}
+	signature := translate.LoadSignatureKey(dataDir, os.Getenv("SIGNATURE_KEY"))
+	if signature.Warning != "" {
+		warn("signature_key_missing")
+	}
+	recorder := meter.NewRecorder(database, meter.RecorderOptions{Warn: warn})
+	streamers := make(map[credentials.Subscription]surface.StreamResponses, len(runtimeClients))
+	for subscription, client := range runtimeClients {
+		client := client
+		streamers[subscription] = func(requestContext context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			return client.StreamResponses(requestContext, request)
+		}
+	}
+	anthropicSurface, err := surface.New(surface.Dependencies{
+		Config: cfg, Catalog: catalog.Models, Router: routes, Clients: streamers,
+		Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits, Recorder: recorder,
+		SigStore: sigStore, SignatureKey: signature.Key, ProviderTotals: providerTotals,
+		Scale: translate.NewScaleDiagnostics(func() { warn("one_million_usage_scaling_skipped") }),
+	})
+	if err != nil {
+		stopRuntime()
+		<-lifecycleDone
+		return err
+	}
+	breakerTargets := configuredTargets(cfg)
+
 	listener := options.Listener
 	if listener == nil {
 		listener, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
@@ -209,7 +284,10 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 		defer close(retentionDone)
 		runRetention(runtimeContext, positiveOrDefault(options.RetentionInterval, defaultRetentionInterval), retentionTimeout, retention, prune, warn)
 	}()
-	serveErr := httpserver.Serve(runtimeContext, listener, httpserver.NewHandlerWithKeys(statuses, cfg.Settings.MaxRequestBody, clientkeys.New(database)), 10*time.Second)
+	serveErr := httpserver.Serve(runtimeContext, listener, httpserver.NewHandlerWithOptions(statuses, cfg.Settings.MaxRequestBody, httpserver.HandlerOptions{
+		Keys: clientkeys.New(database), Anthropic: anthropicSurface, Recorder: recorder,
+		BreakerSnapshot: routes.BreakerSnapshot, BreakerTargets: breakerTargets,
+	}), 10*time.Second)
 	stopRuntime()
 	lifecycleErr := <-lifecycleDone
 	<-retentionDone
@@ -217,6 +295,24 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 		return serveErr
 	}
 	return lifecycleErr
+}
+
+func configuredTargets(cfg config.Config) []router.TargetID {
+	seen := make(map[router.TargetID]struct{})
+	for _, alias := range cfg.Aliases {
+		for _, configured := range alias.Targets {
+			target, err := router.ParseTarget(configured.Target, cfg.ModelNamespaceSeparator)
+			if err == nil {
+				seen[target.ID(cfg.ModelNamespaceSeparator)] = struct{}{}
+			}
+		}
+	}
+	targets := make([]router.TargetID, 0, len(seen))
+	for target := range seen {
+		targets = append(targets, target)
+	}
+	slices.Sort(targets)
+	return targets
 }
 
 func runAuth(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {

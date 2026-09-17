@@ -298,6 +298,42 @@ func TestResponses401RetryRebuildsHeadersAndBodyFromRefreshedSnapshot(t *testing
 	}
 }
 
+func TestProviderErrorDetailsAllowOnlyBoundedRecognizedMessages(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"context", `{"error":{"message":"request exceeds the context window"}}`, "request exceeds the context window"},
+		{"image", `{"error":{"message":"image input is not supported"}}`, "image input is not supported"},
+		{"arbitrary", `{"error":{"message":"internal details should stay private"}}`, ""},
+		{"token-like", `{"error":{"message":"image input is not supported Bearer secret"}}`, ""},
+		{"oversized", `{"error":{"message":"image input is not supported ` + strings.Repeat("x", 1024) + `"}}`, ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, manager, _ := testManager(t, credentials.Pro)
+			refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("refresh not expected")
+			})}, "https://oauth.test/token")
+			client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return response(http.StatusBadRequest, nil, io.NopCloser(strings.NewReader(test.body))), nil
+			})}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.StreamResponses(context.Background(), ResponsesRequest{Body: []byte(`{}`)})
+			var provider *ProviderError
+			if !errors.As(err, &provider) || provider.Message != test.want {
+				t.Fatalf("provider error=%#v, want message %q", provider, test.want)
+			}
+			if strings.Contains(provider.Error(), test.want) && test.want != "" {
+				t.Fatalf("safe detail leaked through generic Error(): %q", provider.Error())
+			}
+		})
+	}
+}
+
 func TestSecond401MarksOnlyThatSubscriptionNeedsReauth(t *testing.T) {
 	_, manager, secrets := testManager(t, credentials.Pro, credentials.Enterprise)
 	newAccess := "rotated-pro-access"

@@ -35,7 +35,7 @@ func TestParseExactCatalogFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(models) != 6 || models[0].ID != "gpt-reserve" || models[0].MaxInputTokens != 272000 || models[0].MaxContextTokens != 872000 || models[0].MaxOutputTokens != 0 {
+			if len(models) != 6 || models[0].ID != "gpt-reserve" || models[0].MaxInputTokens != 272000 || models[0].MaxContextTokens != 872000 || models[0].MaxOutputTokens != 0 || !models[0].UseResponsesLite || models[4].UseResponsesLite {
 				t.Fatalf("parsed models = %#v", models)
 			}
 			if subscription == credentials.Pro && models[4].DefaultReasoningLevel != "medium" {
@@ -79,7 +79,7 @@ func TestCatalogReplaceIsIsolatedPersistentAndDefensive(t *testing.T) {
 	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{{ID: "pro-only", MaxInputTokens: 10, MaxContextTokens: 20, DefaultReasoningLevel: "low"}}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.Replace(context.Background(), credentials.Enterprise, []Model{{ID: "ent-only", MaxInputTokens: 30, MaxContextTokens: 40, DefaultReasoningLevel: "xhigh"}}, now); err != nil {
+	if err := catalog.Replace(context.Background(), credentials.Enterprise, []Model{{ID: "ent-only", MaxInputTokens: 30, MaxContextTokens: 40, DefaultReasoningLevel: "xhigh", UseResponsesLite: true}}, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{{ID: "pro-new", MaxInputTokens: 50, MaxContextTokens: 60}}, now.Add(time.Minute)); err != nil {
@@ -97,7 +97,7 @@ func TestCatalogReplaceIsIsolatedPersistentAndDefensive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := reloaded.Models(credentials.Enterprise); len(got) != 1 || got[0].ID != "ent-only" {
+	if got := reloaded.Models(credentials.Enterprise); len(got) != 1 || got[0].ID != "ent-only" || !got[0].UseResponsesLite {
 		t.Fatalf("Enterprise catalog was not persisted independently: %#v", got)
 	}
 	if got := reloaded.Models(credentials.Subscription("missing")); got != nil {

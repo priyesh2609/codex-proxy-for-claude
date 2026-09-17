@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/clientkeys"
@@ -16,6 +17,7 @@ import (
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
+	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/store"
 )
 
@@ -178,6 +180,43 @@ func TestProvidersAuthReturnsBothSubscriptions(t *testing.T) {
 	}
 	if response.Code != http.StatusOK || len(payload.Providers) != 2 {
 		t.Fatalf("GET /providers/auth = %d %#v", response.Code, payload)
+	}
+}
+
+func TestProvidersAuthIncludesInjectedOpenHalfOpenAndClosedBreakerStates(t *testing.T) {
+	now := time.Date(2026, 9, 17, 0, 0, 0, 0, time.UTC)
+	breaker, err := router.NewBreaker(router.BreakerOptions{Clock: func() time.Time { return now }, StrikeThreshold: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openTarget := router.TargetID("pro:gpt-5.5")
+	halfTarget := router.TargetID("enterprise:gpt-5.5")
+	for target, retry := range map[router.TargetID]time.Duration{openTarget: time.Hour, halfTarget: time.Second} {
+		permit, ok := breaker.Attempt(target)
+		if !ok {
+			t.Fatalf("admit %s", target)
+		}
+		if _, ok := breaker.Strike(permit, router.FailureRateLimit, retry); !ok {
+			t.Fatalf("strike %s", target)
+		}
+	}
+	now = now.Add(2 * time.Second)
+	handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{
+		BreakerSnapshot: breaker.Snapshot,
+		BreakerTargets:  []router.TargetID{openTarget, halfTarget, "pro:gpt-5.6-sol"},
+	})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/providers/auth", nil))
+	var payload struct {
+		Breakers map[string]struct {
+			State string `json:"state"`
+		} `json:"breakers"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Breakers[string(openTarget)].State != "open" || payload.Breakers[string(halfTarget)].State != "half_open" || payload.Breakers["pro:gpt-5.6-sol"].State != "closed" {
+		t.Fatalf("breakers=%#v", payload.Breakers)
 	}
 }
 

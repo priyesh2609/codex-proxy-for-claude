@@ -86,6 +86,28 @@ SELECT user, device, application, subscription FROM request_log WHERE request_id
 	}
 }
 
+func TestRecorderAllowsAuthenticatedIdentityBeforeRoutingSelectsSubscription(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	user, device, application := "u", "d", "claude-code"
+	row := RequestLogRow{
+		RequestID: "pre-route-authenticated", User: &user, Device: &device, Application: &application,
+		Surface: SurfaceAnthropic, Origin: OriginGateway, Status: 400,
+		IncomingEndpoint: "/anthropic/v1/messages",
+	}
+	if !recorder.RecordRequestLog(context.Background(), row) {
+		t.Fatal("authenticated pre-route request log was rejected")
+	}
+	var gotUser string
+	var subscription sql.NullString
+	if err := database.QueryRowContext(context.Background(), `SELECT user,subscription FROM request_log WHERE request_id=?`, row.RequestID).Scan(&gotUser, &subscription); err != nil {
+		t.Fatal(err)
+	}
+	if gotUser != user || subscription.Valid {
+		t.Fatalf("row user=%q subscription=%#v", gotUser, subscription)
+	}
+}
+
 func TestRecorderRejectsPartialEmptyAndInvalidRequestLogIdentity(t *testing.T) {
 	database := openMeterStore(t)
 	recorder := NewRecorder(database, RecorderOptions{})

@@ -180,9 +180,10 @@ func validUsageRow(row UsageRow) bool {
 
 func validRequestLogRow(row RequestLogRow) bool {
 	identityAbsent := row.User == nil && row.Device == nil && row.Application == nil && row.Subscription == nil
-	identityPresent := row.User != nil && row.Device != nil && row.Application != nil && row.Subscription != nil
+	identityPresent := row.User != nil && row.Device != nil && row.Application != nil
 	identityValid := identityAbsent || (identityPresent &&
-		requiredStrings(*row.User, *row.Device, *row.Application) && validSubscription(*row.Subscription))
+		requiredStrings(*row.User, *row.Device, *row.Application) &&
+		(row.Subscription == nil || validSubscription(*row.Subscription)))
 	return requiredStrings(row.RequestID, row.IncomingEndpoint) && identityValid &&
 		row.Surface == SurfaceAnthropic && validOrigin(row.Origin) &&
 		validStatus(row.Status) && row.CacheReadTokens >= 0 && row.CacheWriteTokens >= 0

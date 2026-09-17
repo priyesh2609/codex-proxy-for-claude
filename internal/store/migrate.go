@@ -170,6 +170,73 @@ ALTER TABLE request_log_v4 RENAME TO request_log;
 CREATE INDEX request_log_ts ON request_log(ts);
 `,
 	},
+	{
+		version: 5,
+		name:    "catalog_responses_lite",
+		sql: `
+CREATE TABLE IF NOT EXISTS subscription_model_catalog (
+    subscription TEXT NOT NULL CHECK (subscription IN ('pro', 'enterprise')),
+    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    max_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_input_tokens >= 0),
+    max_output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_output_tokens >= 0),
+    max_context_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_context_tokens >= 0),
+    default_reasoning_level TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (subscription, model_id),
+    UNIQUE (subscription, position)
+);
+ALTER TABLE subscription_model_catalog
+    ADD COLUMN use_responses_lite INTEGER NOT NULL DEFAULT 0 CHECK (use_responses_lite IN (0, 1));
+`,
+	},
+	{
+		version: 6,
+		name:    "request_log_pre_route_identity",
+		sql: `
+CREATE TABLE request_log_v6 (
+    request_id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    user TEXT NULL,
+    device TEXT NULL,
+    application TEXT NULL,
+    surface TEXT NOT NULL,
+    subscription TEXT NULL CHECK (subscription IS NULL OR subscription IN ('pro', 'enterprise')),
+    session_id TEXT NULL,
+    prompt_cache_key TEXT NULL,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    affinity_target TEXT NULL,
+    origin TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    error_type TEXT NULL,
+    incoming_endpoint TEXT NOT NULL,
+    upstream_endpoint TEXT NULL,
+    CHECK (
+        (user IS NULL AND device IS NULL AND application IS NULL AND subscription IS NULL)
+        OR
+        (user IS NOT NULL AND length(trim(user)) > 0
+         AND device IS NOT NULL AND length(trim(device)) > 0
+         AND application IS NOT NULL AND length(trim(application)) > 0)
+    )
+);
+
+INSERT INTO request_log_v6(
+    request_id, ts, user, device, application, surface, subscription,
+    session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
+    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
+)
+SELECT
+    request_id, ts, user, device, application, surface, subscription,
+    session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
+    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
+FROM request_log;
+
+DROP TABLE request_log;
+ALTER TABLE request_log_v6 RENAME TO request_log;
+CREATE INDEX request_log_ts ON request_log(ts);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

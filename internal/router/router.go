@@ -360,6 +360,13 @@ func (r *Router) Release(permit Permit) bool {
 	return r != nil && r.breaker.Release(permit)
 }
 
+func (r *Router) BreakerSnapshot() map[TargetID]CircuitSnapshot {
+	if r == nil {
+		return nil
+	}
+	return r.breaker.Snapshot()
+}
+
 func (r *Router) attemptUnavailable(target TargetID, attempts []AttemptOutcome) (UnavailableReason, time.Duration, bool) {
 	for _, attempt := range attempts {
 		attemptTarget, kind, retryAfter, valid := r.breaker.classifyOutcome(attempt)

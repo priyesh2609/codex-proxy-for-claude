@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,13 +27,21 @@ import (
 )
 
 type harness struct {
-	t       *testing.T
-	handler http.Handler
-	token   string
-	db      *store.Store
+	t        *testing.T
+	handler  http.Handler
+	token    string
+	db       *store.Store
+	breaker  *router.Breaker
+	limiter  *meter.Limiter
+	sigStore *translate.SigStore
+	sigKey   []byte
 }
 
 func newHarness(t *testing.T, cfg config.Config, catalogs map[credentials.Subscription][]codex.Model) harness {
+	return newHarnessWith(t, cfg, catalogs, nil)
+}
+
+func newHarnessWith(t *testing.T, cfg config.Config, catalogs map[credentials.Subscription][]codex.Model, clients map[credentials.Subscription]surface.StreamResponses) harness {
 	t.Helper()
 	database, err := store.Open(t.TempDir())
 	if err != nil {
@@ -88,22 +99,25 @@ func newHarness(t *testing.T, cfg config.Config, catalogs map[credentials.Subscr
 	if err != nil {
 		t.Fatal(err)
 	}
+	limiter := meter.NewLimiter(meter.LimiterOptions{})
+	sigKey := make([]byte, 32)
+	recorder := meter.NewRecorder(database, meter.RecorderOptions{})
 	anthropic, err := surface.New(surface.Dependencies{
 		Config: cfg,
 		Catalog: func(subscription credentials.Subscription) []codex.Model {
 			return append([]codex.Model(nil), catalogs[subscription]...)
 		},
-		Router: routerInstance, Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits,
-		Recorder: meter.NewRecorder(database, meter.RecorderOptions{}), SigStore: sigStore,
-		SignatureKey: make([]byte, 32), ProviderTotals: providerTotals,
+		Router: routerInstance, Clients: clients, Limiter: limiter, Limits: limits,
+		Recorder: recorder, SigStore: sigStore,
+		SignatureKey: sigKey, ProviderTotals: providerTotals,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	handler := httpserver.NewHandlerWithOptions(statuses, cfg.Settings.MaxRequestBody, httpserver.HandlerOptions{
-		Keys: clientkeys.New(database), Anthropic: anthropic,
+		Keys: clientkeys.New(database), Anthropic: anthropic, Recorder: recorder,
 	})
-	return harness{t: t, handler: handler, token: issued.Plaintext, db: database}
+	return harness{t: t, handler: handler, token: issued.Plaintext, db: database, breaker: breaker, limiter: limiter, sigStore: sigStore, sigKey: sigKey}
 }
 
 func testConfig() config.Config {
@@ -119,6 +133,36 @@ func testConfig() config.Config {
 			"gpt-ent": {DisplayName: "GPT Enterprise", Surfaces: []string{"anthropic"}, Targets: []config.AliasTarget{{Target: "enterprise:gpt-5.5", Weight: 1}}},
 		},
 		Settings: config.Settings{MaxRequestBody: 1 << 20, AffinityIdleTTL: "1m"},
+	}
+}
+
+type sliceStream struct {
+	frames []codex.Frame
+	err    error
+	index  int
+	closed bool
+}
+
+func (s *sliceStream) Next() (codex.Frame, error) {
+	if s.index < len(s.frames) {
+		frame := s.frames[s.index]
+		s.index++
+		return frame, nil
+	}
+	if s.err != nil {
+		err := s.err
+		s.err = nil
+		return codex.Frame{}, err
+	}
+	return codex.Frame{}, io.EOF
+}
+
+func (s *sliceStream) Close() error { s.closed = true; return nil }
+
+func textFrames(text string, input, output int64) []codex.Frame {
+	return []codex.Frame{
+		{Event: "response.output_item.done", Data: []byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"item_1","type":"message","content":[{"type":"output_text","text":` + strconv.Quote(text) + `}]}}`)},
+		{Event: "response.completed", Data: []byte(fmt.Sprintf(`{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":%d,"output_tokens":%d}}}`, input, output))},
 	}
 }
 
@@ -216,5 +260,43 @@ func TestModelDetailUnknownAndCountTokensAreNativeAnthropic(t *testing.T) {
 	}
 	if err := json.Unmarshal(count.Body.Bytes(), &counted); err != nil || counted.InputTokens < 1 {
 		t.Fatalf("count=%#v err=%v", counted, err)
+	}
+}
+
+func TestSurfaceStartsWithoutSignatureKeyAndDropsContinuitySafely(t *testing.T) {
+	cfg := testConfig()
+	statuses := health.NewRegistry()
+	_ = statuses.Set("pro", credentials.StatusOK, "pro")
+	breaker, err := router.NewBreaker(router.BreakerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	affinity, err := router.NewAffinity(router.AffinityOptions{TTL: time.Minute, Capacity: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := router.New(router.Options{Config: cfg, Catalog: func(subscription credentials.Subscription) []codex.Model { return testCatalogs()[subscription] }, AuthStatus: func(credentials.Subscription) string { return credentials.StatusOK }, Breaker: breaker, Affinity: affinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigStore, err := translate.NewSigStore(time.Minute, translate.SigStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	totals, err := translate.NewProviderTotalCache(time.Minute, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits, err := meter.LimitsFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := surface.New(surface.Dependencies{Config: cfg, Catalog: func(subscription credentials.Subscription) []codex.Model { return testCatalogs()[subscription] }, Router: routes, Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits, Recorder: meter.NewRecorder(database, meter.RecorderOptions{}), SigStore: sigStore, ProviderTotals: totals}); err != nil {
+		t.Fatalf("missing optional signature key failed startup: %v", err)
 	}
 }
