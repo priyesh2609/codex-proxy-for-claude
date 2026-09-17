@@ -253,11 +253,24 @@ func (cfg Config) validate() error {
 		"catalog_union_ttl":  cfg.Settings.CatalogUnionTTL,
 		"debug_max_window":   cfg.Settings.DebugMaxWindow,
 		"affinity_idle_ttl":  cfg.Settings.AffinityIdleTTL,
-		"usage_retention":    cfg.Settings.UsageRetention,
-		"log_retention":      cfg.Settings.LogRetention,
 	} {
 		if _, err := ParseDuration(value); err != nil {
 			return fmt.Errorf("settings.%s: %w", name, err)
+		}
+	}
+	for _, retention := range []struct {
+		name  string
+		value string
+	}{
+		{name: "usage_retention", value: cfg.Settings.UsageRetention},
+		{name: "log_retention", value: cfg.Settings.LogRetention},
+	} {
+		duration, err := ParseDuration(retention.value)
+		if err != nil {
+			return fmt.Errorf("settings.%s: %w", retention.name, err)
+		}
+		if duration <= 0 {
+			return fmt.Errorf("settings.%s must be positive", retention.name)
 		}
 	}
 	return nil

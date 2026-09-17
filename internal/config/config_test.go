@@ -210,6 +210,26 @@ settings:
 	}
 }
 
+func TestLoadRequiresPositiveRetentionDurations(t *testing.T) {
+	for _, field := range []string{"usage_retention", "log_retention"} {
+		for _, value := range []string{"0", "0s", "-1h"} {
+			t.Run(field+"="+value, func(t *testing.T) {
+				path := writeConfig(t, `
+subscriptions: []
+aliases: {}
+denylist: []
+settings:
+  `+field+`: "`+value+`"
+`)
+				_, err := config.Load(path)
+				if err == nil || !strings.Contains(err.Error(), "settings."+field+" must be positive") {
+					t.Fatalf("Load error = %v, want positive %s error", err, field)
+				}
+			})
+		}
+	}
+}
+
 func TestParseDuration(t *testing.T) {
 	for input, want := range map[string]time.Duration{
 		"10m": 10 * time.Minute,
