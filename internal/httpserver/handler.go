@@ -20,6 +20,11 @@ func NewHandler(statuses *health.Registry, maxRequestBody int64) http.Handler {
 	return NewHandlerWithKeys(statuses, maxRequestBody, nil)
 }
 
+type HandlerOptions struct {
+	Keys      keyLookup
+	Anthropic http.Handler
+}
+
 type keyLookup interface {
 	Lookup(context.Context, string) (*clientkeys.Record, error)
 }
@@ -42,6 +47,10 @@ func RequestIDFromContext(ctx context.Context) (string, bool) {
 }
 
 func NewHandlerWithKeys(statuses *health.Registry, maxRequestBody int64, keys keyLookup) http.Handler {
+	return NewHandlerWithOptions(statuses, maxRequestBody, HandlerOptions{Keys: keys})
+}
+
+func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, options HandlerOptions) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -61,7 +70,12 @@ func NewHandlerWithKeys(statuses *health.Registry, maxRequestBody int64, keys ke
 			Providers []health.Status `json:"providers"`
 		}{Providers: statuses.All()})
 	})
-	return withRequestID(WithBodyLimit(maxRequestBody, withClientKey(keys, mux)))
+	if options.Anthropic != nil {
+		mux.Handle("/anthropic/", options.Anthropic)
+		mux.Handle("/s/pro/anthropic/", options.Anthropic)
+		mux.Handle("/s/enterprise/anthropic/", options.Anthropic)
+	}
+	return withRequestID(WithBodyLimit(maxRequestBody, withClientKey(options.Keys, mux)))
 }
 
 func withClientKey(keys keyLookup, next http.Handler) http.Handler {
