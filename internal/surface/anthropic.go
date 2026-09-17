@@ -405,19 +405,19 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			result.err = err
 			return result
 		}
+		if result.ttft == nil {
+			millis := time.Since(started).Milliseconds()
+			if millis < 0 {
+				millis = 0
+			}
+			result.ttft = &millis
+		}
 		translated, err := translator.Consume(frame)
 		if err != nil {
 			result.err = err
 			return result
 		}
 		for _, event := range translated {
-			if result.ttft == nil && firstOutputEvent(event) {
-				millis := time.Since(started).Milliseconds()
-				if millis < 0 {
-					millis = 0
-				}
-				result.ttft = &millis
-			}
 			if event.Kind == canonical.EventMessageDelta {
 				result.raw = event.RawUsage
 				result.usagePresent = event.UsagePresent

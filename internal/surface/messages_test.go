@@ -741,10 +741,11 @@ func TestCommittedContentThenResponseFailedEmitsNativeSSEErrorWithoutOverflow(t 
 }
 
 func TestFailedResponseWithUsageIsMeteredAtMappedStatus(t *testing.T) {
+	created := codex.Frame{Event: "response.created", Data: []byte(`{"type":"response.created","response":{"status":"in_progress"}}`)}
 	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"message":"image input is not supported"},"usage":{"input_tokens":5,"output_tokens":0}}}`)}
 	clients := map[credentials.Subscription]surface.StreamResponses{
 		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
-			return &sliceStream{frames: []codex.Frame{failed}}, nil
+			return &sliceStream{frames: []codex.Frame{created, failed}}, nil
 		},
 	}
 	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
@@ -754,13 +755,51 @@ func TestFailedResponseWithUsageIsMeteredAtMappedStatus(t *testing.T) {
 	}
 	var subscription string
 	var input, output int64
+	var ttft *int64
 	var status int
-	if err := h.db.QueryRow(`SELECT subscription,input_tokens,output_tokens,status FROM usage_records`).Scan(&subscription, &input, &output, &status); err != nil {
+	if err := h.db.QueryRow(`SELECT subscription,input_tokens,output_tokens,ttft_ms,status FROM usage_records`).Scan(&subscription, &input, &output, &ttft, &status); err != nil {
 		t.Fatal(err)
 	}
-	if subscription != "pro" || input != 5 || output != 0 || status != http.StatusBadRequest {
-		t.Fatalf("usage=%s/%d/%d status=%d", subscription, input, output, status)
+	if subscription != "pro" || input != 5 || output != 0 || ttft == nil || *ttft < 0 || status != http.StatusBadRequest {
+		t.Fatalf("usage=%s/%d/%d ttft=%v status=%d", subscription, input, output, ttft, status)
 	}
+}
+
+func TestTTFTMeasuresFirstUpstreamFrameBeforeDelayedContent(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	created := codex.Frame{Event: "response.created", Data: []byte(`{"type":"response.created","response":{"status":"in_progress"}}`)}
+	frames := append([]codex.Frame{created}, textFrames("delayed", 2, 1)...)
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &delayAfterFirstFrameStream{sliceStream: sliceStream{frames: frames}, delay: delay}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	started := time.Now()
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	elapsedMillis := time.Since(started).Milliseconds()
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var ttft int64
+	if err := h.db.QueryRow(`SELECT ttft_ms FROM usage_records`).Scan(&ttft); err != nil {
+		t.Fatal(err)
+	}
+	if elapsedMillis-ttft < delay.Milliseconds()/2 {
+		t.Fatalf("ttft=%dms elapsed=%dms; TTFT included delayed content", ttft, elapsedMillis)
+	}
+}
+
+type delayAfterFirstFrameStream struct {
+	sliceStream
+	delay time.Duration
+}
+
+func (s *delayAfterFirstFrameStream) Next() (codex.Frame, error) {
+	if s.index == 1 {
+		time.Sleep(s.delay)
+	}
+	return s.sliceStream.Next()
 }
 
 func TestHTTPProviderRejectionWithUsageIsMetered(t *testing.T) {
