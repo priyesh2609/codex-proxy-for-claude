@@ -287,16 +287,17 @@ unset CODEX_PROXY_CLIENT_KEY
 
 ## Enterprise one-shot acceptance guard
 
-The Enterprise-bearing gates are still pending explicit owner approval and
-must not be run as ordinary verification. Their live runner is excluded from
-normal builds by the `liveacceptance` build tag and is documented in
+The remaining Enterprise-bearing gates require explicit owner approval and must
+not be run as ordinary verification. Their live runner is excluded from normal
+builds by the `liveacceptance` build tag and is documented in
 [`internal/acceptance/README.md`](../internal/acceptance/README.md).
 
 The controller fails closed unless the scenario selector is exactly
-`enterprise-pinned` or `overflow`. Its root URL must have a numeric loopback
-host, such as `http://127.0.0.1:10001`; `localhost`, userinfo, query strings,
-fragments, and non-loopback addresses are rejected. Before arming, an operator
-reads these non-secret headers from the loopback `/health` response:
+`enterprise-pinned`, `enterprise-pinned-retry`, or `overflow`. Its root URL
+must have a numeric loopback host, such as `http://127.0.0.1:10001`;
+`localhost`, userinfo, query strings, fragments, and non-loopback addresses are
+rejected. Before arming, an operator reads these non-secret headers from the
+loopback `/health` response:
 
 - `X-Codex-Proxy-Startup-ID`
 - `X-Codex-Proxy-Pro-RPM-Limit`
@@ -314,13 +315,31 @@ it, and removes the arm file. It never deletes the ledger; a failed or completed
 scenario remains consumed. The ledger stores the scenario, startup ID, nonce
 SHA-256, and timestamp—never a client key or upstream credential.
 
-The Enterprise-pinned scenario always uses session ID
-`00000000-0000-4000-8000-000000000001`; overflow always uses
-`00000000-0000-4000-8000-000000000002`. Neither accepts a production Claude
-session ID. The controller owns a retry-disabled, redirect-refusing HTTP client
-and revokes its in-memory ephemeral key on return. Do not run either scenario
-until the Enterprise gate is explicitly approved; do not rerun one whose ledger
-exists.
+The deterministic pinned contract enables thinking and high effort, then asks
+the model to start at `7` and apply `x = 3*x + 1` exactly five times. The first
+stream must contain exactly one non-empty, signed thinking block followed by
+exactly one `phase0_probe` tool use with `{"value":"1822"}`; text or any other
+block fails validation. The second request preserves those assistant blocks,
+supplies the controlled tool result with further tool use disabled, and requires
+final text exactly `PHASE0_OK`.
+
+The original Enterprise pin uses session ID
+`00000000-0000-4000-8000-000000000001`; its targeted retry uses
+`00000000-0000-4000-8000-000000000003`; overflow uses
+`00000000-0000-4000-8000-000000000002`. The Pro-only rehearsal of the same
+two-turn contract uses `00000000-0000-4000-8000-000000000004`. None accepts a
+production Claude session ID. The controller owns a retry-disabled,
+redirect-refusing HTTP client and revokes its in-memory ephemeral key on return.
+
+The immutable original `enterprise-pinned` ledger has already been consumed.
+That attempt stopped after one Enterprise request because its former prompt and
+validator were mismatched; it sent no continuation. Never remove that ledger or
+rerun the original selector. The `enterprise-pinned-retry` selector is permitted
+only as the separately explicit one-shot targeted retry after the exact flow has
+passed on Pro. The guard requires the valid original ledger before it will arm,
+then creates an independent immutable retry ledger. This exception is not a
+general second budget and does not claim the Enterprise retry has succeeded.
+Do not rerun any scenario whose ledger exists.
 
 ## Subscription credential refresh
 
