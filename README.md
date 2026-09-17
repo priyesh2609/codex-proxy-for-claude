@@ -491,10 +491,19 @@ rerun stays on Pro.
 ### Enterprise pin: exactly one controlled sequence
 
 Claude Code `2.1.273` can automatically retry an API failure, so it is forbidden
-for this budgeted check. The integrated release must provide an owner-run,
-integration-gated **internal Go acceptance controller**, not a new public
-`codex-proxy` command. Until that controller exists and its request-counting
-assertions pass hermetically, the Enterprise live gate remains blocked.
+for this budgeted check. The owner-run, integration-gated **internal Go
+acceptance controller** and its operating procedure live in
+[`internal/acceptance`](internal/acceptance/README.md); it is not a public
+`codex-proxy` command and is excluded from ordinary builds. Before live use, the
+integrated checkout must pass its hermetic request-counting tests. The
+inference-bearing Enterprise gate remains blocked until explicit owner approval
+and a separately armed `liveacceptance` run.
+
+Each scenario requires a private 256-bit nonce arm file tied to the running
+proxy's startup ID. Before issuing its ephemeral `cdx_` key, the controller
+atomically creates and syncs a permanent per-scenario ledger. That ledger is not
+automatically deleted, so an inherited environment, `go test -count=N`, or an
+accidental rerun cannot spend the Enterprise budget again.
 
 The controller must use a retry-disabled client against the local
 `/s/enterprise/anthropic/v1/messages` route and a fixed, non-secret session ID.
