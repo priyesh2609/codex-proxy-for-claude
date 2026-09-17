@@ -33,8 +33,8 @@ type Affinity struct {
 }
 
 func NewAffinity(options AffinityOptions) (*Affinity, error) {
-	if options.TTL < 0 {
-		return nil, errors.New("affinity TTL must not be negative")
+	if options.TTL <= 0 {
+		return nil, errors.New("affinity TTL must be positive")
 	}
 	if options.Capacity < 0 {
 		return nil, errors.New("affinity capacity must not be negative")
@@ -55,7 +55,7 @@ func NewAffinity(options AffinityOptions) (*Affinity, error) {
 }
 
 func (a *Affinity) Get(sessionID string) (TargetID, bool) {
-	if a == nil || sessionID == "" || a.ttl == 0 {
+	if a == nil || sessionID == "" {
 		return "", false
 	}
 	a.mu.Lock()
@@ -73,7 +73,7 @@ func (a *Affinity) Get(sessionID string) (TargetID, bool) {
 }
 
 func (a *Affinity) Set(sessionID string, target TargetID) {
-	if a == nil || sessionID == "" || target == "" || a.ttl == 0 {
+	if a == nil || sessionID == "" || target == "" {
 		return
 	}
 	a.mu.Lock()

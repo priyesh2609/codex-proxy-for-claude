@@ -82,16 +82,13 @@ func TestAffinityEvictsLeastRecentlyUsedAndRemainsBounded(t *testing.T) {
 	}
 }
 
-func TestAffinityZeroTTLDisablesStorageAndClearIsComplete(t *testing.T) {
-	disabled, err := router.NewAffinity(router.AffinityOptions{TTL: 0, Capacity: 1})
-	if err != nil {
-		t.Fatalf("NewAffinity() error = %v", err)
+func TestAffinityRejectsNonPositiveTTLAndClearIsComplete(t *testing.T) {
+	if _, err := router.NewAffinity(router.AffinityOptions{TTL: 0, Capacity: 1}); err == nil {
+		t.Fatal("NewAffinity() accepted a zero TTL")
 	}
-	disabled.Set("session", "pro:gpt-5.5")
-	if disabled.Len() != 0 {
-		t.Fatal("zero-TTL affinity retained an entry")
+	if _, err := router.NewAffinity(router.AffinityOptions{TTL: -time.Second, Capacity: 1}); err == nil {
+		t.Fatal("NewAffinity() accepted a negative TTL")
 	}
-
 	affinity, err := router.NewAffinity(router.AffinityOptions{TTL: time.Hour, Capacity: 1})
 	if err != nil {
 		t.Fatalf("NewAffinity() error = %v", err)

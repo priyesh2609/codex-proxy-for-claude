@@ -45,30 +45,34 @@ type Resolution struct {
 	Subscription   credentials.Subscription
 	Model          string
 	DropContinuity bool
+	Permit         Permit
 }
 
 type ErrorCode string
 
 const (
-	ErrorNotFound     ErrorCode = "not_found"
-	ErrorExhausted429 ErrorCode = "exhausted_429"
-	ErrorExhausted503 ErrorCode = "exhausted_503"
+	ErrorNotFound       ErrorCode = "not_found"
+	ErrorAuthentication ErrorCode = "authentication"
+	ErrorExhausted429   ErrorCode = "exhausted_429"
+	ErrorExhausted503   ErrorCode = "exhausted_503"
 )
 
 type UnavailableReason string
 
 const (
-	UnavailableRateLimit UnavailableReason = "rate_limit"
-	UnavailableBreaker   UnavailableReason = "breaker"
-	UnavailableAuth      UnavailableReason = "auth"
-	UnavailableLocal     UnavailableReason = "local"
-	UnavailableExcluded  UnavailableReason = "excluded"
+	UnavailableRateLimit   UnavailableReason = "rate_limit"
+	UnavailableBreaker     UnavailableReason = "breaker"
+	UnavailableAuth        UnavailableReason = "auth"
+	UnavailableNeedsReauth UnavailableReason = "needs_reauth"
+	UnavailableLocal       UnavailableReason = "local"
+	UnavailableExcluded    UnavailableReason = "excluded"
 )
 
 type ResolveError struct {
-	Code       ErrorCode
-	RetryAfter time.Duration
-	Causes     map[TargetID]UnavailableReason
+	Code         ErrorCode
+	RetryAfter   time.Duration
+	Causes       map[TargetID]UnavailableReason
+	Subscription credentials.Subscription
 }
 
 func (e *ResolveError) Error() string {
@@ -114,34 +118,45 @@ func New(options Options) (*Router, error) {
 			}
 		}
 	}
+	openDuration, err := durationFromMilliseconds(cfg.Settings.CircuitOpenMS)
+	if err != nil {
+		return nil, fmt.Errorf("router circuit open duration: %w", err)
+	}
+	maxOpenDuration, err := durationFromMilliseconds(cfg.Settings.CircuitMaxOpenMS)
+	if err != nil {
+		return nil, fmt.Errorf("router maximum circuit open duration: %w", err)
+	}
+	configuredBreaker, err := NewBreaker(BreakerOptions{
+		StrikeThreshold: cfg.Settings.BreakerStrikeThreshold,
+		OpenDuration:    openDuration,
+		HalfOpenProbes:  cfg.Settings.CircuitHalfOpenProbes,
+		CloseSuccesses:  cfg.Settings.CircuitCloseSuccesses,
+		BackoffFactor:   cfg.Settings.CircuitBackoffFactor,
+		MaxOpenDuration: maxOpenDuration,
+		JitterFraction:  cfg.Settings.CircuitJitterFraction,
+		Clock:           options.Clock,
+		Random:          options.Random,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("router breaker: %w", err)
+	}
 	breaker := options.Breaker
 	if breaker == nil {
-		var err error
-		breaker, err = NewBreaker(BreakerOptions{
-			StrikeThreshold: cfg.Settings.BreakerStrikeThreshold,
-			OpenDuration:    time.Duration(cfg.Settings.CircuitOpenMS) * time.Millisecond,
-			HalfOpenProbes:  cfg.Settings.CircuitHalfOpenProbes,
-			CloseSuccesses:  cfg.Settings.CircuitCloseSuccesses,
-			BackoffFactor:   cfg.Settings.CircuitBackoffFactor,
-			MaxOpenDuration: time.Duration(cfg.Settings.CircuitMaxOpenMS) * time.Millisecond,
-			JitterFraction:  cfg.Settings.CircuitJitterFraction,
-			Clock:           options.Clock,
-			Random:          options.Random,
-		})
+		breaker = configuredBreaker
+	}
+	ttl := 30 * time.Minute
+	if cfg.Settings.AffinityIdleTTL != "" {
+		parsed, err := config.ParseDuration(cfg.Settings.AffinityIdleTTL)
 		if err != nil {
-			return nil, fmt.Errorf("router breaker: %w", err)
+			return nil, fmt.Errorf("router affinity TTL: %w", err)
 		}
+		ttl = parsed
+	}
+	if ttl <= 0 {
+		return nil, errors.New("router affinity TTL must be positive")
 	}
 	affinity := options.Affinity
 	if affinity == nil {
-		ttl := 30 * time.Minute
-		if cfg.Settings.AffinityIdleTTL != "" {
-			parsed, err := config.ParseDuration(cfg.Settings.AffinityIdleTTL)
-			if err != nil {
-				return nil, fmt.Errorf("router affinity TTL: %w", err)
-			}
-			ttl = parsed
-		}
 		var err error
 		affinity, err = NewAffinity(AffinityOptions{TTL: ttl, Capacity: options.AffinityCapacity, Clock: options.Clock})
 		if err != nil {
@@ -172,13 +187,19 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 	}
 
 	catalogs := map[credentials.Subscription]map[string]struct{}{}
-	for _, subscription := range []credentials.Subscription{credentials.Pro, credentials.Enterprise} {
+	catalogLoaded := map[credentials.Subscription]bool{}
+	catalogFor := func(subscription credentials.Subscription) map[string]struct{} {
+		if catalogLoaded[subscription] {
+			return catalogs[subscription]
+		}
 		models := r.catalog(subscription)
 		ids := make(map[string]struct{}, len(models))
 		for _, model := range models {
 			ids[model.ID] = struct{}{}
 		}
 		catalogs[subscription] = ids
+		catalogLoaded[subscription] = true
+		return ids
 	}
 	configuredModels := r.configuredModels()
 	denylist := make(map[string]struct{}, len(r.cfg.Denylist))
@@ -196,10 +217,13 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 			continue
 		}
 		allowedModels, subscribed := configuredModels[target.Subscription]
-		if !subscribed || !modelAllowed(allowedModels, target.Model) {
+		if !subscribed {
 			continue
 		}
-		if _, exists := catalogs[target.Subscription][target.Model]; !exists {
+		if _, exists := catalogFor(target.Subscription)[target.Model]; !exists {
+			continue
+		}
+		if !modelAllowed(allowedModels, target.Model) {
 			continue
 		}
 		id := target.ID(r.cfg.ModelNamespaceSeparator)
@@ -221,18 +245,32 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 	}
 	reasons := make(map[TargetID]UnavailableReason)
 	retryAfter := make(map[TargetID]time.Duration)
+	authStatuses := make(map[credentials.Subscription]string)
+	authStatus := func(subscription credentials.Subscription) string {
+		if status, exists := authStatuses[subscription]; exists {
+			return status
+		}
+		status := r.authStatus(subscription)
+		authStatuses[subscription] = status
+		return status
+	}
 	eligible := make([]candidate, 0, len(candidates))
 	for _, item := range candidates {
-		if _, skip := excluded[item.id]; skip {
-			reasons[item.id] = UnavailableExcluded
-			continue
-		}
-		if r.authStatus(item.target.Subscription) != credentials.StatusOK {
-			reasons[item.id] = UnavailableAuth
+		status := authStatus(item.target.Subscription)
+		if status != credentials.StatusOK {
+			if status == credentials.StatusNeedsReauth {
+				reasons[item.id] = UnavailableNeedsReauth
+			} else {
+				reasons[item.id] = UnavailableAuth
+			}
 			continue
 		}
 		if request.LocalEligible != nil && !request.LocalEligible(item.target.Subscription) {
 			reasons[item.id] = UnavailableLocal
+			continue
+		}
+		if _, skip := excluded[item.id]; skip {
+			reasons[item.id] = UnavailableExcluded
 			continue
 		}
 		if !r.breaker.CanAttempt(item.id) {
@@ -240,6 +278,11 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 			continue
 		}
 		eligible = append(eligible, item)
+	}
+	if request.PathSubscription != nil && authStatuses[*request.PathSubscription] == credentials.StatusNeedsReauth {
+		return Resolution{}, &ResolveError{
+			Code: ErrorAuthentication, Causes: cloneCauses(reasons), Subscription: *request.PathSubscription,
+		}
 	}
 
 	multiTarget := request.PathSubscription == nil && len(alias.Targets) > 1
@@ -251,8 +294,8 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 				if item.id != pinned {
 					continue
 				}
-				if r.breaker.Attempt(item.id) {
-					return resolutionFor(item, false), nil
+				if permit, admitted := r.breaker.Attempt(item.id); admitted {
+					return resolutionFor(item, false, permit), nil
 				}
 				r.recordBreakerUnavailable(item.id, reasons, retryAfter)
 				eligible = append(eligible[:index], eligible[index+1:]...)
@@ -282,7 +325,8 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 			break
 		}
 		selected := r.pick(request.Alias+"\x00"+tier, pool)
-		if !r.breaker.Attempt(selected.id) {
+		permit, admitted := r.breaker.Attempt(selected.id)
+		if !admitted {
 			r.recordBreakerUnavailable(selected.id, reasons, retryAfter)
 			eligible = removeCandidate(eligible, selected.id)
 			continue
@@ -298,10 +342,22 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 		if multiTarget && request.SessionID != "" {
 			r.affinity.Set(request.SessionID, selected.id)
 		}
-		return resolutionFor(selected, dropContinuity), nil
+		return resolutionFor(selected, dropContinuity, permit), nil
 	}
 
 	return Resolution{}, exhaustionError(reasons, retryAfter)
+}
+
+func (r *Router) Success(permit Permit) bool {
+	return r != nil && r.breaker.Success(permit)
+}
+
+func (r *Router) Strike(permit Permit, kind FailureKind, retryAfter time.Duration) bool {
+	return r != nil && r.breaker.Strike(permit, kind, retryAfter)
+}
+
+func (r *Router) Release(permit Permit) bool {
+	return r != nil && r.breaker.Release(permit)
 }
 
 func (r *Router) recordBreakerUnavailable(target TargetID, reasons map[TargetID]UnavailableReason, retryAfter map[TargetID]time.Duration) {
@@ -373,13 +429,14 @@ func modelAllowed(models config.Models, model string) bool {
 	return false
 }
 
-func resolutionFor(item candidate, dropContinuity bool) Resolution {
+func resolutionFor(item candidate, dropContinuity bool, permit Permit) Resolution {
 	return Resolution{
 		Target:         item.target,
 		TargetID:       item.id,
 		Subscription:   item.target.Subscription,
 		Model:          item.target.Model,
 		DropContinuity: dropContinuity,
+		Permit:         permit,
 	}
 }
 
@@ -423,9 +480,21 @@ func exhaustionError(causes map[TargetID]UnavailableReason, retryAfter map[Targe
 			shortest = remaining
 		}
 	}
-	copyCauses := make(map[TargetID]UnavailableReason, len(causes))
+	return &ResolveError{Code: code, RetryAfter: shortest, Causes: cloneCauses(causes)}
+}
+
+func cloneCauses(causes map[TargetID]UnavailableReason) map[TargetID]UnavailableReason {
+	cloned := make(map[TargetID]UnavailableReason, len(causes))
 	for target, cause := range causes {
-		copyCauses[target] = cause
+		cloned[target] = cause
 	}
-	return &ResolveError{Code: code, RetryAfter: shortest, Causes: copyCauses}
+	return cloned
+}
+
+func durationFromMilliseconds(milliseconds int64) (time.Duration, error) {
+	const maximum = time.Duration(1<<63 - 1)
+	if milliseconds < 0 || milliseconds > int64(maximum/time.Millisecond) {
+		return 0, errors.New("milliseconds are outside time.Duration range")
+	}
+	return time.Duration(milliseconds) * time.Millisecond, nil
 }

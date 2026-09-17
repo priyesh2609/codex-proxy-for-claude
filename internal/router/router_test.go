@@ -3,6 +3,7 @@ package router_test
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -173,6 +174,85 @@ func TestResolveNeedsReauthUsesSiblingAndDropsContinuity(t *testing.T) {
 	}
 }
 
+func TestResolveHardPinPreservesNeedsReauthWithoutSecondLookup(t *testing.T) {
+	cfg := testConfig()
+	catalogs := bothCatalogs()
+	breaker, err := router.NewBreaker(router.BreakerOptions{})
+	if err != nil {
+		t.Fatalf("NewBreaker() error = %v", err)
+	}
+	affinity, err := router.NewAffinity(router.AffinityOptions{TTL: time.Minute, Capacity: 8})
+	if err != nil {
+		t.Fatalf("NewAffinity() error = %v", err)
+	}
+	lookups := 0
+	resolver, err := router.New(router.Options{
+		Config: cfg,
+		Catalog: func(subscription credentials.Subscription) []codex.Model {
+			if subscription == credentials.Enterprise {
+				t.Fatal("Pro path pin looked up Enterprise catalog")
+			}
+			return catalogs[subscription]
+		},
+		AuthStatus: func(subscription credentials.Subscription) string {
+			lookups++
+			if lookups > 1 {
+				t.Fatal("auth status was looked up more than once")
+			}
+			return credentials.StatusNeedsReauth
+		},
+		Breaker:  breaker,
+		Affinity: affinity,
+	})
+	if err != nil {
+		t.Fatalf("router.New() error = %v", err)
+	}
+	pro := credentials.Pro
+	_, err = resolver.Resolve(router.Request{Alias: "gpt-pro", Surface: router.SurfaceAnthropic, PathSubscription: &pro})
+	var resolveErr *router.ResolveError
+	if !errors.As(err, &resolveErr) || resolveErr.Code != router.ErrorAuthentication || resolveErr.Subscription != credentials.Pro {
+		t.Fatalf("pinned needs-reauth error = %#v, %v", resolveErr, err)
+	}
+	if resolveErr.Causes["pro:gpt-5.5"] != router.UnavailableNeedsReauth {
+		t.Fatalf("pinned needs-reauth causes = %#v", resolveErr.Causes)
+	}
+}
+
+func TestResolveAuthAggregationDistinguishesNeedsReauthFromPending(t *testing.T) {
+	harness := newRouterHarness(t, testConfig(), bothCatalogs(), map[credentials.Subscription]string{
+		credentials.Pro:        credentials.StatusNeedsReauth,
+		credentials.Enterprise: credentials.StatusPending,
+	})
+	_, err := harness.router.Resolve(router.Request{Alias: "balanced", Surface: router.SurfaceAnthropic})
+	var resolveErr *router.ResolveError
+	if !errors.As(err, &resolveErr) || resolveErr.Code != router.ErrorExhausted503 {
+		t.Fatalf("auth aggregate error = %#v, %v", resolveErr, err)
+	}
+	if resolveErr.Causes["pro:gpt-5.5"] != router.UnavailableNeedsReauth ||
+		resolveErr.Causes["enterprise:gpt-5.5"] != router.UnavailableAuth {
+		t.Fatalf("auth aggregate causes = %#v", resolveErr.Causes)
+	}
+}
+
+func TestResolvePinnedPendingAndUnknownRemainAvailabilityFailures(t *testing.T) {
+	for _, status := range []string{credentials.StatusPending, "unknown"} {
+		t.Run(status, func(t *testing.T) {
+			harness := newRouterHarness(t, testConfig(), bothCatalogs(), map[credentials.Subscription]string{
+				credentials.Pro: status,
+			})
+			pro := credentials.Pro
+			_, err := harness.router.Resolve(router.Request{
+				Alias: "gpt-pro", Surface: router.SurfaceAnthropic, PathSubscription: &pro,
+			})
+			var resolveErr *router.ResolveError
+			if !errors.As(err, &resolveErr) || resolveErr.Code != router.ErrorExhausted503 ||
+				resolveErr.Causes["pro:gpt-5.5"] != router.UnavailableAuth {
+				t.Fatalf("pinned %s error = %#v, %v", status, resolveErr, err)
+			}
+		})
+	}
+}
+
 func TestResolveLocalIneligibilityDoesNotStrikeAndPinExhausts429(t *testing.T) {
 	harness := newRouterHarness(t, testConfig(), bothCatalogs(), nil)
 	before := harness.breaker.StrikeCount()
@@ -197,6 +277,21 @@ func TestResolveLocalIneligibilityDoesNotStrikeAndPinExhausts429(t *testing.T) {
 	})
 	if code := resolveCode(t, err); code != router.ErrorExhausted429 {
 		t.Fatalf("locally exhausted pin error = %q", code)
+	}
+}
+
+func TestResolveLocalEligibilityPrecedesRequestExclusion(t *testing.T) {
+	harness := newRouterHarness(t, testConfig(), bothCatalogs(), nil)
+	pro := credentials.Pro
+	_, err := harness.router.Resolve(router.Request{
+		Alias: "gpt-pro", Surface: router.SurfaceAnthropic, PathSubscription: &pro,
+		LocalEligible: func(credentials.Subscription) bool { return false },
+		Exclude:       []router.TargetID{"pro:gpt-5.5"},
+	})
+	var resolveErr *router.ResolveError
+	if !errors.As(err, &resolveErr) || resolveErr.Code != router.ErrorExhausted429 ||
+		resolveErr.Causes["pro:gpt-5.5"] != router.UnavailableLocal {
+		t.Fatalf("local+excluded error = %#v, %v", resolveErr, err)
 	}
 }
 
@@ -243,7 +338,9 @@ func TestResolveOpenPrimaryUsesStandbyAndRepinsAffinity(t *testing.T) {
 	if err != nil || first.TargetID != "pro:gpt-5.5" {
 		t.Fatalf("first Resolve() = %#v, %v", first, err)
 	}
-	harness.breaker.Strike(first.TargetID, router.FailureRateLimit, time.Minute)
+	if !harness.breaker.Strike(first.Permit, router.FailureRateLimit, time.Minute) {
+		t.Fatal("first route was not settled")
+	}
 
 	next, err := harness.router.Resolve(router.Request{Alias: "gpt", Surface: router.SurfaceAnthropic, SessionID: "s1"})
 	if err != nil {
@@ -280,8 +377,8 @@ func TestResolveCatalogChangeRepinsExistingOverflowAffinity(t *testing.T) {
 
 func TestResolveExhaustionDistinguishesRateLimitFromOtherCauses(t *testing.T) {
 	harness := newRouterHarness(t, testConfig(), bothCatalogs(), nil)
-	harness.breaker.Strike("pro:gpt-5.5", router.FailureRateLimit, time.Minute)
-	harness.breaker.Strike("enterprise:gpt-5.5", router.FailureRateLimit, time.Minute)
+	mustStrike(t, harness.breaker, "pro:gpt-5.5", router.FailureRateLimit, time.Minute)
+	mustStrike(t, harness.breaker, "enterprise:gpt-5.5", router.FailureRateLimit, time.Minute)
 	_, err := harness.router.Resolve(router.Request{Alias: "balanced", Surface: router.SurfaceAnthropic})
 	if code := resolveCode(t, err); code != router.ErrorExhausted429 {
 		t.Fatalf("rate exhaustion error = %q", code)
@@ -308,6 +405,9 @@ func TestResolveIsConcurrencySafeAndInstanceLocal(t *testing.T) {
 	if err != nil || resolution.TargetID != "pro:gpt-5.5" {
 		t.Fatalf("second instance first pick = %#v, %v", resolution, err)
 	}
+	if !second.router.Release(resolution.Permit) {
+		t.Fatal("second instance could not release its own permit")
+	}
 
 	const requests = 100
 	counts := map[router.TargetID]int{}
@@ -325,6 +425,10 @@ func TestResolveIsConcurrencySafeAndInstanceLocal(t *testing.T) {
 				errorsCh <- resolveErr
 				return
 			}
+			if !first.router.Success(result.Permit) {
+				errorsCh <- fmt.Errorf("permit for %s was not settled", result.TargetID)
+				return
+			}
 			countsMu.Lock()
 			counts[result.TargetID]++
 			countsMu.Unlock()
@@ -337,5 +441,95 @@ func TestResolveIsConcurrencySafeAndInstanceLocal(t *testing.T) {
 	}
 	if counts["pro:gpt-5.5"] != requests/2 || counts["enterprise:gpt-5.5"] != requests/2 {
 		t.Fatalf("concurrent even-pick counts = %#v", counts)
+	}
+}
+
+func TestRouterDefaultBreakerCanBeSettledThroughResolutionPermit(t *testing.T) {
+	cfg := testConfig()
+	cfg.Settings.BreakerStrikeThreshold = 1
+	cfg.Settings.CircuitOpenMS = 5_000
+	cfg.Settings.CircuitHalfOpenProbes = 1
+	cfg.Settings.CircuitCloseSuccesses = 1
+	cfg.Settings.CircuitBackoffFactor = 2
+	cfg.Settings.CircuitMaxOpenMS = 120_000
+	resolver, err := router.New(router.Options{
+		Config: cfg,
+		Catalog: func(subscription credentials.Subscription) []codex.Model {
+			return bothCatalogs()[subscription]
+		},
+	})
+	if err != nil {
+		t.Fatalf("router.New() error = %v", err)
+	}
+	first, err := resolver.Resolve(router.Request{Alias: "gpt", Surface: router.SurfaceAnthropic})
+	if err != nil {
+		t.Fatalf("first Resolve() error = %v", err)
+	}
+	if first.Permit.Target() != first.TargetID || !resolver.Strike(first.Permit, router.FailureRateLimit, time.Minute) {
+		t.Fatal("default router did not settle its returned permit")
+	}
+	next, err := resolver.Resolve(router.Request{Alias: "gpt", Surface: router.SurfaceAnthropic})
+	if err != nil || next.Subscription != credentials.Enterprise {
+		t.Fatalf("next Resolve() = %#v, %v", next, err)
+	}
+	if !resolver.Success(next.Permit) || resolver.Success(next.Permit) {
+		t.Fatal("router success settlement was not idempotent")
+	}
+}
+
+func TestRouterRejectsZeroAffinityTTLAndOverflowingMilliseconds(t *testing.T) {
+	for name, settings := range map[string]config.Settings{
+		"zero ttl":      {AffinityIdleTTL: "0"},
+		"open overflow": {AffinityIdleTTL: "1m", CircuitOpenMS: math.MaxInt64},
+		"max overflow":  {AffinityIdleTTL: "1m", CircuitMaxOpenMS: math.MaxInt64},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Settings = settings
+			if _, err := router.New(router.Options{Config: cfg, Catalog: func(credentials.Subscription) []codex.Model { return nil }}); err == nil {
+				t.Fatal("router.New() accepted invalid duration settings")
+			}
+		})
+	}
+
+	maxSafeMS := int64(math.MaxInt64 / int64(time.Millisecond))
+	cfg := testConfig()
+	cfg.Settings.CircuitOpenMS = maxSafeMS
+	cfg.Settings.CircuitMaxOpenMS = maxSafeMS
+	cfg.Settings.CircuitBackoffFactor = 2
+	if _, err := router.New(router.Options{Config: cfg, Catalog: func(credentials.Subscription) []codex.Model { return nil }}); err != nil {
+		t.Fatalf("router.New() rejected safe millisecond boundary: %v", err)
+	}
+}
+
+func TestRouterConfigValidationCannotBeBypassedByInjectedState(t *testing.T) {
+	breaker, err := router.NewBreaker(router.BreakerOptions{})
+	if err != nil {
+		t.Fatalf("NewBreaker() error = %v", err)
+	}
+	affinity, err := router.NewAffinity(router.AffinityOptions{TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("NewAffinity() error = %v", err)
+	}
+	for name, mutate := range map[string]func(*config.Config){
+		"zero ttl": func(cfg *config.Config) { cfg.Settings.AffinityIdleTTL = "0" },
+		"duration overflow": func(cfg *config.Config) {
+			cfg.Settings.CircuitOpenMS = math.MaxInt64
+		},
+		"non-finite backoff": func(cfg *config.Config) {
+			cfg.Settings.CircuitBackoffFactor = math.NaN()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig()
+			mutate(&cfg)
+			_, err := router.New(router.Options{
+				Config: cfg, Catalog: func(credentials.Subscription) []codex.Model { return nil },
+				Breaker: breaker, Affinity: affinity,
+			})
+			if err == nil {
+				t.Fatal("router.New() accepted invalid config through injected state")
+			}
+		})
 	}
 }

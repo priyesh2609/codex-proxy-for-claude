@@ -1,6 +1,7 @@
 package router_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -30,12 +31,28 @@ func newTestBreaker(t *testing.T, clock *fakeClock, mutate func(*router.BreakerO
 	return breaker
 }
 
+func mustAttempt(t *testing.T, breaker *router.Breaker, target router.TargetID) router.Permit {
+	t.Helper()
+	permit, ok := breaker.Attempt(target)
+	if !ok {
+		t.Fatalf("Attempt(%q) was not admitted", target)
+	}
+	return permit
+}
+
+func mustStrike(t *testing.T, breaker *router.Breaker, target router.TargetID, kind router.FailureKind, retryAfter time.Duration) {
+	t.Helper()
+	if !breaker.Strike(mustAttempt(t, breaker, target), kind, retryAfter) {
+		t.Fatalf("Strike(%q, %q) was not settled", target, kind)
+	}
+}
+
 func TestBreakerRateLimitOpensImmediatelyForRetryAfterOrFallback(t *testing.T) {
 	clock := newFakeClock()
 	breaker := newTestBreaker(t, clock, nil)
 	target := router.TargetID("pro:gpt-5.5")
 
-	breaker.Strike(target, router.FailureRateLimit, 3*time.Second)
+	mustStrike(t, breaker, target, router.FailureRateLimit, 3*time.Second)
 	if !breaker.IsOpen(target) {
 		t.Fatal("IsOpen() = false during rate-limit cooldown")
 	}
@@ -55,7 +72,7 @@ func TestBreakerRateLimitOpensImmediatelyForRetryAfterOrFallback(t *testing.T) {
 	}
 
 	other := router.TargetID("enterprise:gpt-5.5")
-	breaker.Strike(other, router.FailureRateLimit, 0)
+	mustStrike(t, breaker, other, router.FailureRateLimit, 0)
 	clock.Advance(router.DefaultRateLimitOpen - time.Millisecond)
 	if breaker.CanAttempt(other) {
 		t.Fatal("fallback-open target became available early")
@@ -74,11 +91,11 @@ func TestBreakerServerAndTransportFailuresOpenAtThresholdPerTarget(t *testing.T)
 			pro := router.TargetID("pro:gpt-5.5")
 			enterprise := router.TargetID("enterprise:gpt-5.5")
 
-			breaker.Strike(pro, kind, 0)
+			mustStrike(t, breaker, pro, kind, 0)
 			if !breaker.CanAttempt(pro) {
 				t.Fatal("target opened below threshold")
 			}
-			breaker.Strike(pro, kind, 0)
+			mustStrike(t, breaker, pro, kind, 0)
 			if breaker.CanAttempt(pro) {
 				t.Fatal("target remained available at threshold")
 			}
@@ -96,26 +113,28 @@ func TestBreakerSuccessResetsClosedFailuresAndClosesAfterConfiguredProbes(t *tes
 	})
 	target := router.TargetID("pro:gpt-5.5")
 
-	breaker.Strike(target, router.FailureServer, 0)
-	breaker.Success(target)
-	breaker.Strike(target, router.FailureServer, 0)
+	mustStrike(t, breaker, target, router.FailureServer, 0)
+	if !breaker.Success(mustAttempt(t, breaker, target)) {
+		t.Fatal("closed-state success was not settled")
+	}
+	mustStrike(t, breaker, target, router.FailureServer, 0)
 	if !breaker.CanAttempt(target) {
 		t.Fatal("success did not reset closed-state failures")
 	}
-	breaker.Strike(target, router.FailureServer, 0)
+	mustStrike(t, breaker, target, router.FailureServer, 0)
 	clock.Advance(10 * time.Second)
 
-	if !breaker.Attempt(target) {
-		t.Fatal("first half-open probe was not admitted")
-	}
-	if breaker.Attempt(target) {
+	firstProbe := mustAttempt(t, breaker, target)
+	if _, ok := breaker.Attempt(target); ok {
 		t.Fatal("half-open probe concurrency exceeded configured bound")
 	}
-	breaker.Success(target)
-	if !breaker.Attempt(target) {
-		t.Fatal("second sequential half-open probe was not admitted")
+	if !breaker.Success(firstProbe) {
+		t.Fatal("first half-open success was not settled")
 	}
-	breaker.Success(target)
+	secondProbe := mustAttempt(t, breaker, target)
+	if !breaker.Success(secondProbe) {
+		t.Fatal("second half-open success was not settled")
+	}
 	if got := breaker.Snapshot()[target].State; got != router.CircuitClosed {
 		t.Fatalf("state after close successes = %q, want closed", got)
 	}
@@ -131,25 +150,25 @@ func TestBreakerHalfOpenFailureUsesExponentialCappedJitter(t *testing.T) {
 	})
 	target := router.TargetID("pro:gpt-5.5")
 
-	breaker.Strike(target, router.FailureServer, 0)
+	mustStrike(t, breaker, target, router.FailureServer, 0)
 	first := breaker.Snapshot()[target]
 	if got := first.OpenUntil.Sub(clock.Now()); got != 12*time.Second {
 		t.Fatalf("first open duration = %s, want 12s", got)
 	}
 	clock.Advance(12 * time.Second)
-	if !breaker.Attempt(target) {
-		t.Fatal("first half-open probe was not admitted")
+	firstProbe := mustAttempt(t, breaker, target)
+	if !breaker.Strike(firstProbe, router.FailureTransport, 0) {
+		t.Fatal("first half-open failure was not settled")
 	}
-	breaker.Strike(target, router.FailureTransport, 0)
 	second := breaker.Snapshot()[target]
 	if got := second.OpenUntil.Sub(clock.Now()); got != 24*time.Second {
 		t.Fatalf("second open duration = %s, want 24s", got)
 	}
 	clock.Advance(24 * time.Second)
-	if !breaker.Attempt(target) {
-		t.Fatal("second half-open probe was not admitted")
+	secondProbe := mustAttempt(t, breaker, target)
+	if !breaker.Strike(secondProbe, router.FailureServer, 0) {
+		t.Fatal("second half-open failure was not settled")
 	}
-	breaker.Strike(target, router.FailureServer, 0)
 	third := breaker.Snapshot()[target]
 	if got := third.OpenUntil.Sub(clock.Now()); got != 25*time.Second {
 		t.Fatalf("capped open duration = %s, want 25s", got)
@@ -162,15 +181,13 @@ func TestBreakerReleaseFreesUnusedHalfOpenProbe(t *testing.T) {
 		options.StrikeThreshold = 1
 	})
 	target := router.TargetID("pro:gpt-5.5")
-	breaker.Strike(target, router.FailureServer, 0)
+	mustStrike(t, breaker, target, router.FailureServer, 0)
 	clock.Advance(10 * time.Second)
-	if !breaker.Attempt(target) {
-		t.Fatal("half-open probe was not admitted")
+	probe := mustAttempt(t, breaker, target)
+	if !breaker.Release(probe) {
+		t.Fatal("half-open probe was not released")
 	}
-	breaker.Release(target)
-	if !breaker.Attempt(target) {
-		t.Fatal("released half-open probe was not made available")
-	}
+	mustAttempt(t, breaker, target)
 }
 
 func TestBreakerStaleSuccessDoesNotCloseHalfOpenCircuit(t *testing.T) {
@@ -179,16 +196,18 @@ func TestBreakerStaleSuccessDoesNotCloseHalfOpenCircuit(t *testing.T) {
 		options.StrikeThreshold = 1
 	})
 	target := router.TargetID("pro:gpt-5.5")
-	breaker.Strike(target, router.FailureServer, 0)
+	mustStrike(t, breaker, target, router.FailureServer, 0)
 	clock.Advance(10 * time.Second)
 
-	breaker.Success(target)
+	stale := mustAttempt(t, breaker, target)
+	if !breaker.Release(stale) {
+		t.Fatal("test probe was not released")
+	}
+	breaker.Success(stale)
 	if got := breaker.Snapshot()[target].State; got != router.CircuitHalfOpen {
 		t.Fatalf("stale success changed state to %q, want half_open", got)
 	}
-	if !breaker.Attempt(target) {
-		t.Fatal("probe was not available after stale success")
-	}
+	mustAttempt(t, breaker, target)
 }
 
 func TestBreakerResetClearsAllStateAndCounters(t *testing.T) {
@@ -196,9 +215,10 @@ func TestBreakerResetClearsAllStateAndCounters(t *testing.T) {
 	breaker := newTestBreaker(t, clock, func(options *router.BreakerOptions) {
 		options.StrikeThreshold = 1
 	})
-	breaker.Strike("pro:gpt-5.5", router.FailureRateLimit, time.Second)
-	breaker.Strike("enterprise:gpt-5.5", router.FailureServer, 0)
-	if breaker.StrikeCount() != 2 || len(breaker.Snapshot()) != 2 {
+	mustStrike(t, breaker, "pro:gpt-5.5", router.FailureRateLimit, time.Second)
+	mustStrike(t, breaker, "enterprise:gpt-5.5", router.FailureServer, 0)
+	stale := mustAttempt(t, breaker, "pro:gpt-other")
+	if breaker.StrikeCount() != 2 || len(breaker.Snapshot()) != 3 {
 		t.Fatal("test setup did not populate breaker state")
 	}
 
@@ -212,6 +232,9 @@ func TestBreakerResetClearsAllStateAndCounters(t *testing.T) {
 	if !breaker.CanAttempt("pro:gpt-5.5") {
 		t.Fatal("Reset target is not available")
 	}
+	if breaker.Success(stale) {
+		t.Fatal("pre-reset permit settled after Reset")
+	}
 }
 
 func TestBreakerRejectsInvalidConfigurationAndFailureKind(t *testing.T) {
@@ -222,8 +245,123 @@ func TestBreakerRejectsInvalidConfigurationAndFailureKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBreaker() error = %v", err)
 	}
-	breaker.Strike("pro:gpt-5.5", router.FailureKind("unknown"), 0)
-	if breaker.StrikeCount() != 0 || len(breaker.Snapshot()) != 0 {
+	permit := mustAttempt(t, breaker, "pro:gpt-5.5")
+	if breaker.Strike(permit, router.FailureKind("unknown"), 0) {
+		t.Fatal("unknown failure kind was accepted")
+	}
+	if !breaker.Release(permit) {
+		t.Fatal("invalid strike consumed the permit")
+	}
+	snapshot := breaker.Snapshot()["pro:gpt-5.5"]
+	if breaker.StrikeCount() != 0 || snapshot.State != router.CircuitClosed || snapshot.ConsecutiveStrikes != 0 {
 		t.Fatal("unknown failure kind mutated breaker state")
+	}
+}
+
+func TestBreakerPermitPreventsStaleSuccessFromSettlingNewHalfOpenProbe(t *testing.T) {
+	clock := newFakeClock()
+	breaker := newTestBreaker(t, clock, func(options *router.BreakerOptions) {
+		options.StrikeThreshold = 1
+	})
+	target := router.TargetID("pro:gpt-5.5")
+	requestA, ok := breaker.Attempt(target)
+	if !ok {
+		t.Fatal("closed request A was not admitted")
+	}
+	opener, ok := breaker.Attempt(target)
+	if !ok || !breaker.Strike(opener, router.FailureRateLimit, 10*time.Second) {
+		t.Fatal("opening request was not settled")
+	}
+	clock.Advance(10 * time.Second)
+	requestB, ok := breaker.Attempt(target)
+	if !ok {
+		t.Fatal("half-open request B was not admitted")
+	}
+
+	if breaker.Success(requestA) {
+		t.Fatal("stale request A success changed the newer generation")
+	}
+	snapshot := breaker.Snapshot()[target]
+	if snapshot.State != router.CircuitHalfOpen || snapshot.HalfOpenInFlight != 1 {
+		t.Fatalf("stale success consumed B reservation: %#v", snapshot)
+	}
+	if !breaker.Strike(requestB, router.FailureServer, 0) {
+		t.Fatal("request B failure was not settled")
+	}
+	if snapshot = breaker.Snapshot()[target]; snapshot.State != router.CircuitOpen || snapshot.OpenCount != 2 {
+		t.Fatalf("request B failure did not reopen circuit: %#v", snapshot)
+	}
+}
+
+func TestBreakerPermitSettlementIsIdempotentAndReservationSpecific(t *testing.T) {
+	clock := newFakeClock()
+	breaker := newTestBreaker(t, clock, func(options *router.BreakerOptions) {
+		options.StrikeThreshold = 1
+		options.HalfOpenProbes = 2
+		options.CloseSuccesses = 2
+	})
+	target := router.TargetID("pro:gpt-5.5")
+	opener, ok := breaker.Attempt(target)
+	if !ok || !breaker.Strike(opener, router.FailureServer, 0) {
+		t.Fatal("opening request was not settled")
+	}
+	clock.Advance(10 * time.Second)
+	first, firstOK := breaker.Attempt(target)
+	second, secondOK := breaker.Attempt(target)
+	if !firstOK || !secondOK {
+		t.Fatal("configured half-open reservations were not admitted")
+	}
+	other := newTestBreaker(t, clock, nil)
+	if other.Release(first) {
+		t.Fatal("permit was accepted by a different breaker")
+	}
+	if !breaker.Release(first) || breaker.Release(first) {
+		t.Fatal("release was not idempotent")
+	}
+	if got := breaker.Snapshot()[target].HalfOpenInFlight; got != 1 {
+		t.Fatalf("release consumed wrong reservations: %d", got)
+	}
+	if !breaker.Strike(second, router.FailureServer, 0) || breaker.Strike(second, router.FailureServer, 0) {
+		t.Fatal("strike was not idempotent")
+	}
+}
+
+func TestBreakerRejectsNonFiniteMathAndSaturatesAtMaxDuration(t *testing.T) {
+	invalid := []router.BreakerOptions{
+		{BackoffFactor: math.NaN()},
+		{BackoffFactor: math.Inf(1)},
+		{JitterFraction: math.NaN()},
+		{JitterFraction: math.Inf(1)},
+	}
+	for _, options := range invalid {
+		if _, err := router.NewBreaker(options); err == nil {
+			t.Fatalf("NewBreaker(%#v) accepted non-finite math", options)
+		}
+	}
+
+	clock := newFakeClock()
+	breaker := newTestBreaker(t, clock, func(options *router.BreakerOptions) {
+		options.StrikeThreshold = 1
+		options.OpenDuration = 10 * time.Second
+		options.MaxOpenDuration = time.Duration(math.MaxInt64)
+		options.BackoffFactor = math.MaxFloat64
+	})
+	target := router.TargetID("pro:gpt-5.5")
+	permit, ok := breaker.Attempt(target)
+	if !ok || !breaker.Strike(permit, router.FailureServer, 0) {
+		t.Fatal("first saturated strike was not settled")
+	}
+	snapshot := breaker.Snapshot()[target]
+	if snapshot.RetryAfter <= 0 || snapshot.OpenUntil.Before(clock.Now()) {
+		t.Fatalf("duration wrapped on first open: %#v", snapshot)
+	}
+	clock.Advance(10 * time.Second)
+	second := mustAttempt(t, breaker, target)
+	if !breaker.Strike(second, router.FailureServer, 0) {
+		t.Fatal("second saturated strike was not settled")
+	}
+	snapshot = breaker.Snapshot()[target]
+	if snapshot.RetryAfter != time.Duration(math.MaxInt64) {
+		t.Fatalf("saturated RetryAfter = %s, want MaxInt64 duration", snapshot.RetryAfter)
 	}
 }
