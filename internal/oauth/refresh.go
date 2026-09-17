@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"sync"
+	"time"
 
 	"codex-proxy-for-claude/internal/credentials"
 )
@@ -16,6 +18,14 @@ const (
 	ClientID        = "app_EMoamEEZ73f0CkXaXp7hrann"
 	DefaultEndpoint = "https://auth.openai.com/oauth/token"
 	maxResponseBody = 1 << 20
+
+	refreshDialTimeout           = 10 * time.Second
+	refreshKeepAlive             = 30 * time.Second
+	refreshTLSHandshakeTimeout   = 10 * time.Second
+	refreshResponseHeaderTimeout = 10 * time.Second
+	refreshExpectContinueTimeout = 1 * time.Second
+	refreshIdleConnTimeout       = 90 * time.Second
+	refreshRequestTimeout        = 30 * time.Second
 )
 
 var (
@@ -40,18 +50,69 @@ type refreshCall struct {
 }
 
 func New(manager *credentials.Manager, client *http.Client, endpoint string) *Refresher {
-	if client == nil {
-		client = http.DefaultClient
-	}
 	if endpoint == "" {
 		endpoint = DefaultEndpoint
 	}
 	return &Refresher{
 		credentials: manager,
-		client:      client,
+		client:      ownedHTTPClient(client),
 		endpoint:    endpoint,
 		inflight:    make(map[credentials.Subscription]*refreshCall),
 	}
+}
+
+func ownedHTTPClient(source *http.Client) *http.Client {
+	client := &http.Client{}
+	if source != nil {
+		*client = *source
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	if client.Timeout <= 0 || client.Timeout > refreshRequestTimeout {
+		client.Timeout = refreshRequestTimeout
+	}
+	switch transport := client.Transport.(type) {
+	case nil:
+		client.Transport = defaultRefreshTransport()
+	case *http.Transport:
+		clone := transport.Clone()
+		applyRefreshTransportBounds(clone)
+		client.Transport = clone
+	}
+	return client
+}
+
+func defaultRefreshTransport() *http.Transport {
+	dialer := &net.Dialer{Timeout: refreshDialTimeout, KeepAlive: refreshKeepAlive}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       refreshIdleConnTimeout,
+		TLSHandshakeTimeout:   refreshTLSHandshakeTimeout,
+		ResponseHeaderTimeout: refreshResponseHeaderTimeout,
+		ExpectContinueTimeout: refreshExpectContinueTimeout,
+	}
+}
+
+func applyRefreshTransportBounds(transport *http.Transport) {
+	if transport.DialContext == nil {
+		dialer := &net.Dialer{Timeout: refreshDialTimeout, KeepAlive: refreshKeepAlive}
+		transport.DialContext = dialer.DialContext
+	}
+	transport.TLSHandshakeTimeout = boundedDuration(transport.TLSHandshakeTimeout, refreshTLSHandshakeTimeout)
+	transport.ResponseHeaderTimeout = boundedDuration(transport.ResponseHeaderTimeout, refreshResponseHeaderTimeout)
+	transport.ExpectContinueTimeout = boundedDuration(transport.ExpectContinueTimeout, refreshExpectContinueTimeout)
+	transport.IdleConnTimeout = boundedDuration(transport.IdleConnTimeout, refreshIdleConnTimeout)
+}
+
+func boundedDuration(value, maximum time.Duration) time.Duration {
+	if value <= 0 || value > maximum {
+		return maximum
+	}
+	return value
 }
 
 func (r *Refresher) Refresh(ctx context.Context, subscription credentials.Subscription) (*credentials.Credential, error) {
@@ -140,7 +201,14 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 		return r.permanentFailure(ctx, subscription)
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1))
-	if err != nil || len(responseBody) > maxResponseBody {
+	if err != nil {
+		zero(responseBody)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrTransientRefresh
+	}
+	if len(responseBody) > maxResponseBody {
 		zero(responseBody)
 		return ErrTransientRefresh
 	}

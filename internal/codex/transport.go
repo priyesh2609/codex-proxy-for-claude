@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"strconv"
@@ -43,6 +44,13 @@ const (
 
 	maxErrorBodyBytes = 64 << 10
 	maxRetrySeconds   = int64(1<<63-1) / int64(time.Second)
+
+	upstreamDialTimeout           = 30 * time.Second
+	upstreamKeepAlive             = 30 * time.Second
+	upstreamTLSHandshakeTimeout   = 10 * time.Second
+	upstreamResponseHeaderTimeout = 30 * time.Second
+	upstreamExpectContinueTimeout = 1 * time.Second
+	upstreamIdleConnTimeout       = 90 * time.Second
 )
 
 type Frame struct {
@@ -148,18 +156,48 @@ func isolatedHTTPClient(source *http.Client) (*http.Client, error) {
 		client.Timeout = source.Timeout
 		transport = source.Transport
 		if standard, ok := transport.(*http.Transport); ok {
-			transport = standard.Clone()
+			clone := standard.Clone()
+			applyUpstreamTransportBounds(clone)
+			transport = clone
 		}
 	}
 	if transport == nil {
-		defaultTransport, ok := http.DefaultTransport.(*http.Transport)
-		if !ok {
-			return nil, errors.New("default HTTP transport is not cloneable")
-		}
-		transport = defaultTransport.Clone()
+		transport = defaultUpstreamTransport()
 	}
 	client.Transport = cookieStrippingTransport{next: transport}
 	return client, nil
+}
+
+func defaultUpstreamTransport() *http.Transport {
+	dialer := &net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: upstreamKeepAlive}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       upstreamIdleConnTimeout,
+		TLSHandshakeTimeout:   upstreamTLSHandshakeTimeout,
+		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
+		ExpectContinueTimeout: upstreamExpectContinueTimeout,
+	}
+}
+
+func applyUpstreamTransportBounds(transport *http.Transport) {
+	if transport.DialContext == nil {
+		dialer := &net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: upstreamKeepAlive}
+		transport.DialContext = dialer.DialContext
+	}
+	transport.TLSHandshakeTimeout = boundedUpstreamDuration(transport.TLSHandshakeTimeout, upstreamTLSHandshakeTimeout)
+	transport.ResponseHeaderTimeout = boundedUpstreamDuration(transport.ResponseHeaderTimeout, upstreamResponseHeaderTimeout)
+	transport.ExpectContinueTimeout = boundedUpstreamDuration(transport.ExpectContinueTimeout, upstreamExpectContinueTimeout)
+	transport.IdleConnTimeout = boundedUpstreamDuration(transport.IdleConnTimeout, upstreamIdleConnTimeout)
+}
+
+func boundedUpstreamDuration(value, maximum time.Duration) time.Duration {
+	if value <= 0 || value > maximum {
+		return maximum
+	}
+	return value
 }
 
 type cookieStrippingTransport struct{ next http.RoundTripper }

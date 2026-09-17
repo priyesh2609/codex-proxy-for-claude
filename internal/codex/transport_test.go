@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,6 +25,60 @@ import (
 )
 
 const completedFrame = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+
+func TestDefaultClientUsesExplicitBoundedStreamingTransport(t *testing.T) {
+	client, err := isolatedHTTPClient(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Timeout != 0 {
+		t.Fatalf("streaming client timeout = %s, want no whole-request deadline", client.Timeout)
+	}
+	isolated, ok := client.Transport.(cookieStrippingTransport)
+	if !ok {
+		t.Fatalf("client transport = %T", client.Transport)
+	}
+	transport, ok := isolated.next.(*http.Transport)
+	if !ok {
+		t.Fatalf("wrapped transport = %T, want *http.Transport", isolated.next)
+	}
+	if transport.DialContext == nil || transport.TLSHandshakeTimeout != 10*time.Second ||
+		transport.ResponseHeaderTimeout != 30*time.Second || transport.ExpectContinueTimeout != time.Second ||
+		transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("upstream transport bounds = TLS %s response-header %s expect %s idle %s dial-set=%t",
+			transport.TLSHandshakeTimeout, transport.ResponseHeaderTimeout,
+			transport.ExpectContinueTimeout, transport.IdleConnTimeout, transport.DialContext != nil)
+	}
+}
+
+func TestStreamingClientResponseHeaderTimeoutIsEffective(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
+	}))
+	t.Cleanup(func() {
+		close(release)
+		server.Close()
+	})
+	client, err := isolatedHTTPClient(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolated := client.Transport.(cookieStrippingTransport)
+	transport := isolated.next.(*http.Transport)
+	transport.ResponseHeaderTimeout = 25 * time.Millisecond
+	started := time.Now()
+	response, err := client.Get(server.URL)
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("server without response headers did not time out")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("response-header timeout took %s", elapsed)
+	}
+}
 
 func TestResponsesHeadersAreExactAndSubscriptionIsolated(t *testing.T) {
 	_, manager, secrets := testManager(t, credentials.Pro, credentials.Enterprise)

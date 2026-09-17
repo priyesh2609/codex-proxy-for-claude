@@ -9,8 +9,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +21,127 @@ import (
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/store"
 )
+
+func TestDefaultRefreshClientOwnsBoundedTransport(t *testing.T) {
+	refresher := New(nil, nil, "")
+	if refresher.client == http.DefaultClient {
+		t.Fatal("refresh client reused the process-global default client")
+	}
+	if refresher.client.Timeout != 30*time.Second {
+		t.Fatalf("refresh client timeout = %s, want 30s", refresher.client.Timeout)
+	}
+	request, err := http.NewRequest(http.MethodGet, "https://redirect.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := refresher.client.CheckRedirect(request, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("refresh redirect policy error = %v, want ErrUseLastResponse", err)
+	}
+	transport, ok := refresher.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("refresh transport = %T, want *http.Transport", refresher.client.Transport)
+	}
+	if transport.DialContext == nil || transport.TLSHandshakeTimeout != 10*time.Second ||
+		transport.ResponseHeaderTimeout != 10*time.Second || transport.ExpectContinueTimeout != time.Second ||
+		transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("refresh transport bounds = TLS %s response-header %s expect %s idle %s dial-set=%t",
+			transport.TLSHandshakeTimeout, transport.ResponseHeaderTimeout,
+			transport.ExpectContinueTimeout, transport.IdleConnTimeout, transport.DialContext != nil)
+	}
+}
+
+func TestRefreshCopiesProvidedClientAndOverridesOnlyOwnedRedirectPolicy(t *testing.T) {
+	sourceTransport := &http.Transport{ResponseHeaderTimeout: 4 * time.Second, MaxIdleConnsPerHost: 7}
+	allowRedirect := func(*http.Request, []*http.Request) error { return nil }
+	source := &http.Client{Transport: sourceTransport, Timeout: 5 * time.Second, CheckRedirect: allowRedirect}
+	refresher := New(nil, source, "")
+
+	if refresher.client == source {
+		t.Fatal("refresh retained the caller-owned client pointer")
+	}
+	if err := source.CheckRedirect(nil, nil); err != nil {
+		t.Fatalf("refresh mutated caller redirect policy: %v", err)
+	}
+	if refresher.client.Timeout != 5*time.Second {
+		t.Fatalf("refresh copied timeout = %s, want caller's shorter 5s timeout", refresher.client.Timeout)
+	}
+	owned, ok := refresher.client.Transport.(*http.Transport)
+	if !ok || owned == sourceTransport {
+		t.Fatalf("refresh transport = %#v, want independent standard transport clone", refresher.client.Transport)
+	}
+	sourceTransport.ResponseHeaderTimeout = 8 * time.Second
+	source.Timeout = 9 * time.Second
+	if owned.ResponseHeaderTimeout != 4*time.Second || refresher.client.Timeout != 5*time.Second {
+		t.Fatalf("caller mutation changed owned client: response-header=%s timeout=%s", owned.ResponseHeaderTimeout, refresher.client.Timeout)
+	}
+	if err := refresher.client.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("owned redirect policy error = %v, want ErrUseLastResponse", err)
+	}
+}
+
+func TestRefreshNeverReplaysCredentialPostAcrossRedirect(t *testing.T) {
+	manager, _, before := credentialManager(t, credentials.Pro)
+	defer before.Destroy()
+	var destinationCalls atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		destinationCalls.Add(1)
+		_, _ = io.Copy(io.Discard, request.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+	var sourceCalls atomic.Int32
+	sourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sourceCalls.Add(1)
+		w.Header().Set("Location", destination.URL+"/capture")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer sourceServer.Close()
+
+	caller := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	_, err := New(manager, caller, sourceServer.URL+"/token").Refresh(context.Background(), credentials.Pro)
+	if !errors.Is(err, ErrTransientRefresh) {
+		t.Fatalf("redirect refresh error = %v, want transient rejection", err)
+	}
+	if sourceCalls.Load() != 1 || destinationCalls.Load() != 0 {
+		t.Fatalf("refresh requests source=%d destination=%d, want 1/0", sourceCalls.Load(), destinationCalls.Load())
+	}
+	if strings.Contains(err.Error(), string(before.RefreshToken)) {
+		t.Fatal("redirect rejection disclosed the refresh token")
+	}
+	if caller.CheckRedirect == nil || caller.CheckRedirect(nil, nil) != nil {
+		t.Fatal("refresh changed the caller's redirect policy")
+	}
+}
+
+func TestRefreshResponseHeaderTimeoutIsTransientAndSecretFree(t *testing.T) {
+	manager, _, before := credentialManager(t, credentials.Pro)
+	defer before.Destroy()
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
+	}))
+	t.Cleanup(func() {
+		close(release)
+		server.Close()
+	})
+	refresher := New(manager, nil, server.URL+"/token")
+	transport := refresher.client.Transport.(*http.Transport)
+	transport.ResponseHeaderTimeout = 25 * time.Millisecond
+	started := time.Now()
+	credential, err := refresher.Refresh(context.Background(), credentials.Pro)
+	if credential != nil {
+		credential.Destroy()
+	}
+	if !errors.Is(err, ErrTransientRefresh) {
+		t.Fatalf("response-header timeout error = %v, want transient refresh", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("response-header timeout took %s", elapsed)
+	}
+	if strings.Contains(err.Error(), string(before.RefreshToken)) {
+		t.Fatal("response-header timeout disclosed the refresh token")
+	}
+}
 
 func TestRefreshPostsExactContractAndPersistsRotation(t *testing.T) {
 	manager, _, before := credentialManager(t, credentials.Pro)
@@ -239,6 +362,7 @@ func TestCanceledSingleflightLeaderDoesNotPoisonLiveWaiter(t *testing.T) {
 	})}
 	refresher := New(manager, client, "https://oauth.test/token")
 	leaderContext, cancelLeader := context.WithCancel(context.Background())
+	t.Cleanup(cancelLeader)
 	leaderDone := make(chan error, 1)
 	go func() {
 		credential, err := refresher.Refresh(leaderContext, credentials.Pro)
@@ -268,6 +392,58 @@ func TestCanceledSingleflightLeaderDoesNotPoisonLiveWaiter(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("OAuth calls = %d, want canceled leader plus one waiter retry", calls.Load())
+	}
+}
+
+func TestCanceledRefreshBodyLeaderDoesNotPoisonLiveWaiter(t *testing.T) {
+	manager, _, initial := credentialManager(t, credentials.Pro)
+	initial.Destroy()
+	var calls atomic.Int32
+	firstBodyReady := make(chan *contextErrorBody, 1)
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			firstBody := &contextErrorBody{ctx: request.Context(), started: make(chan struct{})}
+			firstBodyReady <- firstBody
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: firstBody}, nil
+		}
+		return successResponse(t), nil
+	})}
+	refresher := New(manager, client, "https://oauth.test/token")
+	leaderContext, cancelLeader := context.WithCancel(context.Background())
+	t.Cleanup(cancelLeader)
+	leaderDone := make(chan error, 1)
+	go func() {
+		credential, err := refresher.Refresh(leaderContext, credentials.Pro)
+		if credential != nil {
+			credential.Destroy()
+		}
+		leaderDone <- err
+	}()
+	firstBody := <-firstBodyReady
+	<-firstBody.started
+
+	waiterContext := &observedContext{Context: context.Background(), doneObserved: make(chan struct{})}
+	waiterDone := make(chan error, 1)
+	go func() {
+		credential, err := refresher.Refresh(waiterContext, credentials.Pro)
+		if credential != nil {
+			credential.Destroy()
+		}
+		waiterDone <- err
+	}()
+	<-waiterContext.doneObserved
+	cancelLeader()
+	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("body-reading leader error = %v, want context cancellation", err)
+	}
+	if err := <-waiterDone; err != nil {
+		t.Fatalf("live waiter inherited canceled body read: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("OAuth calls = %d, want canceled body read plus one waiter retry", calls.Load())
+	}
+	if !firstBody.closed.Load() {
+		t.Fatal("canceled refresh response body was not closed")
 	}
 }
 
@@ -316,12 +492,13 @@ func TestRefreshAcceptsStandardResponseMetadataAndCollapsesConcurrentFailure(t *
 		t.Fatalf("concurrent failed refresh calls = %d, want 1", calls.Load())
 	}
 
-	client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+	metadataClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return jsonResponse(http.StatusOK, map[string]any{
 			"access_token": token(t), "refresh_token": token(t), "id_token": token(t),
 			"token_type": "Bearer", "expires_in": 3600,
 		}), nil
-	})
+	})}
+	refresher = New(manager, metadataClient, "https://oauth.test/token")
 	credential, err := refresher.Refresh(context.Background(), credentials.Pro)
 	if err != nil {
 		t.Fatalf("standard OAuth response metadata was rejected: %v", err)
@@ -714,6 +891,24 @@ func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, 
 type trackingBody struct {
 	io.Reader
 	closed atomic.Bool
+}
+
+type contextErrorBody struct {
+	ctx     context.Context
+	started chan struct{}
+	once    sync.Once
+	closed  atomic.Bool
+}
+
+func (body *contextErrorBody) Read([]byte) (int, error) {
+	body.once.Do(func() { close(body.started) })
+	<-body.ctx.Done()
+	return 0, body.ctx.Err()
+}
+
+func (body *contextErrorBody) Close() error {
+	body.closed.Store(true)
+	return nil
 }
 
 type guardedBody struct {
