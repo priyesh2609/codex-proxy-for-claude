@@ -546,6 +546,24 @@ func TestStreamReturnsOnTerminalWithoutWaitingForTransportEOF(t *testing.T) {
 	}
 }
 
+func TestStreamAcceptsLargeTerminalFrameThatEchoesToolSchemas(t *testing.T) {
+	// Responses terminal events can repeat the request's tool definitions. A
+	// compaction request with hundreds of tools can therefore produce a single
+	// valid SSE data line larger than 2 MiB even when the generated text is
+	// small.
+	const echoedSchemaBytes = 3 << 20
+	payload := `{"type":"response.completed","response":{"output":[],"tools":[{"type":"function","description":"` +
+		strings.Repeat("x", echoedSchemaBytes) + `"}]}}`
+	stream := testStream(t, "event: response.completed\ndata: "+payload+"\n\n", nil)
+	frame, err := stream.Next()
+	if err != nil {
+		t.Fatalf("large valid terminal frame was rejected: %v", err)
+	}
+	if frame.Event != "response.completed" {
+		t.Fatalf("terminal event = %q", frame.Event)
+	}
+}
+
 func TestStreamClosesBodyOnTerminalAndMalformedFrame(t *testing.T) {
 	terminalBody := &trackingReadCloser{Reader: strings.NewReader(completedFrame)}
 	terminalStream := testStreamReader(t, terminalBody, nil)
@@ -580,26 +598,32 @@ func TestStreamAcceptsTerminalFrameWithoutTrailingBlankLineAndPassesUnknownEvent
 }
 
 func TestStreamRejectsMalformedAndOversizedInput(t *testing.T) {
-	tests := map[string]string{
-		"corrupt JSON":   "data: not-json\n\n",
-		"field":          "data broken\n\n",
-		"event mismatch": "event: response.created\ndata: {\"type\":\"response.completed\"}\n\n",
-		"duplicate item": "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"same\"}}\n\n" +
-			"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"same\"}}\n\n",
-		"duplicate terminal output": "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"same\"},{\"id\":\"same\"}]}}\n\n",
-		"overlong line":             "data: " + strings.Repeat("x", MaxLineBytes+1) + "\n\n",
-		"overlong frame":            strings.Repeat("data: x\n", MaxFrameBytes/8+2) + "\n",
-		"overlong total":            strings.Repeat(": x\n\n", MaxBodyBytes/5+2),
+	tests := map[string]struct {
+		input string
+		code  string
+	}{
+		"corrupt JSON":   {input: "data: not-json\n\n"},
+		"field":          {input: "data broken\n\n"},
+		"event mismatch": {input: "event: response.created\ndata: {\"type\":\"response.completed\"}\n\n"},
+		"duplicate item": {input: "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"same\"}}\n\n" +
+			"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"same\"}}\n\n"},
+		"duplicate terminal output": {input: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"same\"},{\"id\":\"same\"}]}}\n\n"},
+		"overlong line":             {input: "data: " + strings.Repeat("x", MaxLineBytes+1) + "\n\n", code: "sse_line_too_large"},
+		"overlong frame":            {input: strings.Repeat("data: x\n", MaxFrameBytes/8+2) + "\n", code: "sse_frame_too_large"},
+		"overlong total":            {input: strings.Repeat(": x\n\n", MaxBodyBytes/5+2), code: "sse_body_too_large"},
 	}
-	for name, input := range tests {
+	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			stream := testStream(t, input, nil)
+			stream := testStream(t, test.input, nil)
 			for {
 				_, err := stream.Next()
 				if err != nil {
 					var provider *ProviderError
 					if !errors.As(err, &provider) || provider.Kind != ErrorMalformedStream {
 						t.Fatalf("error = %v, want malformed stream", err)
+					}
+					if provider.Code != test.code {
+						t.Fatalf("code = %q, want %q", provider.Code, test.code)
 					}
 					return
 				}

@@ -610,6 +610,7 @@ tail -n 20 "$DATA_DIR/diagnostics/errors.jsonl"
 | Anthropic 499 | The client disconnected and the upstream request was canceled. This does not strike a breaker or create usage. |
 | Anthropic 400 with a request ID | Find that exact ID in `$DATA_DIR/diagnostics/errors.jsonl`; compare `provider.param` with `request_shape.missing_required`. Share the one sanitized line, not the Claude transcript or auth files. |
 | Existing conversation fails only during `/compact` | Confirm the server includes the historical-tool compaction fix and restart it. Compaction can replay tool calls from plugins, MCP servers, or team mode that are no longer in the current tool registry. |
+| `Server error mid-response` near the end of `/compact` | Restart onto a build containing the large terminal-frame fix. Responses can echo hundreds of current tool schemas in the final `response.completed` SSE event; the proxy permits that bounded terminal frame while retaining a separate aggregate stream cap. |
 | Repeated cache misses | Keep the same Claude session, alias, effort, tools, and model-visible prefix. A hit is not guaranteed by ChatGPT. |
 | Thinking has no signature | `signature.key` was unavailable/invalid. Restore secure key handling; continuity is intentionally disabled rather than guessed. |
 | A stale `-long` or directly suffixed `[1m]` alias appears | Remove Claude's gateway-model cache file and restart Claude Code; both are now compatibility-only and advertised context variants use `-extended[1m]`. |

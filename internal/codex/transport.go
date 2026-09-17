@@ -32,9 +32,14 @@ const (
 	UserAgent    = "codex_cli_rs/0.152.1"
 	Version      = "0.152.1"
 
-	MaxLineBytes  = 1 << 20
-	MaxFrameBytes = 2 << 20
-	MaxBodyBytes  = 16 << 20
+	// A Responses response.completed event can echo the request's instructions
+	// and tool definitions in one SSE data line. Claude Code compaction requests
+	// can carry hundreds of tool schemas, so the per-line and per-frame bounds
+	// must exceed the proxy's 10 MiB default inbound-request bound while still
+	// leaving a separate aggregate cap for deltas plus the terminal response.
+	MaxLineBytes  = 16 << 20
+	MaxFrameBytes = 16 << 20
+	MaxBodyBytes  = 32 << 20
 
 	ErrorAuth              = "auth"
 	ErrorRateLimit         = "rate_limit"
@@ -799,8 +804,14 @@ func (s *Stream) readLine() ([]byte, bool, error) {
 		line = append(line, part...)
 		s.totalBytes += len(part)
 		s.frameBytes += len(part)
-		if s.totalBytes > MaxBodyBytes || len(line) > MaxLineBytes || s.frameBytes > MaxFrameBytes {
-			return nil, false, &ProviderError{Kind: ErrorMalformedStream}
+		if s.totalBytes > MaxBodyBytes {
+			return nil, false, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_body_too_large"}
+		}
+		if len(line) > MaxLineBytes {
+			return nil, false, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_line_too_large"}
+		}
+		if s.frameBytes > MaxFrameBytes {
+			return nil, false, &ProviderError{Kind: ErrorMalformedStream, Code: "sse_frame_too_large"}
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue

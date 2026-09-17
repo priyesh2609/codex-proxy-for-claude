@@ -194,6 +194,13 @@ input while exposing only the request's present tool definitions as callable.
 This supports resumed conversations whose plugin, MCP, or team-tool set has
 changed without silently making a retired tool callable again.
 
+Large Claude Code sessions can also submit hundreds of current tool schemas.
+The Responses API may repeat those definitions in its terminal SSE event, so
+the upstream parser allows a bounded 16 MiB line/frame and a separate 32 MiB
+aggregate response. A bound violation is recorded with a safe diagnostic code
+(`sse_line_too_large`, `sse_frame_too_large`, or `sse_body_too_large`) without
+capturing the response contents.
+
 Read the plaintext-once proxy key into a non-exported shell variable without
 echoing it or placing it in shell history:
 
