@@ -127,19 +127,20 @@ const (
 )
 
 type Event struct {
-	Kind       EventKind
-	MessageID  string
-	Model      string
-	Index      int
-	BlockType  string
-	Text       string
-	Signature  string
-	ToolUseID  string
-	ToolName   string
-	JSONDelta  string
-	StopReason string
-	Usage      Usage
-	RawUsage   ProviderUsage
+	Kind         EventKind
+	MessageID    string
+	Model        string
+	Index        int
+	BlockType    string
+	Text         string
+	Signature    string
+	ToolUseID    string
+	ToolName     string
+	JSONDelta    string
+	StopReason   string
+	Usage        Usage
+	RawUsage     ProviderUsage
+	UsagePresent bool
 }
 
 type Diagnostics struct {

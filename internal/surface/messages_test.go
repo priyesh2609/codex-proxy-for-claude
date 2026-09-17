@@ -71,6 +71,45 @@ func TestMessagesNonStreamTranslatesModelAndPersistsRawUsage(t *testing.T) {
 	}
 }
 
+func TestMessagesMeterOnlyWhenTerminalIncludesProviderUsage(t *testing.T) {
+	tests := []struct {
+		name          string
+		stream        bool
+		usageField    string
+		wantUsageRows int
+	}{
+		{name: "buffered omitted", stream: false, usageField: "", wantUsageRows: 0},
+		{name: "streamed null", stream: true, usageField: `,"usage":null`, wantUsageRows: 0},
+		{name: "explicit zero usage", stream: false, usageField: `,"usage":{"input_tokens":0,"output_tokens":0}`, wantUsageRows: 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			frames := []codex.Frame{
+				{Event: "response.output_item.done", Data: []byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"item_1","type":"message","content":[{"type":"output_text","text":"ok"}]}}`)},
+				{Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"status":"completed","output":[]` + test.usageField + `}}`)},
+			}
+			clients := map[credentials.Subscription]surface.StreamResponses{
+				credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+					return &sliceStream{frames: frames}, nil
+				},
+			}
+			h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+			body := fmt.Sprintf(`{"model":"gpt","stream":%t,"messages":[{"role":"user","content":"hi"}]}`, test.stream)
+			response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(body))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			var usageRows int
+			if err := h.db.QueryRow(`SELECT count(*) FROM usage_records`).Scan(&usageRows); err != nil {
+				t.Fatal(err)
+			}
+			if usageRows != test.wantUsageRows {
+				t.Fatalf("usage rows=%d want=%d", usageRows, test.wantUsageRows)
+			}
+		})
+	}
+}
+
 func TestSessionHeaderRejectsMalformedValuesBeforeStatefulUse(t *testing.T) {
 	for _, path := range []string{
 		"/anthropic/v1/messages",

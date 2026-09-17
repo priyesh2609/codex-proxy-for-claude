@@ -226,6 +226,36 @@ func TestEventTranslatorFinishRejectsMissingTerminal(t *testing.T) {
 	}
 }
 
+func TestTerminalUsagePresenceDistinguishesMissingFromExplicitZero(t *testing.T) {
+	tests := []struct {
+		name        string
+		usage       string
+		wantPresent bool
+	}{
+		{name: "omitted", usage: "", wantPresent: false},
+		{name: "null", usage: `,"usage":null`, wantPresent: false},
+		{name: "explicit zero", usage: `,"usage":{"input_tokens":0,"output_tokens":0}`, wantPresent: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+			events, err := translator.Consume(frame("response.completed", `"response":{"status":"completed","output":[]`+test.usage+`}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var delta *canonical.Event
+			for index := range events {
+				if events[index].Kind == canonical.EventMessageDelta {
+					delta = &events[index]
+				}
+			}
+			if delta == nil || delta.UsagePresent != test.wantPresent {
+				t.Fatalf("message delta=%#v want usage present=%t", delta, test.wantPresent)
+			}
+		})
+	}
+}
+
 func TestEventTranslatorNoDuplicateWhenDeltasAndDoneAgree(t *testing.T) {
 	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
 	frames := []codex.Frame{

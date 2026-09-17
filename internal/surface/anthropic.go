@@ -336,17 +336,19 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		h.deps.Router.Success(resolution.Permit)
 		state.status, state.origin, state.errorType = http.StatusOK, meter.OriginProvider, ""
 		state.cacheRead, state.cacheWrite = result.raw.CacheReadTokens, result.raw.CacheWriteTokens
-		h.deps.ProviderTotals.Remember(pipeline, result.raw.InputTokens)
-		recordContext, cancelRecord := detachedContext(r.Context())
-		if h.deps.Recorder.RecordUsage(recordContext, meter.UsageRow{
-			RequestID: requestID(r), User: key.User, Device: key.Device, Application: key.Application,
-			Surface: meter.SurfaceAnthropic, Subscription: resolution.Subscription,
-			RequestedModel: requestedModel, ActualModel: resolution.Model, ProviderUsage: result.raw,
-			TTFTMillis: result.ttft, Status: http.StatusOK,
-		}) {
-			state.usageRecorded = true
+		if result.usagePresent {
+			h.deps.ProviderTotals.Remember(pipeline, result.raw.InputTokens)
+			recordContext, cancelRecord := detachedContext(r.Context())
+			if h.deps.Recorder.RecordUsage(recordContext, meter.UsageRow{
+				RequestID: requestID(r), User: key.User, Device: key.Device, Application: key.Application,
+				Surface: meter.SurfaceAnthropic, Subscription: resolution.Subscription,
+				RequestedModel: requestedModel, ActualModel: resolution.Model, ProviderUsage: result.raw,
+				TTFTMillis: result.ttft, Status: http.StatusOK,
+			}) {
+				state.usageRecorded = true
+			}
+			cancelRecord()
 		}
-		cancelRecord()
 		return
 	}
 	state.status, state.errorType = http.StatusBadGateway, "api_error"
@@ -355,12 +357,13 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 }
 
 type consumeResult struct {
-	raw         canonical.ProviderUsage
-	ttft        *int64
-	err         error
-	committed   bool
-	downstream  bool
-	diagnostics []string
+	raw          canonical.ProviderUsage
+	usagePresent bool
+	ttft         *int64
+	err          error
+	committed    bool
+	downstream   bool
+	diagnostics  []string
 }
 
 func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streaming bool, stream FrameStream, pipeline canonical.PipelineContext, requestedModel string, names translate.ToolNameMap, started time.Time, subscription credentials.Subscription, upstreamAttempts *atomic.Int64) consumeResult {
@@ -395,6 +398,7 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			}
 			if event.Kind == canonical.EventMessageDelta {
 				result.raw = event.RawUsage
+				result.usagePresent = event.UsagePresent
 			}
 			events = append(events, event)
 			if streaming {

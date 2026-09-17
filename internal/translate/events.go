@@ -797,6 +797,7 @@ func (translator *EventTranslator) completeResponse(data []byte, incomplete, req
 	if err != nil {
 		return nil, streamError("usage")
 	}
+	usagePresent := providerUsagePresent(response.Usage)
 	mapped := MapUsage(raw, ScaleOptions{
 		RequestedModel: translator.model,
 		Eligible:       translator.context.OneMillionEligible,
@@ -811,11 +812,16 @@ func (translator *EventTranslator) completeResponse(data []byte, incomplete, req
 	}
 	events = append(events, translator.ensureMessageStart()...)
 	events = append(events,
-		canonical.Event{Kind: canonical.EventMessageDelta, StopReason: stop, Usage: mapped.Client, RawUsage: mapped.Raw},
+		canonical.Event{Kind: canonical.EventMessageDelta, StopReason: stop, Usage: mapped.Client, RawUsage: mapped.Raw, UsagePresent: usagePresent},
 		canonical.Event{Kind: canonical.EventMessageStop},
 	)
 	translator.terminal = true
 	return events, nil
+}
+
+func providerUsagePresent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func equalJSON(left, right json.RawMessage) bool {
