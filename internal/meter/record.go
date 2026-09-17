@@ -1,0 +1,394 @@
+package meter
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"math"
+	"strings"
+	"time"
+
+	"codex-proxy-for-claude/internal/canonical"
+	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/store"
+)
+
+const (
+	WarningUsageRecord = "meter: usage record write failed"
+	WarningRequestLog  = "meter: request log write failed"
+)
+
+var (
+	ErrUsageSummaryUnavailable = errors.New("usage summary unavailable")
+	ErrUsageSummaryOverflow    = errors.New("usage summary overflow")
+	ErrInvalidRetention        = errors.New("retention durations must be non-negative")
+	ErrPruneUnavailable        = errors.New("meter retention prune unavailable")
+)
+
+type Surface string
+
+const SurfaceAnthropic Surface = "anthropic"
+
+type LogOrigin string
+
+const (
+	OriginClient   LogOrigin = "client"
+	OriginGateway  LogOrigin = "gateway"
+	OriginProvider LogOrigin = "provider"
+)
+
+// UsageRow contains only the normalized identity fields and raw provider usage
+// that are permitted in usage_records.
+type UsageRow struct {
+	RequestID      string
+	User           string
+	Device         string
+	Application    string
+	Surface        Surface
+	Subscription   credentials.Subscription
+	RequestedModel string
+	ActualModel    string
+	ProviderUsage  canonical.ProviderUsage
+	TTFTMillis     *int64
+	Status         int
+}
+
+// RequestLogRow deliberately has no generic metadata, headers, bodies, bearer
+// values, credentials, or encrypted reasoning fields.
+type RequestLogRow struct {
+	RequestID        string
+	User             string
+	Device           string
+	Application      string
+	Surface          Surface
+	Subscription     credentials.Subscription
+	SessionID        *string
+	PromptCacheKey   *string
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	AffinityTarget   *string
+	Origin           LogOrigin
+	Status           int
+	ErrorType        *string
+	IncomingEndpoint string
+	UpstreamEndpoint *string
+}
+
+type RecorderOptions struct {
+	Now  func() time.Time
+	Warn func(string)
+}
+
+// Recorder binds awaited meter operations to exactly one Store.
+type Recorder struct {
+	database *store.Store
+	now      func() time.Time
+	warn     func(string)
+}
+
+func NewRecorder(database *store.Store, options RecorderOptions) *Recorder {
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Recorder{database: database, now: now, warn: options.Warn}
+}
+
+// RecordUsage completes its INSERT before returning. Duplicate request IDs are
+// successful no-ops so retries are idempotent. Failures are reduced to a
+// static warning and never expose row values or database error text.
+func (r *Recorder) RecordUsage(ctx context.Context, row UsageRow) bool {
+	if r == nil || r.database == nil || !validUsageRow(row) {
+		return r.recordFailure(WarningUsageRecord)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := r.database.ExecContext(ctx, `
+INSERT INTO usage_records(
+    request_id, ts, user, device, application, surface, subscription,
+    requested_model, actual_model, input_tokens, output_tokens,
+    cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, status
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(request_id) DO NOTHING`,
+		row.RequestID, r.now().UTC().Format(time.RFC3339Nano), row.User, row.Device,
+		row.Application, row.Surface, row.Subscription, row.RequestedModel, row.ActualModel,
+		row.ProviderUsage.InputTokens, row.ProviderUsage.OutputTokens,
+		row.ProviderUsage.CacheReadTokens, row.ProviderUsage.CacheWriteTokens,
+		row.ProviderUsage.ReasoningTokens, nullableInt64(row.TTFTMillis), row.Status,
+	)
+	if err != nil {
+		return r.recordFailure(WarningUsageRecord)
+	}
+	return true
+}
+
+// RecordRequestLog completes its INSERT before returning and is idempotent by
+// request ID. Its input type cannot carry raw request/response or secret data.
+func (r *Recorder) RecordRequestLog(ctx context.Context, row RequestLogRow) bool {
+	if r == nil || r.database == nil || !validRequestLogRow(row) {
+		return r.recordFailure(WarningRequestLog)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := r.database.ExecContext(ctx, `
+INSERT INTO request_log(
+    request_id, ts, user, device, application, surface, subscription,
+    session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
+    affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(request_id) DO NOTHING`,
+		row.RequestID, r.now().UTC().Format(time.RFC3339Nano), row.User, row.Device,
+		row.Application, row.Surface, row.Subscription, nullableString(row.SessionID),
+		nullableString(row.PromptCacheKey), row.CacheReadTokens, row.CacheWriteTokens,
+		nullableString(row.AffinityTarget), row.Origin, row.Status, nullableString(row.ErrorType),
+		row.IncomingEndpoint, nullableString(row.UpstreamEndpoint),
+	)
+	if err != nil {
+		return r.recordFailure(WarningRequestLog)
+	}
+	return true
+}
+
+func (r *Recorder) recordFailure(message string) bool {
+	if r == nil || r.warn == nil {
+		return false
+	}
+	func() {
+		defer func() { _ = recover() }()
+		r.warn(message)
+	}()
+	return false
+}
+
+func validUsageRow(row UsageRow) bool {
+	usage := row.ProviderUsage
+	return requiredStrings(row.RequestID, row.User, row.Device, row.Application, row.RequestedModel, row.ActualModel) &&
+		row.Surface == SurfaceAnthropic && validSubscription(row.Subscription) && validStatus(row.Status) &&
+		usage.InputTokens >= 0 && usage.OutputTokens >= 0 && usage.CacheReadTokens >= 0 &&
+		usage.CacheWriteTokens >= 0 && usage.ReasoningTokens >= 0 &&
+		(row.TTFTMillis == nil || *row.TTFTMillis >= 0)
+}
+
+func validRequestLogRow(row RequestLogRow) bool {
+	return requiredStrings(row.RequestID, row.User, row.Device, row.Application, row.IncomingEndpoint) &&
+		row.Surface == SurfaceAnthropic && validSubscription(row.Subscription) && validOrigin(row.Origin) &&
+		validStatus(row.Status) && row.CacheReadTokens >= 0 && row.CacheWriteTokens >= 0
+}
+
+func validSubscription(subscription credentials.Subscription) bool {
+	return subscription == credentials.Pro || subscription == credentials.Enterprise
+}
+
+func validOrigin(origin LogOrigin) bool {
+	return origin == OriginClient || origin == OriginGateway || origin == OriginProvider
+}
+
+func validStatus(status int) bool {
+	return status >= 100 && status <= 599
+}
+
+func requiredStrings(values ...string) bool {
+	for _, value := range values {
+		if strings.TrimSpace(value) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func nullableString(value *string) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+func nullableInt64(value *int64) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+type UsageSummary struct {
+	Subscription     credentials.Subscription
+	ActualModel      string
+	Requests         int64
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	ReasoningTokens  int64
+	CacheHitRatio    float64
+}
+
+// UsageSummary groups by subscription and actual model. Pro groups sort before
+// Enterprise groups, and models sort lexically within each subscription.
+func (r *Recorder) UsageSummary(ctx context.Context) ([]UsageSummary, error) {
+	if r == nil || r.database == nil {
+		return nil, ErrUsageSummaryUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := r.database.QueryContext(ctx, `
+SELECT subscription, actual_model, input_tokens, output_tokens,
+       cache_read_tokens, cache_write_tokens, reasoning_tokens
+FROM usage_records
+ORDER BY CASE subscription WHEN 'pro' THEN 0 WHEN 'enterprise' THEN 1 ELSE 2 END,
+         subscription, actual_model, ts, request_id`)
+	if err != nil {
+		return nil, ErrUsageSummaryUnavailable
+	}
+	defer rows.Close()
+
+	summaries := make([]UsageSummary, 0)
+	for rows.Next() {
+		var subscriptionString, actualModel string
+		var input, output, cacheRead, cacheWrite, reasoning int64
+		if err := rows.Scan(&subscriptionString, &actualModel, &input, &output, &cacheRead, &cacheWrite, &reasoning); err != nil {
+			return nil, ErrUsageSummaryUnavailable
+		}
+		subscription := credentials.Subscription(subscriptionString)
+		if !validSubscription(subscription) || strings.TrimSpace(actualModel) == "" ||
+			input < 0 || output < 0 || cacheRead < 0 || cacheWrite < 0 || reasoning < 0 {
+			return nil, ErrUsageSummaryUnavailable
+		}
+		if len(summaries) == 0 || summaries[len(summaries)-1].Subscription != subscription || summaries[len(summaries)-1].ActualModel != actualModel {
+			summaries = append(summaries, UsageSummary{Subscription: subscription, ActualModel: actualModel})
+		}
+		summary := &summaries[len(summaries)-1]
+		if !addNonnegative(&summary.Requests, 1) ||
+			!addNonnegative(&summary.InputTokens, input) ||
+			!addNonnegative(&summary.OutputTokens, output) ||
+			!addNonnegative(&summary.CacheReadTokens, cacheRead) ||
+			!addNonnegative(&summary.CacheWriteTokens, cacheWrite) ||
+			!addNonnegative(&summary.ReasoningTokens, reasoning) {
+			return nil, ErrUsageSummaryOverflow
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, ErrUsageSummaryUnavailable
+	}
+	for index := range summaries {
+		if summaries[index].InputTokens != 0 {
+			summaries[index].CacheHitRatio = float64(summaries[index].CacheReadTokens) / float64(summaries[index].InputTokens)
+		}
+	}
+	return summaries, nil
+}
+
+func addNonnegative(total *int64, value int64) bool {
+	if value < 0 || *total > math.MaxInt64-value {
+		return false
+	}
+	*total += value
+	return true
+}
+
+type Retention struct {
+	Usage      time.Duration
+	RequestLog time.Duration
+}
+
+type PruneResult struct {
+	UsageRecords int64
+	RequestLogs  int64
+}
+
+// Prune deletes expired rows only from usage_records and request_log. A zero
+// duration disables pruning for that table.
+func (r *Recorder) Prune(ctx context.Context, retention Retention) (PruneResult, error) {
+	if retention.Usage < 0 || retention.RequestLog < 0 {
+		return PruneResult{}, ErrInvalidRetention
+	}
+	if retention.Usage == 0 && retention.RequestLog == 0 {
+		return PruneResult{}, nil
+	}
+	if r == nil || r.database == nil {
+		return PruneResult{}, ErrPruneUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := r.database.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return PruneResult{}, ErrPruneUnavailable
+	}
+	defer tx.Rollback()
+	result := PruneResult{}
+	now := r.now().UTC()
+	if retention.Usage > 0 {
+		result.UsageRecords, err = pruneBefore(ctx, tx, "usage_records", now.Add(-retention.Usage))
+		if err != nil {
+			return PruneResult{}, ErrPruneUnavailable
+		}
+	}
+	if retention.RequestLog > 0 {
+		result.RequestLogs, err = pruneBefore(ctx, tx, "request_log", now.Add(-retention.RequestLog))
+		if err != nil {
+			return PruneResult{}, ErrPruneUnavailable
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return PruneResult{}, ErrPruneUnavailable
+	}
+	return result, nil
+}
+
+func pruneBefore(ctx context.Context, tx *sql.Tx, table string, cutoff time.Time) (int64, error) {
+	var selectQuery, deleteQuery string
+	switch table {
+	case "usage_records":
+		selectQuery = "SELECT request_id, ts FROM usage_records"
+		deleteQuery = "DELETE FROM usage_records WHERE request_id = ?"
+	case "request_log":
+		selectQuery = "SELECT request_id, ts FROM request_log"
+		deleteQuery = "DELETE FROM request_log WHERE request_id = ?"
+	default:
+		return 0, errors.New("unsupported retention table")
+	}
+	rows, err := tx.QueryContext(ctx, selectQuery)
+	if err != nil {
+		return 0, err
+	}
+	var expired []string
+	for rows.Next() {
+		var requestID, timestampText string
+		if err := rows.Scan(&requestID, &timestampText); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		timestamp, err := time.Parse(time.RFC3339Nano, timestampText)
+		if err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if timestamp.Before(cutoff) {
+			expired = append(expired, requestID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+
+	var deleted int64
+	for _, requestID := range expired {
+		result, err := tx.ExecContext(ctx, deleteQuery, requestID)
+		if err != nil {
+			return 0, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count < 0 || deleted > math.MaxInt64-count {
+			return 0, errors.New("invalid retention delete count")
+		}
+		deleted += count
+	}
+	return deleted, nil
+}
