@@ -17,18 +17,25 @@ import (
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
+	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/oauth"
 	"codex-proxy-for-claude/internal/store"
 )
 
-const binaryName = "codex-proxy"
+const (
+	binaryName = "codex-proxy"
+	// Retention runs once at startup, then daily from the end of each bounded
+	// pass so a slow prune cannot create a catch-up loop.
+	defaultRetentionInterval = 24 * time.Hour
+	defaultRetentionTimeout  = 30 * time.Second
+	retentionWarning         = "meter retention prune failed"
+)
 
 var futureCommands = map[string]bool{
 	"login":         true,
 	"reauth":        true,
 	"logout":        true,
 	"subscriptions": true,
-	"usage":         true,
 }
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -42,11 +49,18 @@ type Options struct {
 	OAuthEndpoint   string
 	Listener        net.Listener
 	UpstreamClients map[credentials.Subscription]*http.Client
+	Store           *store.Store
+
+	// RetentionInterval and RetentionTimeout are test/operator hooks. Zero
+	// values select the bounded production defaults.
+	RetentionInterval time.Duration
+	RetentionTimeout  time.Duration
+	RetentionPrune    func(context.Context, meter.Retention) (meter.PruneResult, error)
 }
 
 func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
 	if len(args) == 0 {
-		fmt.Fprintf(stderr, "usage: %s <serve|version|auth|keys>\n", binaryName)
+		fmt.Fprintf(stderr, "usage: %s <serve|version|auth|keys|usage>\n", binaryName)
 		return 2
 	}
 	switch args[0] {
@@ -63,6 +77,8 @@ func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer
 		return runAuth(ctx, args[1:], stdout, stderr, options)
 	case "keys":
 		return runKeys(ctx, args[1:], stdout, stderr, options)
+	case "usage":
+		return runUsage(ctx, args[1:], stdout, stderr, options)
 	default:
 		if futureCommands[args[0]] {
 			fmt.Fprintf(stderr, "%s: not implemented\n", args[0])
@@ -91,11 +107,32 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	database, err := store.Open(dataDir)
+	usageRetention, err := config.ParseDuration(cfg.Settings.UsageRetention)
+	if err != nil {
+		return fmt.Errorf("usage retention: %w", err)
+	}
+	logRetention, err := config.ParseDuration(cfg.Settings.LogRetention)
+	if err != nil {
+		return fmt.Errorf("log retention: %w", err)
+	}
+	retention := meter.Retention{Usage: usageRetention, RequestLog: logRetention}
+	database, err := openStore(options)
 	if err != nil {
 		return err
 	}
-	defer database.Close()
+	defer closeStore(database, options)
+	warn := func(message string) {
+		fmt.Fprintf(stderr, "%s: warning: %s\n", binaryName, message)
+	}
+	prune := options.RetentionPrune
+	if prune == nil {
+		prune = meter.NewRecorder(database, meter.RecorderOptions{}).Prune
+	}
+	retentionTimeout := positiveOrDefault(options.RetentionTimeout, defaultRetentionTimeout)
+	pruneRetention(ctx, retentionTimeout, retention, prune, warn)
+	if ctx.Err() != nil {
+		return nil
+	}
 	credentialStore, err := credentials.Open(ctx, database, dataDir)
 	if err != nil {
 		return err
@@ -143,9 +180,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	lifecycle, err := codex.NewLifecycle(credentialStore, statuses, clients, codex.LifecycleOptions{
 		KeepaliveInterval: keepalive,
 		ModelsRefresh:     modelsRefresh,
-		Warn: func(message string) {
-			fmt.Fprintf(stderr, "%s: warning: %s\n", binaryName, message)
-		},
+		Warn:              warn,
 	})
 	if err != nil {
 		return err
@@ -167,9 +202,15 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 			return fmt.Errorf("listen: %w", err)
 		}
 	}
+	retentionDone := make(chan struct{})
+	go func() {
+		defer close(retentionDone)
+		runRetention(runtimeContext, positiveOrDefault(options.RetentionInterval, defaultRetentionInterval), retentionTimeout, retention, prune, warn)
+	}()
 	serveErr := httpserver.Serve(runtimeContext, listener, httpserver.NewHandlerWithKeys(statuses, cfg.Settings.MaxRequestBody, clientkeys.New(database)), 10*time.Second)
 	stopRuntime()
 	lifecycleErr := <-lifecycleDone
+	<-retentionDone
 	if serveErr != nil {
 		return serveErr
 	}
@@ -196,7 +237,7 @@ func runAuth(ctx context.Context, args []string, stdout, stderr io.Writer, optio
 			fmt.Fprintf(stderr, "auth import: %v\n", err)
 			return 1
 		}
-		defer database.Close()
+		defer closeStore(database, options)
 		status, err := manager.ImportFile(ctx, credentials.Subscription(*subscription), *authFile)
 		if err != nil {
 			fmt.Fprintf(stderr, "auth import: %v\n", err)
@@ -215,7 +256,7 @@ func runAuth(ctx context.Context, args []string, stdout, stderr io.Writer, optio
 			fmt.Fprintf(stderr, "auth status: %v\n", err)
 			return 1
 		}
-		defer database.Close()
+		defer closeStore(database, options)
 		statuses, err := manager.Statuses(ctx)
 		if err != nil {
 			fmt.Fprintf(stderr, "auth status: %v\n", err)
@@ -243,7 +284,7 @@ func runAuth(ctx context.Context, args []string, stdout, stderr io.Writer, optio
 			fmt.Fprintf(stderr, "auth probe: %v\n", err)
 			return 1
 		}
-		defer database.Close()
+		defer closeStore(database, options)
 		credential, err := oauth.New(manager, options.HTTPClient, options.OAuthEndpoint).Refresh(ctx, credentials.Subscription(*subscription))
 		if err != nil {
 			fmt.Fprintf(stderr, "auth probe: %v\n", err)
@@ -282,7 +323,7 @@ func runKeys(ctx context.Context, args []string, stdout, stderr io.Writer, optio
 			fmt.Fprintf(stderr, "keys issue: %v\n", err)
 			return 1
 		}
-		defer database.Close()
+		defer closeStore(database, options)
 		issued, err := clientkeys.New(database).Issue(ctx, clientkeys.Attributes{
 			User: *user, Device: *device, Application: *application, Label: *label, PinSubscription: *pin,
 		})
@@ -302,7 +343,7 @@ func runKeys(ctx context.Context, args []string, stdout, stderr io.Writer, optio
 			fmt.Fprintf(stderr, "keys list: %v\n", err)
 			return 1
 		}
-		defer database.Close()
+		defer closeStore(database, options)
 		records, err := clientkeys.New(database).List(ctx)
 		if err != nil {
 			fmt.Fprintf(stderr, "keys list: %v\n", err)
@@ -332,7 +373,7 @@ func runKeys(ctx context.Context, args []string, stdout, stderr io.Writer, optio
 			fmt.Fprintf(stderr, "keys revoke: %v\n", err)
 			return 1
 		}
-		defer database.Close()
+		defer closeStore(database, options)
 		if err := clientkeys.New(database).Revoke(ctx, *id); err != nil {
 			fmt.Fprintf(stderr, "keys revoke: %v\n", err)
 			return 1
@@ -343,6 +384,78 @@ func runKeys(ctx context.Context, args []string, stdout, stderr io.Writer, optio
 		fmt.Fprintln(stderr, "usage: codex-proxy keys <issue|list|revoke>")
 		return 2
 	}
+}
+
+func runUsage(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
+	if len(args) != 1 || args[0] != "summary" {
+		fmt.Fprintln(stderr, "usage: codex-proxy usage summary")
+		return 2
+	}
+	database, err := openStore(options)
+	if err != nil {
+		fmt.Fprintln(stderr, "usage summary: usage summary unavailable")
+		return 1
+	}
+	defer closeStore(database, options)
+	summaries, err := meter.NewRecorder(database, meter.RecorderOptions{}).UsageSummary(ctx)
+	if err != nil {
+		fmt.Fprintln(stderr, "usage summary: usage summary unavailable")
+		return 1
+	}
+	fmt.Fprintln(stdout, "subscription\tactual_model\trequests\tinput\toutput\tcache_read\tcache_write\thit_ratio")
+	for _, summary := range summaries {
+		fmt.Fprintf(stdout, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%.6f\n",
+			summary.Subscription, summary.ActualModel, summary.Requests,
+			summary.InputTokens, summary.OutputTokens, summary.CacheReadTokens,
+			summary.CacheWriteTokens, summary.CacheHitRatio)
+	}
+	return 0
+}
+
+func runRetention(
+	ctx context.Context,
+	interval time.Duration,
+	timeout time.Duration,
+	retention meter.Retention,
+	prune func(context.Context, meter.Retention) (meter.PruneResult, error),
+	warn func(string),
+) {
+	if retention.Usage == 0 && retention.RequestLog == 0 {
+		<-ctx.Done()
+		return
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			pruneRetention(ctx, timeout, retention, prune, warn)
+			timer.Reset(interval)
+		}
+	}
+}
+
+func pruneRetention(
+	parent context.Context,
+	timeout time.Duration,
+	retention meter.Retention,
+	prune func(context.Context, meter.Retention) (meter.PruneResult, error),
+	warn func(string),
+) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	if _, err := prune(ctx, retention); err != nil && parent.Err() == nil {
+		warn(retentionWarning)
+	}
+}
+
+func positiveOrDefault(value, fallback time.Duration) time.Duration {
+	if value <= 0 {
+		return fallback
+	}
+	return value
 }
 
 func openCredentialStore(ctx context.Context, options Options) (*store.Store, *credentials.Manager, error) {
@@ -356,18 +469,27 @@ func openCredentialStore(ctx context.Context, options Options) (*store.Store, *c
 	}
 	manager, err := credentials.Open(ctx, database, dataDir)
 	if err != nil {
-		_ = database.Close()
+		closeStore(database, options)
 		return nil, nil, err
 	}
 	return database, manager, nil
 }
 
 func openStore(options Options) (*store.Store, error) {
+	if options.Store != nil {
+		return options.Store, nil
+	}
 	dataDir := options.DataDir
 	if dataDir == "" {
 		dataDir = envOrDefault("DATA_DIR", "./data")
 	}
 	return store.Open(dataDir)
+}
+
+func closeStore(database *store.Store, options Options) {
+	if database != nil && options.Store == nil {
+		_ = database.Close()
+	}
 }
 
 func validSubscription(value string) bool { return value == "pro" || value == "enterprise" }
