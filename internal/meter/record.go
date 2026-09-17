@@ -395,73 +395,59 @@ func (r *Recorder) Prune(ctx context.Context, retention Retention) (PruneResult,
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tx, err := r.database.BeginTx(ctx, &sql.TxOptions{})
-	if err != nil {
-		return PruneResult{}, ErrPruneUnavailable
-	}
-	defer tx.Rollback()
-	if err := reservePruneWrite(ctx, tx, retention); err != nil {
-		return PruneResult{}, ErrPruneUnavailable
-	}
 	result := PruneResult{}
 	now := r.now().UTC()
 	if retention.Usage > 0 {
-		result.UsageRecords, err = pruneBefore(ctx, tx, "usage_records", now.Add(-retention.Usage))
+		deleted, err := pruneBefore(ctx, r.database, "usage_records", now.Add(-retention.Usage))
+		result.UsageRecords += deleted
 		if err != nil {
-			return PruneResult{}, ErrPruneUnavailable
+			return result, ErrPruneUnavailable
 		}
 	}
 	if retention.RequestLog > 0 {
-		result.RequestLogs, err = pruneBefore(ctx, tx, "request_log", now.Add(-retention.RequestLog))
+		deleted, err := pruneBefore(ctx, r.database, "request_log", now.Add(-retention.RequestLog))
+		result.RequestLogs += deleted
 		if err != nil {
-			return PruneResult{}, ErrPruneUnavailable
+			return result, ErrPruneUnavailable
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return PruneResult{}, ErrPruneUnavailable
 	}
 	return result, nil
 }
 
-func reservePruneWrite(ctx context.Context, tx *sql.Tx, retention Retention) error {
-	query := "DELETE FROM request_log WHERE 0"
-	if retention.Usage > 0 {
-		query = "DELETE FROM usage_records WHERE 0"
-	}
-	_, err := tx.ExecContext(ctx, query)
-	return err
-}
-
-func pruneBefore(ctx context.Context, tx *sql.Tx, table string, cutoff time.Time) (int64, error) {
+func pruneBefore(ctx context.Context, database *store.Store, table string, cutoff time.Time) (int64, error) {
 	var firstQuery, nextQuery, deleteQuery string
 	switch table {
 	case "usage_records":
-		firstQuery = "SELECT request_id, ts FROM usage_records ORDER BY request_id LIMIT ?"
-		nextQuery = "SELECT request_id, ts FROM usage_records WHERE request_id > ? ORDER BY request_id LIMIT ?"
+		firstQuery = "SELECT request_id, ts FROM usage_records WHERE ts < ? ORDER BY ts, request_id LIMIT ?"
+		nextQuery = "SELECT request_id, ts FROM usage_records WHERE ts < ? AND (ts > ? OR (ts = ? AND request_id > ?)) ORDER BY ts, request_id LIMIT ?"
 		deleteQuery = "DELETE FROM usage_records WHERE request_id = ?"
 	case "request_log":
-		firstQuery = "SELECT request_id, ts FROM request_log ORDER BY request_id LIMIT ?"
-		nextQuery = "SELECT request_id, ts FROM request_log WHERE request_id > ? ORDER BY request_id LIMIT ?"
+		firstQuery = "SELECT request_id, ts FROM request_log WHERE ts < ? ORDER BY ts, request_id LIMIT ?"
+		nextQuery = "SELECT request_id, ts FROM request_log WHERE ts < ? AND (ts > ? OR (ts = ? AND request_id > ?)) ORDER BY ts, request_id LIMIT ?"
 		deleteQuery = "DELETE FROM request_log WHERE request_id = ?"
 	default:
 		return 0, errors.New("unsupported retention table")
 	}
 	var deleted int64
-	var cursor string
+	// RFC3339Nano strings are not lexically ordered within a second because the
+	// fractional component is optional. Use the start of the following second
+	// only as an indexed candidate bound, then make the exact decision in Go.
+	candidateUpperBound := cutoff.Truncate(time.Second).Add(time.Second).UTC().Format(time.RFC3339)
+	var cursorTimestamp, cursorRequestID string
 	haveCursor := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return deleted, err
 		}
 		query := firstQuery
-		arguments := []any{pruneScanBatchSize}
+		arguments := []any{candidateUpperBound, pruneScanBatchSize}
 		if haveCursor {
 			query = nextQuery
-			arguments = []any{cursor, pruneScanBatchSize}
+			arguments = []any{candidateUpperBound, cursorTimestamp, cursorTimestamp, cursorRequestID, pruneScanBatchSize}
 		}
-		rows, err := tx.QueryContext(ctx, query, arguments...)
+		rows, err := database.QueryContext(ctx, query, arguments...)
 		if err != nil {
-			return 0, err
+			return deleted, err
 		}
 		expired := make([]string, 0, pruneScanBatchSize)
 		scanned := 0
@@ -469,14 +455,15 @@ func pruneBefore(ctx context.Context, tx *sql.Tx, table string, cutoff time.Time
 			var requestID, timestampText string
 			if err := rows.Scan(&requestID, &timestampText); err != nil {
 				_ = rows.Close()
-				return 0, err
+				return deleted, err
 			}
 			timestamp, err := time.Parse(time.RFC3339Nano, timestampText)
 			if err != nil {
 				_ = rows.Close()
-				return 0, err
+				return deleted, err
 			}
-			cursor = requestID
+			cursorTimestamp = timestampText
+			cursorRequestID = requestID
 			scanned++
 			if timestamp.Before(cutoff) {
 				expired = append(expired, requestID)
@@ -484,26 +471,22 @@ func pruneBefore(ctx context.Context, tx *sql.Tx, table string, cutoff time.Time
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			return 0, err
+			return deleted, err
 		}
 		if err := rows.Close(); err != nil {
-			return 0, err
+			return deleted, err
 		}
 		if scanned == 0 {
 			return deleted, nil
 		}
 
-		for _, requestID := range expired {
-			if err := ctx.Err(); err != nil {
-				return 0, err
-			}
-			result, err := tx.ExecContext(ctx, deleteQuery, requestID)
+		if len(expired) > 0 {
+			count, err := deletePruneBatch(ctx, database, deleteQuery, expired)
 			if err != nil {
-				return 0, err
+				return deleted, err
 			}
-			count, err := result.RowsAffected()
-			if err != nil || count < 0 || deleted > math.MaxInt64-count {
-				return 0, errors.New("invalid retention delete count")
+			if count < 0 || deleted > math.MaxInt64-count {
+				return deleted, errors.New("invalid retention delete count")
 			}
 			deleted += count
 		}
@@ -512,4 +495,31 @@ func pruneBefore(ctx context.Context, tx *sql.Tx, table string, cutoff time.Time
 		}
 		haveCursor = true
 	}
+}
+
+func deletePruneBatch(ctx context.Context, database *store.Store, deleteQuery string, requestIDs []string) (int64, error) {
+	tx, err := database.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var deleted int64
+	for _, requestID := range requestIDs {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		result, err := tx.ExecContext(ctx, deleteQuery, requestID)
+		if err != nil {
+			return 0, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count < 0 || deleted > math.MaxInt64-count {
+			return 0, errors.New("invalid retention delete count")
+		}
+		deleted += count
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }

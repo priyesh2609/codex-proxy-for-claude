@@ -266,6 +266,14 @@ END;
 CREATE UNIQUE INDEX api_keys_prefix_unique ON api_keys(prefix);
 `,
 	},
+	{
+		version: 10,
+		name:    "meter_retention_indexes",
+		sql: `
+CREATE INDEX usage_records_ts_request_id ON usage_records(ts, request_id);
+CREATE INDEX request_log_ts_request_id ON request_log(ts, request_id);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

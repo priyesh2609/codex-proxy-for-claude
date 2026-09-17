@@ -516,13 +516,13 @@ func TestPruneScansAndDeletesExpiredRowsInBoundedOrderedBatches(t *testing.T) {
 	if len(scans) < 2 {
 		t.Fatalf("request_log scans = %d, want multiple bounded batches", len(scans))
 	}
-	if scans[0] != "SELECT request_id, ts FROM request_log ORDER BY request_id LIMIT ?" ||
-		scans[1] != "SELECT request_id, ts FROM request_log WHERE request_id > ? ORDER BY request_id LIMIT ?" {
+	if scans[0] != "SELECT request_id, ts FROM request_log WHERE ts < ? ORDER BY ts, request_id LIMIT ?" ||
+		scans[1] != "SELECT request_id, ts FROM request_log WHERE ts < ? AND (ts > ? OR (ts = ? AND request_id > ?)) ORDER BY ts, request_id LIMIT ?" {
 		t.Fatalf("request_log batch queries are not deterministic keyset scans: %q", scans[:2])
 	}
 }
 
-func TestPruneCancellationBetweenBatchesRollsBackAllDeletes(t *testing.T) {
+func TestPruneCancellationBetweenBatchesPreservesCommittedProgress(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var mu sync.Mutex
@@ -541,27 +541,32 @@ func TestPruneCancellationBetweenBatchesRollsBackAllDeletes(t *testing.T) {
 	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
 	recorder := NewRecorder(database, RecorderOptions{Now: func() time.Time { return now }})
 	const expiredRows = 257
+	for index := range pruneScanBatchSize + 1 {
+		insertObservedDatedLog(t, database, fmt.Sprintf("a-live-%04d", index), now.Add(-time.Minute))
+	}
 	for index := range expiredRows {
-		insertObservedDatedLog(t, database, fmt.Sprintf("expired-%04d", index), now.Add(-2*time.Hour))
+		insertObservedDatedLog(t, database, fmt.Sprintf("z-expired-%04d", index), now.Add(-2*time.Hour))
 	}
 
 	result, err := recorder.Prune(ctx, Retention{RequestLog: time.Hour})
 	if !errors.Is(err, ErrPruneUnavailable) {
 		t.Fatalf("canceled prune error = %v, want ErrPruneUnavailable", err)
 	}
-	if result != (PruneResult{}) {
-		t.Fatalf("canceled prune result = %#v, want zero result", result)
+	if result.RequestLogs != pruneScanBatchSize {
+		t.Fatalf("canceled prune result = %#v, want one committed batch", result)
 	}
 	var remaining int
 	if err := database.QueryRowContext(context.Background(), `SELECT count(*) FROM request_log`).Scan(&remaining); err != nil {
 		t.Fatal(err)
 	}
-	if remaining != expiredRows {
-		t.Fatalf("canceled transaction retained %d rows, want %d", remaining, expiredRows)
+	wantRemaining := pruneScanBatchSize + 1 + expiredRows - pruneScanBatchSize
+	if remaining != wantRemaining {
+		t.Fatalf("canceled prune retained %d rows, want %d", remaining, wantRemaining)
 	}
+	assertRequestIDsWithPrefixCount(t, database, "request_log", "a-live-", pruneScanBatchSize+1)
 }
 
-func TestPruneReservesWriteBeforeReadingWALSnapshot(t *testing.T) {
+func TestPruneReleasesWriterBetweenReadAndDeleteBatches(t *testing.T) {
 	var writer *sql.DB
 	var writerErr error
 	var writerAttempted bool
@@ -590,18 +595,18 @@ INSERT INTO request_log(request_id, ts) VALUES ('concurrent-live', '2026-09-17T1
 	result, err := NewRecorder(database, RecorderOptions{Now: func() time.Time { return now }}).
 		Prune(context.Background(), Retention{RequestLog: time.Hour})
 	if err != nil {
-		t.Fatalf("prune lost its write upgrade to a concurrent WAL writer: %v", err)
+		t.Fatalf("prune failed around concurrent WAL writer: %v", err)
 	}
 	if !writerAttempted {
 		t.Fatal("concurrent writer was not attempted after the retention read snapshot")
 	}
-	if writerErr == nil {
-		t.Fatal("concurrent writer committed after the prune read snapshot instead of observing its write reservation")
+	if writerErr != nil {
+		t.Fatalf("prune monopolized the WAL writer during its read batch: %v", writerErr)
 	}
 	if result.RequestLogs != 1 {
 		t.Fatalf("deleted request logs = %d, want 1", result.RequestLogs)
 	}
-	assertRequestIDs(t, database, "request_log", nil)
+	assertRequestIDs(t, database, "request_log", []string{"concurrent-live"})
 	if _, err := writer.ExecContext(context.Background(), `
 INSERT INTO request_log(request_id, ts) VALUES ('post-prune-live', '2026-09-17T12:00:00Z')`); err != nil {
 		t.Fatalf("write reservation was not released after prune commit: %v", err)
@@ -830,5 +835,20 @@ func assertRequestIDs(t *testing.T, database *store.Store, table string, want []
 	sort.Strings(want)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("%s request IDs = %v, want %v", table, got, want)
+	}
+}
+
+func assertRequestIDsWithPrefixCount(t *testing.T, database *store.Store, table, prefix string, want int) {
+	t.Helper()
+	var got int
+	if err := database.QueryRowContext(
+		context.Background(),
+		"SELECT count(*) FROM "+table+" WHERE request_id LIKE ?",
+		prefix+"%",
+	).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("%s request IDs with prefix %q = %d, want %d", table, prefix, got, want)
 	}
 }

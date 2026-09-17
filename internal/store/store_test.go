@@ -27,6 +27,15 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 			t.Errorf("table %q was not created", table)
 		}
 	}
+	for _, index := range []string{"usage_records_ts_request_id", "request_log_ts_request_id"} {
+		var count int
+		if err := database.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?`, index).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Errorf("retention index %q count = %d, want 1", index, count)
+		}
+	}
 
 	logColumns := tableColumns(t, database, "request_log")
 	for _, required := range []string{"request_id", "subscription", "session_id", "prompt_cache_key", "cache_read_tokens", "cache_write_tokens", "origin", "incoming_endpoint", "upstream_endpoint", "status", "diagnostics"} {
@@ -668,6 +677,10 @@ func seedLegacyRequestLogDatabase(t *testing.T, dir, subscription string) {
     pin_subscription TEXT NULL CHECK (pin_subscription IS NULL OR pin_subscription IN ('pro', 'enterprise')),
     created_at TEXT NOT NULL,
     revoked_at TEXT NULL
+)`,
+		`CREATE TABLE usage_records (
+    request_id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL
 )`,
 		`CREATE TABLE request_log (
     request_id TEXT PRIMARY KEY,
