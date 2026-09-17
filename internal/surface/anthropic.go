@@ -398,6 +398,7 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 		},
 	})
 	events := make([]canonical.Event, 0, 16)
+	pendingStreamEvents := make([]canonical.Event, 0, 4)
 	for {
 		frame, err := stream.Next()
 		if err != nil {
@@ -410,7 +411,7 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			return result
 		}
 		for _, event := range translated {
-			if result.ttft == nil {
+			if result.ttft == nil && firstOutputEvent(event) {
 				millis := time.Since(started).Milliseconds()
 				if millis < 0 {
 					millis = 0
@@ -424,7 +425,22 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			events = append(events, event)
 			if streaming {
 				if !result.committed {
+					pendingStreamEvents = append(pendingStreamEvents, event)
+					if !firstOutputEvent(event) {
+						continue
+					}
 					setEvidenceHeaders(w, subscriptionPointer(subscription), upstreamAttempts.Load())
+					for _, pending := range pendingStreamEvents {
+						committed, downstream, err := writeSSEEvent(w, pending)
+						result.committed = result.committed || committed
+						if err != nil {
+							result.err = err
+							result.downstream = downstream
+							return result
+						}
+					}
+					pendingStreamEvents = pendingStreamEvents[:0]
+					continue
 				}
 				committed, downstream, err := writeSSEEvent(w, event)
 				result.committed = result.committed || committed
@@ -463,6 +479,13 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 			}
 		}
 	}
+}
+
+func firstOutputEvent(event canonical.Event) bool {
+	if event.Kind == canonical.EventMessageDelta {
+		return true
+	}
+	return event.Kind == canonical.EventBlockDelta && (event.Text != "" || event.JSONDelta != "" || event.Signature != "")
 }
 
 func setEvidenceHeaders(w http.ResponseWriter, subscription *credentials.Subscription, upstreamAttempts int64) {

@@ -580,6 +580,30 @@ func TestResponseFailedIsServerFailureAndRetriesOnlyBeforeCommit(t *testing.T) {
 	}
 }
 
+func TestResponseFailedAfterCreatedAndItemAddedRetriesBeforeContent(t *testing.T) {
+	created := codex.Frame{Event: "response.created", Data: []byte(`{"type":"response.created","response":{"status":"in_progress"}}`)}
+	added := codex.Frame{Event: "response.output_item.added", Data: []byte(`{"type":"response.output_item.added","output_index":0,"item":{"id":"item_1","type":"message","content":[]}}`)}
+	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"upstream_error"}}}`)}
+	var enterpriseCalls int
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: []codex.Frame{created, added, failed}}, nil
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls++
+			return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK || enterpriseCalls != 1 || !strings.Contains(response.Body.String(), "overflow") {
+		t.Fatalf("response=%d enterprise=%d body=%s", response.Code, enterpriseCalls, response.Body.String())
+	}
+	if response.Header().Get("X-Codex-Proxy-Subscription") != "enterprise" || response.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "2" {
+		t.Fatalf("overflow evidence headers = %#v", response.Header())
+	}
+}
+
 func TestResponseFailedRequestRejectionsDoNotOverflowOrStrike(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -636,7 +660,7 @@ func TestResponseFailedRequestRejectionsDoNotOverflowOrStrike(t *testing.T) {
 	}
 }
 
-func TestCommittedResponseFailedRequestRejectionEmitsNativeSSEErrorWithoutOverflow(t *testing.T) {
+func TestPreContentResponseFailedRequestRejectionReturnsHTTPErrorWithoutOverflow(t *testing.T) {
 	created := codex.Frame{Event: "response.created", Data: []byte(`{"type":"response.created","response":{"status":"in_progress"}}`)}
 	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"message":"request exceeds the context window"}}}`)}
 	enterpriseCalls := 0
@@ -651,10 +675,10 @@ func TestCommittedResponseFailedRequestRejectionEmitsNativeSSEErrorWithoutOverfl
 	}
 	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
 	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
-	if response.Code != http.StatusOK || enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
+	if response.Code != http.StatusBadRequest || enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
 		t.Fatalf("response=%d enterprise=%d strikes=%d body=%s", response.Code, enterpriseCalls, h.breaker.StrikeCount(), response.Body.String())
 	}
-	if !strings.Contains(response.Body.String(), "event: message_start") || !strings.Contains(response.Body.String(), "event: error") || !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) || !strings.Contains(response.Body.String(), "request exceeds the context window") {
+	if strings.Contains(response.Body.String(), "event:") || !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) || !strings.Contains(response.Body.String(), "request exceeds the context window") {
 		t.Fatalf("stream body=%s", response.Body.String())
 	}
 	var status int
@@ -663,6 +687,29 @@ func TestCommittedResponseFailedRequestRejectionEmitsNativeSSEErrorWithoutOverfl
 	}
 	if status != http.StatusBadRequest {
 		t.Fatalf("request log status=%d want=%d", status, http.StatusBadRequest)
+	}
+}
+
+func TestCommittedContentThenResponseFailedEmitsNativeSSEErrorWithoutOverflow(t *testing.T) {
+	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"message":"request exceeds the context window"}}}`)}
+	partial := textFrames("partial", 2, 1)[0]
+	enterpriseCalls := 0
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: []codex.Frame{partial, failed}}, nil
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls++
+			return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK || enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
+		t.Fatalf("response=%d enterprise=%d strikes=%d body=%s", response.Code, enterpriseCalls, h.breaker.StrikeCount(), response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "event: message_start") || !strings.Contains(response.Body.String(), "partial") || !strings.Contains(response.Body.String(), "event: error") || !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) {
+		t.Fatalf("stream body=%s", response.Body.String())
 	}
 }
 
