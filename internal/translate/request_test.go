@@ -134,13 +134,13 @@ func TestTranslateRequestDoesNotForceAnthropicToolSchemasIntoStrictMode(t *testi
 	var wire struct {
 		Tools []struct {
 			Name   string `json:"name"`
-			Strict bool   `json:"strict"`
+			Strict *bool  `json:"strict"`
 		} `json:"tools"`
 	}
 	if err := json.Unmarshal(translated.Body, &wire); err != nil {
 		t.Fatal(err)
 	}
-	if len(wire.Tools) != 1 || wire.Tools[0].Name != "Read" || wire.Tools[0].Strict {
+	if len(wire.Tools) != 1 || wire.Tools[0].Name != "Read" || wire.Tools[0].Strict == nil || *wire.Tools[0].Strict {
 		t.Fatalf("tools=%#v body=%s", wire.Tools, translated.Body)
 	}
 }

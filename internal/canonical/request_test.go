@@ -198,6 +198,8 @@ func TestParseAnthropicRejectsNullOrMalformedKnownStrings(t *testing.T) {
 	tests := []string{
 		`{"model":"gpt","system":null,"messages":[]}`,
 		`{"model":"gpt","system":[{"type":"text","text":null}],"messages":[]}`,
+		`{"model":"gpt","messages":[{"role":"system"}]}`,
+		`{"model":"gpt","messages":[{"role":"system","content":null}]}`,
 		`{"model":"gpt","messages":[{"role":"user","content":null}]}`,
 		`{"model":"gpt","messages":[{"role":"user","content":[{"type":"text","text":null}]}]}`,
 		`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":null}]}]}`,

@@ -200,6 +200,9 @@ func parseMessages(raw json.RawMessage, request *Request, diagnostics *Diagnosti
 	}
 	for _, message := range messages {
 		if message.Role == "system" {
+			if len(message.Content) == 0 {
+				return errors.New("system message content required")
+			}
 			if err := parseSystem(message.Content, request, diagnostics); err != nil {
 				return errors.New("invalid system message")
 			}
