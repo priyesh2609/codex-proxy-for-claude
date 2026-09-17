@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -127,4 +129,84 @@ func TestIssueRejectsMissingIdentityAndUnknownPin(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLookupReflectsClientKeyMutationsFromIndependentProcesses(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	reader, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	readerKeys := New(reader)
+
+	for iteration := 0; iteration < 8; iteration++ {
+		command := exec.Command(os.Args[0], "-test.run=^TestClientKeyMutationProcess$")
+		command.Env = append(os.Environ(),
+			"CODEX_PROXY_CLIENT_KEY_MUTATION=issue",
+			"CODEX_PROXY_CLIENT_KEY_DATA_DIR="+dataDir,
+		)
+		output, err := command.Output()
+		if err != nil {
+			t.Fatalf("writer process %d failed: %v", iteration, err)
+		}
+		fields := strings.Fields(string(output))
+		if len(fields) < 3 || fields[0] != "RESULT" {
+			t.Fatalf("writer process %d returned an invalid result", iteration)
+		}
+		plaintext, id := fields[1], fields[2]
+		record, err := readerKeys.Lookup(ctx, plaintext)
+		if err != nil {
+			t.Fatalf("lookup key %d: %v", iteration, err)
+		}
+		if record == nil || record.ID != id {
+			t.Fatalf("key %d issued by an independent process was not visible", iteration)
+		}
+
+		command = exec.Command(os.Args[0], "-test.run=^TestClientKeyMutationProcess$")
+		command.Env = append(os.Environ(),
+			"CODEX_PROXY_CLIENT_KEY_MUTATION=revoke",
+			"CODEX_PROXY_CLIENT_KEY_DATA_DIR="+dataDir,
+			"CODEX_PROXY_CLIENT_KEY_ID="+id,
+		)
+		if err := command.Run(); err != nil {
+			t.Fatalf("revoke process %d failed: %v", iteration, err)
+		}
+		record, err = readerKeys.Lookup(ctx, plaintext)
+		if err != nil {
+			t.Fatalf("lookup revoked key %d: %v", iteration, err)
+		}
+		if record != nil {
+			t.Fatalf("key %d revoked by an independent process still authenticated", iteration)
+		}
+	}
+}
+
+func TestClientKeyMutationProcess(t *testing.T) {
+	mutation := os.Getenv("CODEX_PROXY_CLIENT_KEY_MUTATION")
+	if mutation == "" {
+		t.Skip("helper process")
+	}
+	database, err := store.Open(os.Getenv("CODEX_PROXY_CLIENT_KEY_DATA_DIR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if mutation == "revoke" {
+		if err := New(database).Revoke(context.Background(), os.Getenv("CODEX_PROXY_CLIENT_KEY_ID")); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if mutation != "issue" {
+		t.Fatal("unknown helper mutation")
+	}
+	issued, err := New(database).Issue(context.Background(), Attributes{
+		User: "operator", Device: "laptop", Application: "acceptance",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(os.Stdout, "RESULT %s %s\n", issued.Plaintext, issued.ID)
 }

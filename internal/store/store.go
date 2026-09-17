@@ -9,8 +9,28 @@ import (
 	"os"
 	"path/filepath"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
+
+func init() {
+	// Short-lived CLI processes must not unlink and recreate WAL sidecars while
+	// the server still has the previous WAL index mapped. Keeping the sidecars
+	// stable lets long-lived connections observe later cross-process commits.
+	sqlite.RegisterConnectionHook(func(connection sqlite.ExecQuerierContext, _ string) error {
+		fileControl, ok := connection.(sqlite.FileControl)
+		if !ok {
+			return errors.New("sqlite connection does not support persistent WAL")
+		}
+		mode, err := fileControl.FileControlPersistWAL("main", 1)
+		if err != nil {
+			return fmt.Errorf("enable persistent WAL: %w", err)
+		}
+		if mode != 1 {
+			return errors.New("enable persistent WAL")
+		}
+		return nil
+	})
+}
 
 type Store struct {
 	*sql.DB
