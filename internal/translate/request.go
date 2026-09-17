@@ -130,7 +130,7 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 	}
 	tools := make([]responseTool, 0, len(request.Tools))
 	for _, tool := range request.Tools {
-		tools = append(tools, responseTool{Type: "function", Name: names.forward[tool.Name], Description: tool.Description, Parameters: append(json.RawMessage(nil), tool.InputSchema...), Strict: true})
+		tools = append(tools, responseTool{Type: "function", Name: names.forward[tool.Name], Description: tool.Description, Parameters: append(json.RawMessage(nil), tool.InputSchema...)})
 	}
 	input, continuityMiss, err := responseInput(request, names, context, store, hmacKey)
 	if err != nil {

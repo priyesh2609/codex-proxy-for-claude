@@ -43,7 +43,7 @@ func CountLocalTokensWithDiagnostics(request canonical.Request, context canonica
 	}
 	tools := make([]responseTool, 0, len(request.Tools))
 	for _, tool := range request.Tools {
-		tools = append(tools, responseTool{Type: "function", Name: names.forward[tool.Name], Description: tool.Description, Parameters: append(json.RawMessage(nil), tool.InputSchema...), Strict: true})
+		tools = append(tools, responseTool{Type: "function", Name: names.forward[tool.Name], Description: tool.Description, Parameters: append(json.RawMessage(nil), tool.InputSchema...)})
 	}
 	var instructions *string
 	if len(request.System) != 0 {

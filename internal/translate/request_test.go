@@ -120,6 +120,31 @@ func TestTranslateRequestToolsResultsChoicesAndCollisions(t *testing.T) {
 	}
 }
 
+func TestTranslateRequestDoesNotForceAnthropicToolSchemasIntoStrictMode(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{
+  "model":"gpt",
+  "messages":[{"role":"user","content":"read"}],
+  "tools":[{"name":"Read","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"properties":{"file_path":{"type":"string"},"offset":{"type":"integer"}},"required":["file_path"]}}]
+}`, "s")
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s", ResolvedModel: "gpt-5.5"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Tools []struct {
+			Name   string `json:"name"`
+			Strict bool   `json:"strict"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(translated.Body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.Tools) != 1 || wire.Tools[0].Name != "Read" || wire.Tools[0].Strict {
+		t.Fatalf("tools=%#v body=%s", wire.Tools, translated.Body)
+	}
+}
+
 func TestTranslateRequestLiteAndToolChoiceVariants(t *testing.T) {
 	store, key := newContinuity(t)
 	for _, test := range []struct {
