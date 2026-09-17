@@ -17,10 +17,14 @@ type Store struct {
 }
 
 func Open(dataDir string) (*Store, error) {
-	if err := secureDataDirectory(dataDir); err != nil {
+	absoluteDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, errors.New("resolve data directory")
+	}
+	if err := secureDataDirectory(absoluteDataDir); err != nil {
 		return nil, err
 	}
-	databasePath := filepath.Join(dataDir, "codex-proxy.db")
+	databasePath := filepath.Join(absoluteDataDir, "codex-proxy.db")
 	databaseFile, err := secureDatabaseFile(databasePath)
 	if err != nil {
 		return nil, err

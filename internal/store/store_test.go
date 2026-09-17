@@ -41,6 +41,22 @@ func TestOpenMigratesRequiredTablesWithoutSecretLogColumns(t *testing.T) {
 	}
 }
 
+func TestOpenAcceptsRelativeDataDirectory(t *testing.T) {
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(workingDirectory, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(relative)
+	if err != nil {
+		t.Fatalf("Open relative data directory: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+}
+
 func TestOpenMigratesClientKeyDisplayPrefixesFromStoredHashes(t *testing.T) {
 	dir := t.TempDir()
 	database, err := store.Open(dir)
