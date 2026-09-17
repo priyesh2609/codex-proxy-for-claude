@@ -528,6 +528,9 @@ func (h *Handler) settleFailure(permit router.Permit, err error) (router.Attempt
 		return h.deps.Router.Strike(permit, router.FailureTransport, 0)
 	}
 	switch provider.Kind {
+	case codex.ErrorCredentialChanged:
+		h.deps.Router.Release(permit)
+		return router.AttemptOutcome{}, false
 	case codex.ErrorRateLimit:
 		return h.deps.Router.Strike(permit, router.FailureRateLimit, provider.RetryAfter)
 	case codex.ErrorUpstream5xx:
@@ -559,6 +562,8 @@ func providerResponse(err error) (status int, errorType, message string) {
 		return http.StatusBadGateway, "api_error", "upstream request failed"
 	}
 	switch provider.Kind {
+	case codex.ErrorCredentialChanged:
+		return http.StatusServiceUnavailable, "api_error", "authentication state changed; retry request"
 	case codex.ErrorAuth:
 		return http.StatusUnauthorized, "authentication_error", "subscription authentication required"
 	case codex.ErrorRateLimit:

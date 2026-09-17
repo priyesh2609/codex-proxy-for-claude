@@ -36,12 +36,13 @@ const (
 	MaxFrameBytes = 2 << 20
 	MaxBodyBytes  = 16 << 20
 
-	ErrorAuth            = "auth"
-	ErrorRateLimit       = "rate_limit"
-	ErrorUpstream4xx     = "upstream_4xx"
-	ErrorUpstream5xx     = "upstream_5xx"
-	ErrorMalformedStream = "malformed_stream"
-	ErrorTransport       = "transport"
+	ErrorAuth              = "auth"
+	ErrorRateLimit         = "rate_limit"
+	ErrorUpstream4xx       = "upstream_4xx"
+	ErrorUpstream5xx       = "upstream_5xx"
+	ErrorMalformedStream   = "malformed_stream"
+	ErrorTransport         = "transport"
+	ErrorCredentialChanged = "credential_changed"
 
 	maxErrorBodyBytes = 64 << 10
 	maxRetrySeconds   = int64(1<<63-1) / int64(time.Second)
@@ -412,6 +413,9 @@ func classifyResponseError(status int, headers http.Header, now time.Time) error
 }
 
 func classifyOperationError(err error) error {
+	if errors.Is(err, oauth.ErrCredentialSuperseded) {
+		return &ProviderError{Kind: ErrorCredentialChanged}
+	}
 	if errors.Is(err, oauth.ErrPermanentRefresh) || errors.Is(err, credentials.ErrNotImported) {
 		return &ProviderError{StatusCode: http.StatusUnauthorized, Kind: ErrorAuth}
 	}

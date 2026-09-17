@@ -347,6 +347,125 @@ func TestRefreshSingleflightCollapsesPerSubscriptionWithoutCrossBlocking(t *test
 	}
 }
 
+func TestRefreshCollapsesAcrossManagersSharingDataDirectory(t *testing.T) {
+	firstManager, secondManager, initial := sharedCredentialManagers(t, credentials.Pro)
+	defer initial.Destroy()
+
+	rotatedAccess := token(t)
+	rotatedRefresh := token(t)
+	rotatedID := token(t)
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		var body struct {
+			RefreshToken string `json:"refresh_token"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !bytes.Equal([]byte(body.RefreshToken), initial.RefreshToken) {
+			t.Error("concurrent refresh used an unexpected token generation")
+		}
+		switch calls.Add(1) {
+		case 1:
+			close(firstStarted)
+			select {
+			case <-secondStarted:
+			case <-time.After(100 * time.Millisecond):
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"access_token": rotatedAccess, "refresh_token": rotatedRefresh, "id_token": rotatedID,
+			})
+		default:
+			close(secondStarted)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer server.Close()
+
+	firstDone := make(chan refreshResult, 1)
+	go refreshInto(firstDone, New(firstManager, nil, server.URL), credentials.Pro)
+	<-firstStarted
+	secondDone := make(chan refreshResult, 1)
+	go refreshInto(secondDone, New(secondManager, nil, server.URL), credentials.Pro)
+	first := <-firstDone
+	second := <-secondDone
+	defer first.destroy()
+	defer second.destroy()
+	if first.err != nil || second.err != nil {
+		t.Fatalf("cross-manager refresh errors = %v / %v", first.err, second.err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("OAuth rotations = %d, want one cross-process rotation", calls.Load())
+	}
+	for index, result := range []refreshResult{first, second} {
+		if result.credential == nil || result.credential.Generation != initial.Generation+1 ||
+			!bytes.Equal(result.credential.RefreshToken, []byte(rotatedRefresh)) ||
+			result.credential.Status != credentials.StatusOK {
+			t.Fatalf("result %d did not observe the single committed rotation", index+1)
+		}
+	}
+}
+
+func TestStalePermanentRefreshCannotQuarantineNewerGeneration(t *testing.T) {
+	firstManager, secondManager, initial := sharedCredentialManagers(t, credentials.Pro)
+	defer initial.Destroy()
+	newAccess, newRefresh, newID := token(t), token(t), token(t)
+	var endpointCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		endpointCalls.Add(1)
+		updated, err := secondManager.UpdateTokens(
+			context.Background(), credentials.Pro, initial.Generation,
+			[]byte(newAccess), []byte(newRefresh), []byte(newID),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated.Destroy()
+		return emptyResponse(http.StatusUnauthorized), nil
+	})}
+
+	after, err := New(firstManager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatalf("stale permanent response overrode newer generation: %v", err)
+	}
+	defer after.Destroy()
+	if endpointCalls.Load() != 1 || after.Generation != initial.Generation+1 ||
+		after.Status != credentials.StatusOK || !bytes.Equal(after.RefreshToken, []byte(newRefresh)) {
+		t.Fatal("newer valid credential generation was not preserved")
+	}
+}
+
+func TestSuccessfulStaleRefreshReturnsNewerGeneration(t *testing.T) {
+	firstManager, secondManager, initial := sharedCredentialManagers(t, credentials.Pro)
+	defer initial.Destroy()
+	newAccess, newRefresh, newID := token(t), token(t), token(t)
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		updated, err := secondManager.UpdateTokens(
+			context.Background(), credentials.Pro, initial.Generation,
+			[]byte(newAccess), []byte(newRefresh), []byte(newID),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated.Destroy()
+		return successResponse(t), nil
+	})}
+
+	after, err := New(firstManager, client, "https://oauth.test/token").Refresh(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatalf("stale successful response did not yield newer generation: %v", err)
+	}
+	defer after.Destroy()
+	if after.Generation != initial.Generation+1 || after.Status != credentials.StatusOK ||
+		!bytes.Equal(after.RefreshToken, []byte(newRefresh)) {
+		t.Fatal("concurrent credential update was not preserved after stale success")
+	}
+}
+
 func TestCanceledSingleflightLeaderDoesNotPoisonLiveWaiter(t *testing.T) {
 	manager, _, initial := credentialManager(t, credentials.Pro)
 	initial.Destroy()
@@ -718,6 +837,42 @@ func TestDoRetriesOne401OnceAndDoesNotRefreshOtherStatuses(t *testing.T) {
 	}
 }
 
+func TestDoDoesNotRefreshGenerationThatChangedAfter401(t *testing.T) {
+	firstManager, secondManager, initial := sharedCredentialManagers(t, credentials.Pro)
+	defer initial.Destroy()
+	newAccess, newRefresh, newID := token(t), token(t), token(t)
+	var refreshCalls atomic.Int32
+	refresher := New(firstManager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		refreshCalls.Add(1)
+		return successResponse(t), nil
+	})}, "https://oauth.test/token")
+	var sends atomic.Int32
+	response, err := refresher.Do(context.Background(), credentials.Pro, func(_ context.Context, credential *credentials.Credential) (*http.Response, error) {
+		if sends.Add(1) == 1 {
+			updated, updateErr := secondManager.UpdateTokens(
+				context.Background(), credentials.Pro, credential.Generation,
+				[]byte(newAccess), []byte(newRefresh), []byte(newID),
+			)
+			if updateErr != nil {
+				t.Fatal(updateErr)
+			}
+			updated.Destroy()
+			return emptyResponse(http.StatusUnauthorized), nil
+		}
+		if credential.Generation != initial.Generation+1 || !bytes.Equal(credential.RefreshToken, []byte(newRefresh)) {
+			t.Fatal("401 retry did not use the already-rotated credential")
+		}
+		return emptyResponse(http.StatusOK), nil
+	})
+	if err != nil || response == nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("generation-aware 401 retry response=%v err=%v", responseStatus(response), err)
+	}
+	_ = response.Body.Close()
+	if sends.Load() != 2 || refreshCalls.Load() != 0 {
+		t.Fatalf("generation-aware retry sends=%d refreshes=%d, want 2/0", sends.Load(), refreshCalls.Load())
+	}
+}
+
 func TestDoSecond401MarksOnlySelectedSubscriptionNeedsReauth(t *testing.T) {
 	manager, _, initial := credentialManager(t, credentials.Pro, credentials.Enterprise)
 	initial.Destroy()
@@ -749,6 +904,41 @@ func TestDoSecond401MarksOnlySelectedSubscriptionNeedsReauth(t *testing.T) {
 	}
 	if statuses[0].Status != credentials.StatusOK || statuses[1].Status != credentials.StatusNeedsReauth {
 		t.Fatal("second Enterprise 401 changed the wrong subscription")
+	}
+}
+
+func TestDoStaleSecond401CannotQuarantineNewerGeneration(t *testing.T) {
+	firstManager, secondManager, initial := sharedCredentialManagers(t, credentials.Pro)
+	defer initial.Destroy()
+	refresher := New(firstManager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return successResponse(t), nil
+	})}, "https://oauth.test/token")
+	var sends atomic.Int32
+	response, err := refresher.Do(context.Background(), credentials.Pro, func(_ context.Context, credential *credentials.Credential) (*http.Response, error) {
+		if sends.Add(1) == 1 {
+			return emptyResponse(http.StatusUnauthorized), nil
+		}
+		updated, updateErr := secondManager.UpdateTokens(
+			context.Background(), credentials.Pro, credential.Generation,
+			[]byte(token(t)), []byte(token(t)), []byte("x."+token(t)+".y"),
+		)
+		if updateErr != nil {
+			t.Fatal(updateErr)
+		}
+		updated.Destroy()
+		return emptyResponse(http.StatusUnauthorized), nil
+	})
+	if response != nil || !errors.Is(err, ErrCredentialSuperseded) {
+		t.Fatalf("stale second 401 result response=%v err=%v, want superseded credential", responseStatus(response), err)
+	}
+	after, err := firstManager.Snapshot(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Destroy()
+	if after.Generation != initial.Generation+2 || after.Status != credentials.StatusOK {
+		t.Fatalf("newer generation after stale second 401 = %d/%s, want %d/ok",
+			after.Generation, after.Status, initial.Generation+2)
 	}
 }
 
@@ -1064,4 +1254,59 @@ func responseStatus(response *http.Response) int {
 		return 0
 	}
 	return response.StatusCode
+}
+
+type refreshResult struct {
+	credential *credentials.Credential
+	err        error
+}
+
+func (result refreshResult) destroy() {
+	if result.credential != nil {
+		result.credential.Destroy()
+	}
+}
+
+func refreshInto(results chan<- refreshResult, refresher *Refresher, subscription credentials.Subscription) {
+	credential, err := refresher.Refresh(context.Background(), subscription)
+	results <- refreshResult{credential: credential, err: err}
+}
+
+func sharedCredentialManagers(t *testing.T, subscription credentials.Subscription) (*credentials.Manager, *credentials.Manager, *credentials.Credential) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstDatabase, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = firstDatabase.Close() })
+	firstManager, err := credentials.Open(context.Background(), firstDatabase, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := authDocument(t)
+	path := filepath.Join(t.TempDir(), string(subscription)+".json")
+	if err := os.WriteFile(path, document, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := firstManager.ImportFile(context.Background(), subscription, path); err != nil {
+		t.Fatal(err)
+	}
+	secondDatabase, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = secondDatabase.Close() })
+	secondManager, err := credentials.Open(context.Background(), secondDatabase, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := firstManager.Snapshot(context.Background(), subscription)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return firstManager, secondManager, initial
 }

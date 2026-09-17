@@ -535,6 +535,33 @@ func TestProviderAuthFailureOverflowsBareWithoutStrikeButPinnedReturns401(t *tes
 	}
 }
 
+func TestCredentialGenerationChangeDoesNotStrikeOrOverflow(t *testing.T) {
+	var proCalls, enterpriseCalls int
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls++
+			if request.OnAttempt != nil {
+				request.OnAttempt()
+			}
+			return nil, &codex.ProviderError{Kind: codex.ErrorCredentialChanged}
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls++
+			return &sliceStream{frames: textFrames("must not overflow", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusServiceUnavailable || proCalls != 1 || enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
+		t.Fatalf("credential change response=%d calls=%d/%d strikes=%d body=%s",
+			response.Code, proCalls, enterpriseCalls, h.breaker.StrikeCount(), response.Body.String())
+	}
+	if response.Header().Get("X-Codex-Proxy-Subscription") != "pro" || response.Header().Get("X-Codex-Proxy-Upstream-Attempts") != "2" ||
+		!strings.Contains(response.Body.String(), `"type":"api_error"`) {
+		t.Fatalf("credential change evidence headers=%#v body=%s", response.Header(), response.Body.String())
+	}
+}
+
 func TestProviderAttemptExhaustionRetainsProviderOrigin(t *testing.T) {
 	clients := map[credentials.Subscription]surface.StreamResponses{
 		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {

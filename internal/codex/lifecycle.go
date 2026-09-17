@@ -208,29 +208,48 @@ func (l *Lifecycle) closeIdleConnections() {
 func (l *Lifecycle) probe(parent context.Context, subscription credentials.Subscription, client CatalogRefresher) error {
 	ctx, cancel := context.WithTimeout(parent, l.probeTimeout)
 	defer cancel()
-	_, err := client.RefreshCatalog(ctx)
-	plan := l.plan(subscription)
+	before, err := l.manager.Snapshot(ctx, subscription)
+	if err != nil {
+		return errors.New("load subscription state for probe")
+	}
+	expectedGeneration := before.Generation
+	expectedStatus := before.Status
+	before.Destroy()
+	_, err = client.RefreshCatalog(ctx)
 	if err == nil {
-		if markErr := l.manager.MarkOK(context.WithoutCancel(ctx), subscription); markErr != nil {
+		if markErr := l.manager.MarkOKIfState(context.WithoutCancel(ctx), subscription, expectedGeneration, expectedStatus); markErr != nil && !errors.Is(markErr, credentials.ErrStateChanged) {
 			return errors.New("persist successful subscription probe")
 		}
-		return l.registry.Set(string(subscription), credentials.StatusOK, plan)
+		return l.syncRegistry(context.WithoutCancel(ctx), subscription)
 	}
 	if authFailure(err) {
-		if markErr := l.manager.MarkNeedsReauth(context.WithoutCancel(ctx), subscription); markErr != nil {
+		if markErr := l.manager.MarkNeedsReauthIfState(context.WithoutCancel(ctx), subscription, expectedGeneration, expectedStatus); markErr != nil && !errors.Is(markErr, credentials.ErrStateChanged) {
 			return errors.New("persist failed subscription authentication")
 		}
-		if setErr := l.registry.Set(string(subscription), credentials.StatusNeedsReauth, plan); setErr != nil {
+		if setErr := l.syncRegistry(context.WithoutCancel(ctx), subscription); setErr != nil {
 			return setErr
 		}
 		l.warn(fmt.Sprintf("subscription=%s catalog_probe=auth", subscription))
 		return nil
 	}
-	if setErr := l.registry.Set(string(subscription), "unknown", plan); setErr != nil {
+	if setErr := l.registry.Set(string(subscription), "unknown", l.plan(subscription)); setErr != nil {
 		return setErr
 	}
 	l.warn(fmt.Sprintf("subscription=%s catalog_probe=unknown", subscription))
 	return nil
+}
+
+func (l *Lifecycle) syncRegistry(ctx context.Context, subscription credentials.Subscription) error {
+	statuses, err := l.manager.Statuses(ctx)
+	if err != nil {
+		return errors.New("load durable subscription state")
+	}
+	for _, status := range statuses {
+		if status.Subscription == subscription {
+			return l.registry.Set(string(subscription), status.Status, status.Plan)
+		}
+	}
+	return errors.New("durable subscription state unavailable")
 }
 
 func (l *Lifecycle) plan(subscription credentials.Subscription) string {

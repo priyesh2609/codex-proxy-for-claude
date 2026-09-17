@@ -32,6 +32,7 @@ var (
 	ErrPermanentRefresh     = errors.New("OAuth refresh permanently rejected")
 	ErrTransientRefresh     = errors.New("OAuth refresh temporarily unavailable")
 	ErrAuthStatePersistence = errors.New("persist authentication state")
+	ErrCredentialSuperseded = errors.New("credential changed during authenticated request")
 )
 
 type Refresher struct {
@@ -47,6 +48,7 @@ type refreshCall struct {
 	done           chan struct{}
 	err            error
 	leaderCanceled bool
+	generation     int64
 }
 
 func New(manager *credentials.Manager, client *http.Client, endpoint string) *Refresher {
@@ -116,6 +118,19 @@ func boundedDuration(value, maximum time.Duration) time.Duration {
 }
 
 func (r *Refresher) Refresh(ctx context.Context, subscription credentials.Subscription) (*credentials.Credential, error) {
+	return r.refresh(ctx, subscription, nil)
+}
+
+func (r *Refresher) refreshExpected(ctx context.Context, subscription credentials.Subscription, expectedGeneration int64, expectedStatus string) (*credentials.Credential, error) {
+	return r.refresh(ctx, subscription, &refreshExpectation{generation: expectedGeneration, status: expectedStatus})
+}
+
+type refreshExpectation struct {
+	generation int64
+	status     string
+}
+
+func (r *Refresher) refresh(ctx context.Context, subscription credentials.Subscription, expected *refreshExpectation) (*credentials.Credential, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -127,7 +142,20 @@ func (r *Refresher) Refresh(ctx context.Context, subscription credentials.Subscr
 			r.inflight[subscription] = call
 			r.mu.Unlock()
 
-			call.err = r.refreshOnce(ctx, subscription)
+			if expected == nil {
+				current, err := r.credentials.Snapshot(ctx, subscription)
+				if err != nil {
+					call.err = err
+				} else {
+					call.generation = current.Generation
+					currentStatus := current.Status
+					current.Destroy()
+					call.err = r.refreshOnce(ctx, subscription, call.generation, currentStatus)
+				}
+			} else {
+				call.generation = expected.generation
+				call.err = r.refreshOnce(ctx, subscription, expected.generation, expected.status)
+			}
 			if call.err != nil && ctx.Err() != nil && errors.Is(call.err, ctx.Err()) {
 				call.leaderCanceled = true
 			}
@@ -152,22 +180,53 @@ func (r *Refresher) Refresh(ctx context.Context, subscription credentials.Subscr
 				if call.leaderCanceled {
 					continue
 				}
-				return nil, call.err
+				if expected == nil || call.generation == expected.generation {
+					return nil, call.err
+				}
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			return r.credentials.Snapshot(ctx, subscription)
+			current, err := r.credentials.Snapshot(ctx, subscription)
+			if err != nil {
+				return nil, err
+			}
+			if expected == nil {
+				return current, nil
+			}
+			if current.Generation != expected.generation {
+				return current, nil
+			}
+			if expected.status != credentials.StatusNeedsReauth && current.Status == credentials.StatusNeedsReauth {
+				current.Destroy()
+				return nil, ErrPermanentRefresh
+			}
+			if call.generation == expected.generation {
+				return current, nil
+			}
+			current.Destroy()
 		}
 	}
 }
 
-func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Subscription) error {
-	current, err := r.credentials.Snapshot(ctx, subscription)
-	if err != nil {
-		return err
-	}
-	defer current.Destroy()
+func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Subscription, expectedGeneration int64, expectedStatus string) error {
+	return r.credentials.WithRefreshLock(ctx, subscription, func() error {
+		current, err := r.credentials.Snapshot(ctx, subscription)
+		if err != nil {
+			return err
+		}
+		defer current.Destroy()
+		if current.Generation != expectedGeneration {
+			return nil
+		}
+		if expectedStatus != credentials.StatusNeedsReauth && current.Status == credentials.StatusNeedsReauth {
+			return ErrPermanentRefresh
+		}
+		return r.refreshCurrent(ctx, subscription, current)
+	})
+}
+
+func (r *Refresher) refreshCurrent(ctx context.Context, subscription credentials.Subscription, current *credentials.Credential) error {
 	body, err := json.Marshal(struct {
 		ClientID     string `json:"client_id"`
 		GrantType    string `json:"grant_type"`
@@ -198,7 +257,7 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized {
-		return r.permanentFailure(ctx, subscription)
+		return r.permanentFailure(ctx, subscription, current.Generation)
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody+1))
 	if err != nil {
@@ -215,7 +274,7 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 	defer zero(responseBody)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if permanentResponse(response.StatusCode, responseBody) {
-			return r.permanentFailure(ctx, subscription)
+			return r.permanentFailure(ctx, subscription, current.Generation)
 		}
 		return ErrTransientRefresh
 	}
@@ -257,6 +316,9 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 		refresh,
 		id,
 	)
+	if errors.Is(err, credentials.ErrGenerationChanged) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -264,8 +326,10 @@ func (r *Refresher) refreshOnce(ctx context.Context, subscription credentials.Su
 	return nil
 }
 
-func (r *Refresher) permanentFailure(ctx context.Context, subscription credentials.Subscription) error {
-	if err := r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription); err != nil {
+func (r *Refresher) permanentFailure(ctx context.Context, subscription credentials.Subscription, expectedGeneration int64) error {
+	if err := r.credentials.MarkNeedsReauthIfGeneration(context.WithoutCancel(ctx), subscription, expectedGeneration); errors.Is(err, credentials.ErrGenerationChanged) {
+		return nil
+	} else if err != nil {
 		return errors.Join(ErrPermanentRefresh, ErrAuthStatePersistence)
 	}
 	return ErrPermanentRefresh
@@ -339,6 +403,8 @@ func (r *Refresher) Do(ctx context.Context, subscription credentials.Subscriptio
 	if err != nil {
 		return nil, err
 	}
+	failedGeneration := credential.Generation
+	failedStatus := credential.Status
 	response, err := send(ctx, credential)
 	credential.Destroy()
 	if err != nil {
@@ -351,7 +417,7 @@ func (r *Refresher) Do(ctx context.Context, subscription credentials.Subscriptio
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	refreshed, err := r.Refresh(ctx, subscription)
+	refreshed, err := r.refreshExpected(ctx, subscription, failedGeneration, failedStatus)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +427,10 @@ func (r *Refresher) Do(ctx context.Context, subscription credentials.Subscriptio
 		return response, err
 	}
 	if response != nil && response.StatusCode == http.StatusUnauthorized {
-		if err := r.credentials.MarkNeedsReauth(context.WithoutCancel(ctx), subscription); err != nil {
+		if err := r.credentials.MarkNeedsReauthIfGeneration(context.WithoutCancel(ctx), subscription, refreshed.Generation); errors.Is(err, credentials.ErrGenerationChanged) {
+			discardAndClose(response.Body)
+			return nil, ErrCredentialSuperseded
+		} else if err != nil {
 			discardAndClose(response.Body)
 			return nil, ErrAuthStatePersistence
 		}

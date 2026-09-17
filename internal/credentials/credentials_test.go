@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"codex-proxy-for-claude/internal/store"
 )
@@ -246,6 +247,95 @@ func TestKeyFileRejectsSymlinkWrongLengthAndConcurrentInitializersConverge(t *te
 	}
 	if len(key) != 32 {
 		t.Fatalf("concurrent key length = %d", len(key))
+	}
+}
+
+func TestRefreshLockIsPerSubscriptionContextAwareAndStrict(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	first := openStore(t, dir)
+	firstManager, err := Open(ctx, first, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := openStore(t, dir)
+	secondManager, err := Open(ctx, second, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- firstManager.WithRefreshLock(ctx, Pro, func() error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+
+	deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := secondManager.WithRefreshLock(deadline, Pro, func() error {
+		t.Fatal("same-subscription refresh lock entered while already held")
+		return nil
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled refresh lock error = %v, want deadline exceeded", err)
+	}
+	if err := secondManager.WithRefreshLock(ctx, Enterprise, func() error { return nil }); err != nil {
+		t.Fatalf("Pro refresh lock blocked Enterprise: %v", err)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+
+	for _, subscription := range []Subscription{Pro, Enterprise} {
+		info, err := os.Lstat(filepath.Join(dir, refreshLockName(subscription)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s refresh lock mode = %v, want regular 0600", subscription, info.Mode())
+		}
+	}
+}
+
+func TestRefreshLockRejectsUnsafeFiles(t *testing.T) {
+	for name, prepare := range map[string]func(t *testing.T, path string){
+		"symlink": func(t *testing.T, path string) {
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(target, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"group readable": func(t *testing.T, path string) {
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o640); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			database := openStore(t, dir)
+			manager, err := Open(ctx, database, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepare(t, filepath.Join(dir, refreshLockName(Pro)))
+			if err := manager.WithRefreshLock(ctx, Pro, func() error { return nil }); err == nil {
+				t.Fatal("unsafe refresh lock was accepted")
+			}
+		})
 	}
 }
 

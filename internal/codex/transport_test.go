@@ -720,6 +720,14 @@ func TestProviderErrorClassificationAndRetryTiming(t *testing.T) {
 	}
 }
 
+func TestSupersededCredentialIsNotClassifiedAsTransportFailure(t *testing.T) {
+	err := classifyOperationError(oauth.ErrCredentialSuperseded)
+	var provider *ProviderError
+	if !errors.As(err, &provider) || provider.Kind != ErrorCredentialChanged || provider.StatusCode != 0 {
+		t.Fatalf("superseded credential classification = %#v", err)
+	}
+}
+
 func TestProviderErrorsNeverIncludeBodyOrEitherIdentity(t *testing.T) {
 	_, manager, secrets := testManager(t, credentials.Pro, credentials.Enterprise)
 	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {

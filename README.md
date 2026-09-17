@@ -50,6 +50,12 @@ for `pro` and `enterprise`. Enterprise upstream metadata may call the plan
 subscriptions. Overflow can move to Enterprise when Pro is unavailable, but it
 drops Pro reasoning continuity before doing so.
 
+OAuth rotation is serialized per data directory and subscription, including
+across `serve`, `auth probe`, and multiple local server processes. Persistent
+`oauth-refresh-<subscription>.lock` files are ordinary `0600` coordination
+files; do not remove or replace them while any process uses that data directory.
+The kernel releases a held advisory lock if its owning process exits.
+
 Source credential JSON files are read-only import inputs. They are never copied,
 modified, deleted, logged, or committed. Imported tokens are encrypted in a
 custom SQLite store. There is no shared `CODEX_HOME` and no proxy-managed
@@ -232,7 +238,9 @@ DATA_DIR='<absolute-data-dir>' ./bin/codex-proxy auth status
 
 `auth probe --subscription <pro|enterprise>` performs a live OAuth refresh and
 updates encrypted state; reserve it for an intentional operator check. It is
-not a login command and it does not read or modify the source auth file.
+not a login command and it does not read or modify the source auth file. A probe
+may safely overlap a running server because refresh rotation is serialized for
+that subscription; Pro and Enterprise retain independent locks.
 
 ## Issue and manage a client key
 

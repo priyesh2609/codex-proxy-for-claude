@@ -359,6 +359,16 @@ Import is atomic and advances only the selected subscription's generation. The
 source file remains read-only. `auth probe --subscription <name>` is a live
 refresh operation, not reauthentication; use it only intentionally.
 
+Refresh operations use persistent `0600` advisory-lock files in the data
+directory, one for Pro and one for Enterprise. This serializes token rotation
+across the running server, `auth probe`, and any second local server process
+sharing that exact data directory without blocking the sibling subscription.
+Do not delete or replace these files while a process is running. A crashed
+process does not leave the lock held; the operating system releases it when the
+descriptor closes. Status transitions are also conditional on the credential
+generation and state observed before a probe, so a delayed failure or success
+cannot quarantine or revive a newer generation.
+
 There is no supported CLI to delete an encrypted subscription row or rotate
 `credentials.key`/`signature.key` in place. Never edit SQLite manually. If a
 master key may be compromised, revoke the upstream sessions, stop the proxy,

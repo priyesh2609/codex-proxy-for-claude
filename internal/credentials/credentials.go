@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"time"
 
 	"codex-proxy-for-claude/internal/store"
@@ -37,6 +38,7 @@ var (
 	ErrDuplicateCredential = errors.New("credential already imported")
 	ErrInvalidCredential   = errors.New("invalid ChatGPT credential input")
 	ErrGenerationChanged   = errors.New("credential generation changed")
+	ErrStateChanged        = errors.New("credential state changed")
 )
 
 type Credential struct {
@@ -75,6 +77,7 @@ type Status struct {
 type Manager struct {
 	database *store.Store
 	key      []byte
+	dataDir  string
 }
 
 func Open(ctx context.Context, database *store.Store, dataDir string) (*Manager, error) {
@@ -85,11 +88,15 @@ func Open(ctx context.Context, database *store.Store, dataDir string) (*Manager,
 	if err := database.QueryRowContext(ctx, "SELECT count(*) FROM encrypted_credentials").Scan(&count); err != nil {
 		return nil, errors.New("inspect encrypted credential store")
 	}
-	key, err := loadOrCreateKey(dataDir, count > 0)
+	absoluteDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, errors.New("resolve credential data directory")
+	}
+	key, err := loadOrCreateKey(absoluteDataDir, count > 0)
 	if err != nil {
 		return nil, err
 	}
-	manager := &Manager{database: database, key: key}
+	manager := &Manager{database: database, key: key, dataDir: absoluteDataDir}
 	rows, err := database.QueryContext(ctx, "SELECT subscription FROM encrypted_credentials ORDER BY subscription")
 	if err != nil {
 		zero(key)
@@ -201,6 +208,75 @@ FROM encrypted_credentials WHERE subscription = ?`, subscription).Scan(
 
 func (m *Manager) MarkNeedsReauth(ctx context.Context, subscription Subscription) error {
 	return m.markStatus(ctx, subscription, StatusNeedsReauth)
+}
+
+func (m *Manager) MarkNeedsReauthIfGeneration(ctx context.Context, subscription Subscription, expectedGeneration int64) error {
+	if err := validateSubscription(subscription); err != nil {
+		return err
+	}
+	result, err := m.database.ExecContext(ctx, `
+UPDATE encrypted_credentials SET status = ?, updated_at = ?
+WHERE subscription = ? AND generation = ?`,
+		StatusNeedsReauth, time.Now().UTC().Format(time.RFC3339Nano), subscription, expectedGeneration)
+	if err != nil {
+		return errors.New("update credential status")
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return errors.New("update credential status")
+	}
+	if changed == 1 {
+		return nil
+	}
+	var generation int64
+	if err := m.database.QueryRowContext(ctx,
+		"SELECT generation FROM encrypted_credentials WHERE subscription = ?", subscription,
+	).Scan(&generation); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotImported
+	} else if err != nil {
+		return errors.New("inspect credential generation")
+	}
+	return ErrGenerationChanged
+}
+
+func (m *Manager) MarkNeedsReauthIfState(ctx context.Context, subscription Subscription, expectedGeneration int64, expectedStatus string) error {
+	return m.markStatusIfState(ctx, subscription, expectedGeneration, expectedStatus, StatusNeedsReauth)
+}
+
+func (m *Manager) MarkOKIfState(ctx context.Context, subscription Subscription, expectedGeneration int64, expectedStatus string) error {
+	return m.markStatusIfState(ctx, subscription, expectedGeneration, expectedStatus, StatusOK)
+}
+
+func (m *Manager) markStatusIfState(ctx context.Context, subscription Subscription, expectedGeneration int64, expectedStatus, status string) error {
+	if err := validateSubscription(subscription); err != nil {
+		return err
+	}
+	if expectedStatus != StatusOK && expectedStatus != StatusNeedsReauth {
+		return ErrStateChanged
+	}
+	result, err := m.database.ExecContext(ctx, `
+UPDATE encrypted_credentials SET status = ?, updated_at = ?
+WHERE subscription = ? AND generation = ? AND status = ?`,
+		status, time.Now().UTC().Format(time.RFC3339Nano), subscription, expectedGeneration, expectedStatus)
+	if err != nil {
+		return errors.New("update credential status")
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return errors.New("update credential status")
+	}
+	if changed == 1 {
+		return nil
+	}
+	var exists int
+	if err := m.database.QueryRowContext(ctx,
+		"SELECT 1 FROM encrypted_credentials WHERE subscription = ?", subscription,
+	).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotImported
+	} else if err != nil {
+		return errors.New("inspect credential state")
+	}
+	return ErrStateChanged
 }
 
 func (m *Manager) MarkOK(ctx context.Context, subscription Subscription) error {

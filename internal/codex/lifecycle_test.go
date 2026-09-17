@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -80,6 +81,78 @@ func TestBootProbeLeavesMissingPendingAndOtherFailuresUnknown(t *testing.T) {
 	statuses := registry.All()
 	if statuses[0].Status != "unknown" || statuses[1].Status != "pending" || enterpriseCalls != 0 {
 		t.Fatalf("boot statuses=%#v enterpriseCalls=%d", statuses, enterpriseCalls)
+	}
+}
+
+func TestProbeAuthFailureCannotQuarantineNewerCredentialGeneration(t *testing.T) {
+	_, manager, _ := testManager(t, credentials.Pro)
+	before, err := manager.Snapshot(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer before.Destroy()
+	newAccess := []byte("newer-access")
+	newRefresh := []byte("newer-refresh")
+	newID := []byte("x.newer-id.y")
+	registry := health.NewRegistry()
+	lifecycle, err := NewLifecycle(manager, registry, map[credentials.Subscription]CatalogRefresher{}, LifecycleOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := probeFunc(func(context.Context) ([]Model, error) {
+		updated, updateErr := manager.UpdateTokens(
+			context.Background(), credentials.Pro, before.Generation, newAccess, newRefresh, newID,
+		)
+		if updateErr != nil {
+			t.Fatal(updateErr)
+		}
+		updated.Destroy()
+		return nil, &ProviderError{StatusCode: http.StatusUnauthorized, Kind: ErrorAuth}
+	})
+	if err := lifecycle.probe(context.Background(), credentials.Pro, client); err != nil {
+		t.Fatal(err)
+	}
+	after, err := manager.Snapshot(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Destroy()
+	if after.Generation != before.Generation+1 || after.Status != credentials.StatusOK ||
+		!bytes.Equal(after.RefreshToken, newRefresh) {
+		t.Fatal("stale lifecycle auth failure quarantined the newer credential")
+	}
+	statuses := registry.All()
+	if len(statuses) != 2 || statuses[0].Name != string(credentials.Pro) || statuses[0].Status != credentials.StatusOK {
+		t.Fatalf("registry did not mirror newer durable state: %#v", statuses)
+	}
+}
+
+func TestProbeSuccessCannotClearConcurrentNeedsReauthState(t *testing.T) {
+	_, manager, _ := testManager(t, credentials.Pro)
+	registry := health.NewRegistry()
+	lifecycle, err := NewLifecycle(manager, registry, map[credentials.Subscription]CatalogRefresher{}, LifecycleOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := probeFunc(func(context.Context) ([]Model, error) {
+		if markErr := manager.MarkNeedsReauth(context.Background(), credentials.Pro); markErr != nil {
+			t.Fatal(markErr)
+		}
+		return []Model{{ID: "gpt"}}, nil
+	})
+	if err := lifecycle.probe(context.Background(), credentials.Pro, client); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := manager.Statuses(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted[0].Status != credentials.StatusNeedsReauth {
+		t.Fatal("stale successful lifecycle probe cleared concurrent needs-reauth state")
+	}
+	statuses := registry.All()
+	if len(statuses) != 2 || statuses[0].Name != string(credentials.Pro) || statuses[0].Status != credentials.StatusNeedsReauth {
+		t.Fatalf("registry did not mirror concurrent durable state: %#v", statuses)
 	}
 }
 
