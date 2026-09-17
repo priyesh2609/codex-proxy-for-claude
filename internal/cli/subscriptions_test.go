@@ -5,8 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,39 +75,119 @@ func TestSubscriptionsHealthAcceptsCompactBreakerStateValues(t *testing.T) {
 }
 
 func TestSubscriptionsHealthProductionFetchIsLoopbackAndBounded(t *testing.T) {
-	t.Setenv("PORT", "14321")
-	var requested bool
-	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		requested = true
-		if request.Method != http.MethodGet || request.URL.String() != "http://127.0.0.1:14321/providers/auth" {
-			t.Fatalf("request = %s %s", request.Method, request.URL)
+	var requested atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requested.Store(true)
+		if request.Method != http.MethodGet || request.URL.Path != "/providers/auth" {
+			t.Errorf("request = %s %s", request.Method, request.URL)
 		}
 		if request.Header.Get("Accept") != "application/json" {
-			t.Fatalf("Accept = %q", request.Header.Get("Accept"))
+			t.Errorf("Accept = %q", request.Header.Get("Accept"))
 		}
-		deadline, ok := request.Context().Deadline()
-		if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 6*time.Second {
-			t.Fatalf("request deadline = %v, ok=%v", deadline, ok)
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body: io.NopCloser(strings.NewReader(`{
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{
   "providers":[{"name":"pro","status":"ok","plan":"pro"},{"name":"enterprise","status":"ok","plan":"business"}],
   "breakers":{"pro:gpt-5.5":{"state":"closed"}}
-}`)),
-		}, nil
-	})}
+}`)
+	}))
+	defer server.Close()
+	setHealthPort(t, server)
 	var stdout, stderr bytes.Buffer
 
-	code := cli.RunWithOptions(context.Background(), []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{HTTPClient: client})
+	code := cli.RunWithOptions(context.Background(), []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{})
 
-	if !requested || code != 0 || stderr.Len() != 0 {
-		t.Fatalf("production fetch requested=%v code=%d stderr=%q", requested, code, stderr.String())
+	if !requested.Load() || code != 0 || stderr.Len() != 0 {
+		t.Fatalf("production fetch requested=%v code=%d stderr=%q", requested.Load(), code, stderr.String())
 	}
 	want := "name\tstatus\tplan\npro\tok\tpro\nenterprise\tok\tbusiness\ntarget\tbreaker\npro:gpt-5.5\tclosed\n"
 	if stdout.String() != want {
 		t.Fatalf("production output = %q, want %q", stdout.String(), want)
+	}
+}
+
+func TestSubscriptionsHealthSnapshotFetcherReceivesBoundedContext(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := cli.RunWithOptions(context.Background(), []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{
+		AuthSnapshot: func(ctx context.Context) ([]byte, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 6*time.Second {
+				t.Fatalf("snapshot deadline = %v, ok=%v", deadline, ok)
+			}
+			return []byte(`{
+  "providers":[{"name":"pro","status":"ok"},{"name":"enterprise","status":"ok"}],
+  "breakers":{}
+}`), nil
+		},
+	})
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("bounded snapshot code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestSubscriptionsHealthProductionFetchRefusesRedirectsDespiteInjectedClient(t *testing.T) {
+	var redirected atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		redirected.Add(1)
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{
+  "providers":[{"name":"pro","status":"ok"},{"name":"enterprise","status":"ok"}],
+  "breakers":{}
+}`)
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, target.URL+"/providers/auth?secret=bearer-token", http.StatusFound)
+	}))
+	defer source.Close()
+	setHealthPort(t, source)
+
+	var stdout, stderr bytes.Buffer
+	code := cli.RunWithOptions(context.Background(), []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{
+		HTTPClient: http.DefaultClient,
+	})
+
+	if code != 1 || stdout.Len() != 0 || stderr.String() != "subscriptions health: snapshot unavailable\n" {
+		t.Fatalf("redirect code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if got := redirected.Load(); got != 0 {
+		t.Fatalf("redirect target calls = %d, want 0", got)
+	}
+}
+
+func TestSubscriptionsHealthProductionFetchBypassesProxyDespiteInjectedClient(t *testing.T) {
+	actual := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{
+  "providers":[{"name":"pro","status":"ok","plan":"pro"},{"name":"enterprise","status":"ok","plan":"business"}],
+  "breakers":{}
+}`)
+	}))
+	defer actual.Close()
+	setHealthPort(t, actual)
+
+	var proxyCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		proxyCalls.Add(1)
+		http.Error(writer, "secret bearer-token", http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	unsafeClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	var stdout, stderr bytes.Buffer
+	code := cli.RunWithOptions(context.Background(), []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{
+		HTTPClient: unsafeClient,
+	})
+
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("proxy bypass code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if got := proxyCalls.Load(); got != 0 {
+		t.Fatalf("proxy calls = %d, want 0", got)
 	}
 }
 
@@ -164,27 +248,22 @@ func TestSubscriptionsHealthNon2xxAndCancellationAreSanitized(t *testing.T) {
 		cancel bool
 	}{
 		{name: "non-2xx", status: http.StatusUnauthorized},
-		{name: "canceled", cancel: true},
+		{name: "canceled", status: http.StatusOK, cancel: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				http.Error(writer, "secret bearer-token response", test.status)
+			}))
+			defer server.Close()
+			setHealthPort(t, server)
 			ctx := context.Background()
 			if test.cancel {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-				if err := request.Context().Err(); err != nil {
-					return nil, errors.New("secret upstream: " + err.Error())
-				}
-				return &http.Response{
-					StatusCode: test.status,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader("secret bearer-token response")),
-				}, nil
-			})}
 			var stdout, stderr bytes.Buffer
-			code := cli.RunWithOptions(ctx, []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{HTTPClient: client})
+			code := cli.RunWithOptions(ctx, []string{"subscriptions", "health"}, &stdout, &stderr, cli.Options{})
 			if code != 1 || stdout.Len() != 0 || stderr.String() != "subscriptions health: snapshot unavailable\n" {
 				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 			}
@@ -192,8 +271,11 @@ func TestSubscriptionsHealthNon2xxAndCancellationAreSanitized(t *testing.T) {
 	}
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
-	return fn(request)
+func setHealthPort(t *testing.T, server *httptest.Server) {
+	t.Helper()
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PORT", port)
 }

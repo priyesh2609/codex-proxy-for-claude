@@ -20,6 +20,9 @@ const (
 	maxHealthSnapshotBytes = 64 << 10
 )
 
+// providerAuthSnapshot is the GET /providers/auth integration contract. The
+// server supplies its live router breaker states; this CLI never constructs a
+// local breaker snapshot.
 type providerAuthSnapshot struct {
 	Providers []providerHealth           `json:"providers"`
 	Breakers  map[string]breakerSnapshot `json:"breakers"`
@@ -66,7 +69,7 @@ func runSubscriptions(ctx context.Context, args []string, stdout, stderr io.Writ
 	fetch := options.AuthSnapshot
 	if fetch == nil {
 		fetch = func(ctx context.Context) ([]byte, error) {
-			return fetchAuthSnapshot(ctx, options.HTTPClient)
+			return fetchAuthSnapshot(ctx)
 		}
 	}
 	payload, err := fetch(requestContext)
@@ -101,7 +104,7 @@ func runSubscriptions(ctx context.Context, args []string, stdout, stderr io.Writ
 	return 0
 }
 
-func fetchAuthSnapshot(ctx context.Context, provided *http.Client) ([]byte, error) {
+func fetchAuthSnapshot(ctx context.Context) ([]byte, error) {
 	port := envOrDefault("PORT", "10001")
 	parsedPort, err := strconv.Atoi(port)
 	if err != nil || parsedPort < 1 || parsedPort > 65535 {
@@ -112,20 +115,18 @@ func fetchAuthSnapshot(ctx context.Context, provided *http.Client) ([]byte, erro
 		return nil, err
 	}
 	request.Header.Set("Accept", "application/json")
-	client := provided
-	if client == nil {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = nil
-		transport.ResponseHeaderTimeout = defaultHealthTimeout
-		transport.MaxResponseHeaderBytes = maxHealthSnapshotBytes
-		client = &http.Client{
-			Transport: transport,
-			Timeout:   defaultHealthTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.ResponseHeaderTimeout = defaultHealthTimeout
+	transport.MaxResponseHeaderBytes = maxHealthSnapshotBytes
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   defaultHealthTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+	defer transport.CloseIdleConnections()
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
