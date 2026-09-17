@@ -497,6 +497,57 @@ func TestResolveAttemptOutcomesMixRateAndServerAs503(t *testing.T) {
 	}
 }
 
+func TestResolveServerAttemptRemainsExcludedAfterConcurrentSuccess(t *testing.T) {
+	harness := newRouterHarness(t, testConfig(), bothCatalogs(), nil)
+	failed, err := harness.router.Resolve(router.Request{Alias: "gpt", Surface: router.SurfaceAnthropic})
+	if err != nil || failed.TargetID != "pro:gpt-5.5" {
+		t.Fatalf("failed Resolve() = %#v, %v", failed, err)
+	}
+	serverOutcome, ok := harness.router.Strike(failed.Permit, router.FailureServer, 0)
+	if !ok {
+		t.Fatal("server outcome was not settled")
+	}
+
+	concurrent, err := harness.router.Resolve(router.Request{Alias: "gpt-pro", Surface: router.SurfaceAnthropic})
+	if err != nil || !harness.router.Success(concurrent.Permit) {
+		t.Fatalf("concurrent success = %#v, %v", concurrent, err)
+	}
+
+	standby, err := harness.router.Resolve(router.Request{
+		Alias: "gpt", Surface: router.SurfaceAnthropic, Attempts: []router.AttemptOutcome{serverOutcome},
+	})
+	if err != nil || standby.TargetID != "enterprise:gpt-5.5" {
+		t.Fatalf("same-request retry = %#v, %v; want Enterprise standby", standby, err)
+	}
+}
+
+func TestResolveRateAttemptRemainsExcludedAnd429AfterConcurrentRecovery(t *testing.T) {
+	harness, clock := newDeterministicRouterHarness(t)
+	failed, err := harness.router.Resolve(router.Request{Alias: "gpt-pro", Surface: router.SurfaceAnthropic})
+	if err != nil {
+		t.Fatalf("failed Resolve() error = %v", err)
+	}
+	rateOutcome, ok := harness.router.Strike(failed.Permit, router.FailureRateLimit, 10*time.Second)
+	if !ok {
+		t.Fatal("rate-limit outcome was not settled")
+	}
+
+	clock.Advance(10 * time.Second)
+	concurrent, err := harness.router.Resolve(router.Request{Alias: "gpt-pro", Surface: router.SurfaceAnthropic})
+	if err != nil || !harness.router.Success(concurrent.Permit) {
+		t.Fatalf("concurrent recovery = %#v, %v", concurrent, err)
+	}
+
+	_, err = harness.router.Resolve(router.Request{
+		Alias: "gpt-pro", Surface: router.SurfaceAnthropic, Attempts: []router.AttemptOutcome{rateOutcome},
+	})
+	var resolveErr *router.ResolveError
+	if !errors.As(err, &resolveErr) || resolveErr.Code != router.ErrorExhausted429 ||
+		resolveErr.Causes["pro:gpt-5.5"] != router.UnavailableRateLimit || resolveErr.RetryAfter != 0 {
+		t.Fatalf("recovered rate outcome error = %#v, %v", resolveErr, err)
+	}
+}
+
 func TestResolveIgnoresMalformedAndStaleAttemptOutcomes(t *testing.T) {
 	harness := newRouterHarness(t, testConfig(), bothCatalogs(), nil)
 	resolved, err := harness.router.Resolve(router.Request{
@@ -507,6 +558,17 @@ func TestResolveIgnoresMalformedAndStaleAttemptOutcomes(t *testing.T) {
 	}
 	if !harness.router.Release(resolved.Permit) {
 		t.Fatal("malformed-outcome route could not be released")
+	}
+	foreign := newRouterHarness(t, testConfig(), bothCatalogs(), nil)
+	foreignOutcome := mustStrike(t, foreign.breaker, "pro:gpt-5.5", router.FailureServer, 0)
+	resolved, err = harness.router.Resolve(router.Request{
+		Alias: "gpt-pro", Surface: router.SurfaceAnthropic, Attempts: []router.AttemptOutcome{foreignOutcome},
+	})
+	if err != nil || resolved.TargetID != "pro:gpt-5.5" {
+		t.Fatalf("foreign outcome Resolve() = %#v, %v", resolved, err)
+	}
+	if !harness.router.Release(resolved.Permit) {
+		t.Fatal("foreign-outcome route could not be released")
 	}
 
 	permit := mustAttempt(t, harness.breaker, "pro:gpt-5.5")

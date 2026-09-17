@@ -75,8 +75,8 @@ type Permit struct {
 func (p Permit) Target() TargetID { return p.target }
 
 // AttemptOutcome is opaque evidence of one successfully settled provider
-// failure. Routers accept only outcomes minted by their own breaker and whose
-// breaker epoch and target generation are still current.
+// failure. It remains valid for per-request exclusion until its breaker is
+// reset, while a newer live breaker failure may refine its classification.
 type AttemptOutcome struct {
 	owner      *Breaker
 	id         uint64
@@ -84,6 +84,7 @@ type AttemptOutcome struct {
 	target     TargetID
 	generation uint64
 	kind       FailureKind
+	retryUntil time.Time
 }
 
 func (o AttemptOutcome) Target() TargetID { return o.target }
@@ -385,7 +386,7 @@ func (b *Breaker) Reset() {
 }
 
 func (b *Breaker) outcome(id uint64, admission admission, c *circuit, kind FailureKind) AttemptOutcome {
-	return AttemptOutcome{
+	outcome := AttemptOutcome{
 		owner:      b,
 		id:         id,
 		epoch:      b.epoch,
@@ -393,10 +394,15 @@ func (b *Breaker) outcome(id uint64, admission admission, c *circuit, kind Failu
 		generation: c.generation,
 		kind:       kind,
 	}
+	if kind == FailureRateLimit {
+		outcome.retryUntil = c.openUntil
+	}
+	return outcome
 }
 
-// classifyOutcome validates an opaque outcome while holding the breaker as
-// the authority for its current failure classification and Retry-After.
+// classifyOutcome validates immutable request history and then overlays any
+// currently active breaker failure. A concurrent recovery cannot erase that a
+// request already attempted the target, while a newer failure still wins.
 func (b *Breaker) classifyOutcome(outcome AttemptOutcome) (TargetID, FailureKind, time.Duration, bool) {
 	if b == nil || outcome.owner != b || outcome.id == 0 || outcome.target == "" ||
 		(outcome.kind != FailureRateLimit && outcome.kind != FailureServer && outcome.kind != FailureTransport) {
@@ -407,24 +413,28 @@ func (b *Breaker) classifyOutcome(outcome AttemptOutcome) (TargetID, FailureKind
 	if outcome.epoch != b.epoch {
 		return "", "", 0, false
 	}
-	c := b.circuits[outcome.target]
-	if c == nil {
-		return "", "", 0, false
-	}
 	now := b.now()
-	b.transition(c, now)
-	if c.generation != outcome.generation || c.failureKind == "" {
-		return "", "", 0, false
-	}
-	kind := c.failureKind
-	if kind != FailureRateLimit && kind != FailureServer && kind != FailureTransport {
-		return "", "", 0, false
-	}
-	var retryAfter time.Duration
-	if kind == FailureRateLimit && c.state == CircuitOpen && c.openUntil.After(now) {
-		retryAfter = c.openUntil.Sub(now)
+	kind := outcome.kind
+	retryAfter := remainingDuration(outcome.retryUntil, now)
+	if c := b.circuits[outcome.target]; c != nil {
+		b.transition(c, now)
+		if c.generation >= outcome.generation &&
+			(c.failureKind == FailureRateLimit || c.failureKind == FailureServer || c.failureKind == FailureTransport) {
+			kind = c.failureKind
+			retryAfter = 0
+			if kind == FailureRateLimit && c.state == CircuitOpen {
+				retryAfter = remainingDuration(c.openUntil, now)
+			}
+		}
 	}
 	return outcome.target, kind, retryAfter, true
+}
+
+func remainingDuration(until, now time.Time) time.Duration {
+	if until.After(now) {
+		return until.Sub(now)
+	}
+	return 0
 }
 
 func (b *Breaker) settle(permit Permit) (admission, *circuit, bool) {
