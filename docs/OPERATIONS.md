@@ -19,8 +19,9 @@ With the default `DATA_DIR=./data`, the runtime state is:
 | `./data/signature.key` | `0600` | Yes; keep signature behavior stable across restarts. |
 
 For a custom location, replace `./data` with the exact absolute `DATA_DIR`.
-Source Pro and Enterprise `auth.json` files are not part of proxy state and are
-never changed or removed by this runbook.
+The Pro source `/Users/ppatel/.codex/auth.json` and Enterprise source
+`/Users/ppatel/.codex/auth.accel.json` are not part of proxy state and are never
+changed or removed by this runbook.
 
 ## Safe shutdown
 
@@ -130,9 +131,12 @@ When a provider reports `needs-reauth`:
 1. Reauthenticate the intended Pro or Enterprise source outside the proxy.
 2. Confirm the other subscription still uses a distinct source file and
    account.
-3. Re-run `auth import` for only the affected subscription and its exact changed
-   `auth.json` path.
-4. Check `auth status`, then let `serve` perform its non-inference boot probe.
+3. Stop `serve` cleanly and verify the process has exited.
+4. Re-run `auth import` for only the affected subscription and its exact changed
+   source path.
+5. Check `auth status`, then restart `serve` with the reviewed config so its
+   boot probe reloads the selected subscription immediately. Waiting for the
+   next configured probe is valid but not the preferred operator path.
 
 Import is atomic and advances only the selected subscription's generation. The
 source file remains read-only. `auth probe --subscription <name>` is a live
@@ -154,8 +158,10 @@ and re-import both accounts under an explicitly reviewed incident plan.
 - Before permanent destruction, verify a restore from the intended backup,
   revoke all `cdx_` IDs and upstream sessions, and obtain explicit owner
   approval for the exact data and backup paths.
-- Never delete, rename, chmod, or rewrite either source `auth.json` as part of
-  proxy cleanup.
-- Logs and usage inside SQLite follow `settings.log_retention` and
-  `settings.usage_retention`; raw prompts and secret material must never be
-  retained.
+- Never delete, rename, chmod, or rewrite either source credential file as part
+  of proxy cleanup.
+- The intended final policy prunes logs and usage at startup and periodically
+  according to `settings.log_retention` and `settings.usage_retention`.
+  Validate both pruning paths on the integrated release; configured durations
+  alone are not deletion evidence. Raw prompts and secret material must never
+  be retained.

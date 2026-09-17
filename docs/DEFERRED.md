@@ -20,12 +20,12 @@ design and security review.
 | Token quota / budget enforcement | `settings.budget.*` parses; `amount: 0` is off and nonzero values are not enforced. | Precise token window, warning/block semantics, overflow behavior, and accounting tests. |
 | `prompt_cache_options.ttl` | Omitted from upstream requests, as frozen in Phase 0. | Live provider proof and cache-key regression tests. |
 | Catalog union cache | `settings.catalog_union_ttl` is reserved and unused. Catalogs remain subscription-local. | Isolation-safe union semantics and stale-catalog recovery. |
-| Non-empty denylist enforcement | The v1 operator config keeps `denylist: []`. | Matching semantics and alias/model-list consistency tests. |
+| Reviewed non-empty denylist policy | Router enforcement already uses exact model-ID matching; the checked-in operator policy is `denylist: []`. | Select reviewed model IDs and validate the resulting alias/model lists before shipping a non-empty policy. |
 | Debug CLI | No `debug on`, `debug off`, or `debug status`. | Time-bounded state, authorization, redaction, and safe defaults. |
 | Debug body capture | No request/response body capture. YAML and env names do not enable it. | Double gate, byte cap, comprehensive token/account/reasoning redaction, retention, and tests. |
 | Request-log query / live SSE tail | No live-tail/admin stream. | Loopback admin authentication, backpressure, redaction, and bounded retention. |
 | `ADMIN_KEY` | Unused because the optional admin HTTP surface is absent. | Independent secret lifecycle and route authorization. |
-| Proxy OAuth login / device code | Import-only. The operator authenticates Codex outside the proxy and imports a read-only `auth.json`. | Browser/device-code UX, strict subscription isolation, and secret-file safety review. |
+| Proxy OAuth login / device code | Import-only. The operator authenticates Codex outside the proxy and imports a read-only credential JSON file. | Browser/device-code UX, strict subscription isolation, and secret-file safety review. |
 | Proxy `reauth` / `logout` | Reauthentication is external followed by re-import; no proxy command deletes credential rows or source files. | Atomic replacement/deletion semantics, rollback, and sibling-isolation tests. |
 | `--strict-plan` | Plan labels are observational hints. Enterprise may report upstream `business`. | Exact accepted-plan mapping and recovery UX. |
 | Credential/signature master-key rotation command | No in-place key rotation CLI. | Transactional re-encryption, crash recovery, backup compatibility, and compromise procedure. |

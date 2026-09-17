@@ -50,7 +50,7 @@ for `pro` and `enterprise`. Enterprise upstream metadata may call the plan
 subscriptions. Overflow can move to Enterprise when Pro is unavailable, but it
 drops Pro reasoning continuity before doing so.
 
-Source `auth.json` files are read-only import inputs. They are never copied,
+Source credential JSON files are read-only import inputs. They are never copied,
 modified, deleted, logged, or committed. Imported tokens are encrypted in a
 custom SQLite store. There is no shared `CODEX_HOME` and no proxy-managed
 login, reauthentication, or logout flow.
@@ -74,9 +74,7 @@ The client-facing v1 routes are:
 The checked-in aliases are `gpt-pro`, `gpt-ent`, and `gpt`. Clients cannot send
 a raw `subscription:model` target. The commands `codex-proxy subscriptions
 health` and `codex-proxy usage summary`, and the Anthropic routes above, are the
-approved final v1 contract. An intermediate phase checkout may not expose all
-of them until the integration branch is assembled; do not substitute invented
-flags or route names.
+final v1 contract; do not substitute other flags or route names.
 
 ## Prerequisites, build, and test
 
@@ -128,7 +126,7 @@ keep the positive defaults unless a later release documents otherwise.
 | `aliases.<name>.targets[].target` | Exact `pro:<model-id>` or `enterprise:<model-id>`. | Empty/malformed targets are rejected. |
 | `aliases.<name>.targets[].weight` | Primary/standby classification. Positive targets are even-picked in v1. | `0` is standby and is used only when every positive target is unavailable. Negative is rejected. Values are not proportional weights; weighted SWRR is deferred. |
 | `aliases.<name>.surfaces` | Surface allowlist. | Only `anthropic` is accepted. Use `[anthropic]`; do not use omission as a disable switch. |
-| `denylist` | Model IDs filtered after catalog membership. | Keep `[]` in v1; non-empty enforcement is deferred. |
+| `denylist` | Exact model IDs filtered after catalog membership. | Exact matching is enforced. The checked-in policy is `[]`; selecting and shipping a reviewed non-empty policy is deferred. |
 | `settings.keepalive_interval` | Periodic independent subscription probes. | `0`, `0s`, or a negative duration disables only periodic keepalive; startup probes still run. |
 | `settings.models_refresh` | Periodic per-subscription catalog refresh. | `0`, `0s`, or a negative duration disables the periodic refresh; startup probing remains. |
 | `settings.catalog_union_ttl` | Reserved catalog-union lifetime. | Accepted but unused in v1; zero has no runtime effect. |
@@ -145,8 +143,8 @@ keep the positive defaults unless a later release documents otherwise.
 | `settings.circuit_jitter_fraction` | Randomizes reopen timing. | `0` removes jitter; it does not disable the breaker. |
 | `settings.affinity_idle_ttl` | Idle lifetime for multi-target session affinity and in-memory continuity state. | Use a positive duration. Zero is not a supported way to disable isolation or affinity. |
 | `settings.log_format` | Structured log formatting policy. | Use `auto`; empty has no documented meaning. |
-| `settings.usage_retention` | Usage-row retention duration; default `13152h` (about 18 months). | Use a positive duration; zero has no approved keep-forever meaning. |
-| `settings.log_retention` | Request-log retention duration; default `720h` (30 days). | Use a positive duration; zero has no approved keep-forever meaning. |
+| `settings.usage_retention` | Intended final usage-row pruning horizon; default `13152h` (about 18 months). | Use a positive duration; zero has no approved keep-forever meaning. Startup and periodic pruning must be validated on the integrated release. |
+| `settings.log_retention` | Intended final request-log pruning horizon; default `720h` (30 days). | Use a positive duration; zero has no approved keep-forever meaning. Startup and periodic pruning must be validated on the integrated release. |
 | `settings.rate_limits.global_concurrency` | Cross-subscription in-flight cap. | `0` means unlimited; negative is rejected. |
 | `settings.rate_limits.global_rpm` | Cross-subscription requests-per-minute cap. | `0` means unlimited; negative is rejected. |
 | `settings.budget.unit` | Reserved token-budget unit. | Keep empty while `amount` is zero. Budget enforcement is deferred. |
@@ -222,7 +220,9 @@ strict ChatGPT credential shape, encrypts it before persistence, and performs
 the database update atomically. It rejects the same source bytes or account
 identity across subscriptions. Re-importing changed credentials into the same
 subscription advances that subscription's generation without touching its
-sibling.
+sibling. If `serve` is running, stop it cleanly before re-import and restart it
+afterward so the boot probe reloads the selected subscription immediately;
+waiting for its next configured probe is valid but not preferred operationally.
 
 Inspect masked local state without making an inference call:
 
@@ -293,10 +293,24 @@ PORT='10001' ./bin/codex-proxy subscriptions health
 ## Claude Code recipes
 
 These recipes are command-scoped and make no change to global Claude or Codex
-settings. The installed CLI was checked for `--bare`, `-p`/`--print`,
-`--output-format stream-json`, `--model`, and `--effort`. `--bare` prevents
-OAuth/keychain reads and skips user/project customization; provide any required
-context explicitly.
+settings. The locally installed Claude Code `2.1.273` help and argument parser
+were checked without inference.
+
+In that version, `--bare` is minimal mode: it skips hooks, LSP, plugin sync,
+attribution, auto-memory, background prefetches, keychain reads, and automatic
+`CLAUDE.md` discovery, and sets `CLAUDE_CODE_SIMPLE=1`. Anthropic authentication
+is strictly `ANTHROPIC_API_KEY` or an explicitly supplied `apiKeyHelper`; OAuth
+and keychain auth are never read. Skills can still resolve in bare mode, so the
+commands below also use `--disable-slash-commands`. Required context must be
+provided explicitly.
+
+The public connection profiles remain:
+
+| Profile | Command-scoped base URL | Explicit model | Live-use budget |
+|---|---|---|---|
+| Pro pin | `http://127.0.0.1:10001/s/pro/anthropic` | `gpt-pro` | Routine testing, repeated regression, cancellation, Claude CLI, and Agent SDK. |
+| Enterprise pin | `http://127.0.0.1:10001/s/enterprise/anthropic` | `gpt-ent` | Exactly one controlled final-gate sequence; do not use for routine examples or retries. |
+| Overflow | `http://127.0.0.1:10001/anthropic` | `gpt` | Exactly one controlled final-gate failover sequence. |
 
 Load the plaintext-once client key into a non-exported shell variable using a
 hidden prompt. The key itself is not written into shell history:
@@ -306,55 +320,68 @@ read -r -s 'CODEX_PROXY_CLIENT_KEY?codex-proxy client key: '
 echo
 ```
 
-### Personal: Pro only
+### Pro-only text and cancellation command
 
 ```bash
 ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
 ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
-claude --bare -p '<prompt>' --output-format stream-json --model 'gpt-pro'
+claude --bare -p '<prompt>' --output-format stream-json \
+  --model 'gpt-pro' \
+  --effort medium \
+  --restricted \
+  --tools "" \
+  --allowed-tools "" \
+  --disallowed-tools 'Bash,Edit,Read' \
+  --permission-prompts none \
+  --no-session-persistence \
+  --disable-slash-commands \
+  --no-chrome
 ```
 
-### Work: Enterprise only
+Use this Pro-pinned form for text-only checks, repeated live regression, and
+the cancellation check. For cancellation, interrupt this one in-flight Pro
+request with `Ctrl-C`; never spend the cancellation check on Enterprise or the
+overflow alias.
+
+The tool policy is deliberately redundant and least-privilege:
+
+| Scenario | Recommended CLI policy |
+|---|---|
+| Text-only or cancellation | `--restricted --tools "" --allowed-tools "" --disallowed-tools 'Bash,Edit,Read' --permission-prompts none` |
+| Controlled read-only tool loop | Run from an isolated directory containing only the non-secret fixture, then use `--restricted --tools 'Read' --allowed-tools 'Read' --disallowed-tools 'Bash,Edit' --permission-prompts none`. |
+
+`--tools` defines what is exposed, `--allowed-tools` pre-approves only that
+subset, and `--disallowed-tools` is an explicit deny belt. `--restricted`
+removes code-running tools and confines file tools to the working directories;
+do not add `--add-dir` for the smoke. The only Enterprise tool-loop command is
+the single final-gate sequence below.
+
+For a consistent cache prefix, keep the model and effort explicit and stable
+across turns. Changing effort midway is an expected cache miss.
+
+### Claude Agent SDK — Pro-only final-gate verification required
+
+No TypeScript or Python Claude Agent SDK package was installed locally during
+this documentation check, so no version-specific SDK API is asserted. The
+required process envelope is Pro-only: pass the base URL and client key only to
+the SDK process, configure its request model explicitly as `gpt-pro`, and
+disable tools in the SDK options for the text smoke.
 
 ```bash
-ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/enterprise/anthropic' \
+ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/pro/anthropic' \
 ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
-claude --bare -p '<prompt>' --output-format stream-json --model 'gpt-ent'
+node '<agent-sdk-entrypoint-explicitly-configured-for-gpt-pro-and-no-tools>'
 ```
 
-### Optional overflow: Pro primary, Enterprise standby
+Pin the exact SDK version during integration and verify that it preserves the
+process environment and explicit model. All SDK regression remains Pro-only.
+Do not write these values to global Claude or Codex settings as a workaround.
 
-```bash
-ANTHROPIC_BASE_URL='http://127.0.0.1:10001/anthropic' \
-ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
-claude --bare -p '<prompt>' --output-format stream-json --model 'gpt'
-```
-
-Clear the temporary shell value when finished:
+Clear the temporary shell value after the last check:
 
 ```bash
 unset CODEX_PROXY_CLIENT_KEY
 ```
-
-For a consistent cache prefix, keep the model and effort explicit and stable
-across turns. Add, for example, `--effort medium` to every invocation in a
-session rather than changing it midway.
-
-### Claude Agent SDK — final-gate verification required
-
-Pass the same base URL and client key only in the Agent SDK process environment,
-and set the SDK request's model option explicitly to `gpt-pro`, `gpt-ent`, or
-`gpt`. The language/version-specific SDK API is intentionally not guessed here:
-
-```bash
-ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/enterprise/anthropic' \
-ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
-node '<agent-sdk-entrypoint-with-model-gpt-ent>'
-```
-
-This boundary must be verified in the final manual acceptance gate against the
-exact Agent SDK version in use. Do not write these values to global Claude or
-Codex settings as a workaround.
 
 ## Cache, effort, thinking, and tools
 
@@ -404,9 +431,15 @@ signatures.
 DATA_DIR='<absolute-data-dir>' ./bin/codex-proxy usage summary
 ```
 
-The summary reports requests, input, output, cache read/write, and cache-hit
-ratio for each subscription and actual model. Default retention is about 18
-months for usage and 30 days for request logs.
+Summary rows are grouped by subscription plus actual model for requests, input,
+output, cache read, and cache write. The cache-hit ratio is subscription-wide:
+`sum(cache_read) / sum(input)`, or zero when that subscription has no input. Do
+not interpret it as a per-model ratio.
+
+The configured retention policy is about 18 months for usage and 30 days for
+request logs. Intended final v1 behavior is pruning at startup and periodically
+thereafter. The integration gate must validate both pruning paths before release;
+until then, configured values are not proof that old rows were deleted.
 
 ## Troubleshooting
 
@@ -415,10 +448,10 @@ months for usage and 30 days for request logs.
 | Startup reports an unknown config field | The schema is strict. Remove discarded/typo keys; do not expect silent ignore. |
 | Startup reports data/key permissions | Confirm the exact `$DATA_DIR` is an ordinary `0700` directory and the DB/key files are regular `0600` files, not symlinks. |
 | Startup says the credential key is missing or authentication failed | Stop. Restore the matching `codex-proxy.db` and `credentials.key` from the same backup. Never generate a replacement beside existing encrypted rows. |
-| Import says invalid credential input | Confirm the selected regular file is the intended ChatGPT-mode `auth.json`, not an API-key or keychain-only credential. Do not edit it in place for the proxy. |
+| Import says invalid credential input | Confirm the selected regular file is the intended ChatGPT-mode credential JSON, not an API-key or keychain-only credential. Do not edit it in place for the proxy. |
 | Import says credential already imported | The same source/account cannot back both subscriptions. Produce a distinct account login or a legitimately refreshed source file. |
 | `/health` is 200 but `/ready` is 503 | The process is alive but neither subscription is `ok`. Inspect `auth status`, `/providers/auth`, and the startup probe warnings. |
-| A subscription is `needs-reauth` | Reauthenticate that account outside the proxy, then import its changed `auth.json`. The sibling remains isolated and may stay ready. |
+| A subscription is `needs-reauth` | Reauthenticate that account outside the proxy, stop `serve`, import its changed source file, then restart so the boot probe reloads it. The sibling remains isolated. |
 | A subscription is `unknown` | Its probe failed for a non-auth reason. Check connectivity and sanitized logs; do not copy the sibling's credential or catalog. |
 | Enterprise plan displays `business` | Expected upstream metadata. Continue using topology name `enterprise` in config, routes, and commands. |
 | Anthropic 401 | Confirm the `cdx_` key is active and supplied as `x-api-key`/`ANTHROPIC_API_KEY`. A provider-auth 401 on a pin can also mean that subscription needs reauthentication. |
@@ -439,17 +472,88 @@ make test-race
 git diff --check
 ```
 
-The final live gate is manual, never CI: one minimal turn on each pin, one
-forced overflow confirmation, one canceled-turn 499 check, `subscriptions
-health`, `usage summary`, and the Agent SDK boundary above. To force overflow
-without corrupting credentials, temporarily set Pro `rpm_limit: 1` and send a
-second overflow request in the same RPM window; `0` is unlimited. Restore the
-reviewed config immediately afterward.
+The final live gate is manual, never CI. Obtain explicit owner approval first.
+All repeatable regression, Claude CLI checks, Agent SDK checks, and cancellation
+checks are Pro-pinned. Enterprise inference is limited to one pinned tool-loop
+sequence (the initial tool request plus its result continuation) and the single
+Enterprise leg of one forced-overflow sequence defined below. There are no
+Enterprise retries.
+
+### Pro-only checks
+
+Use the Pro command from the Claude Code section for text/stream regression.
+Use the Pro-only Agent SDK process envelope once the exact SDK version is pinned.
+For cancellation, start one Pro-pinned text-only request, interrupt it while in
+flight, and confirm 499 with no breaker strike and no usage row. Any necessary
+rerun stays on Pro.
+
+### Enterprise pin: exactly one controlled sequence
+
+Prepare an isolated directory containing only one non-secret fixture named
+`enterprise-smoke.txt`. From that directory, run exactly one Claude process:
+
+```bash
+ANTHROPIC_BASE_URL='http://127.0.0.1:10001/s/enterprise/anthropic' \
+ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY" \
+claude --bare -p \
+  'Emit a brief start line, use Read exactly once on enterprise-smoke.txt, then report its marker in a final line.' \
+  --output-format stream-json \
+  --include-partial-messages \
+  --model 'gpt-ent' \
+  --effort medium \
+  --restricted \
+  --tools 'Read' \
+  --allowed-tools 'Read' \
+  --disallowed-tools 'Bash,Edit' \
+  --permission-prompts none \
+  --no-session-persistence \
+  --disable-slash-commands \
+  --no-chrome
+```
+
+This one sequence must demonstrate streaming text, a thinking summary/signature,
+one read-only tool call, the tool result returning to the same conversation,
+and final text based on that result. It is the only Enterprise-pinned inference
+in the gate. If any assertion fails or the result is inconclusive, stop and
+investigate fixtures, sanitized logs, and hermetic tests; do not retry
+Enterprise without a new explicit approval.
+
+### Overflow: exactly one controlled failover sequence
+
+1. Copy the reviewed production config to a temporary, separately reviewed
+   overflow-test config. Change only Pro `rpm_limit` from `0` to `1`; keep the
+   Enterprise and alias definitions unchanged.
+2. Stop the normal server cleanly. Start a fresh process with the temporary
+   config and the same reviewed data directory. This creates a fresh local RPM
+   window. Do not send any inference before the first request.
+3. Send one text-only, tools-disabled request through base
+   `http://127.0.0.1:10001/anthropic` with explicit model `gpt`. Confirm from the
+   structured server record (`subscription=pro`) and the usage-summary delta
+   that it used Pro. If Pro is not confirmed, stop without sending the second
+   request.
+4. Within that same RPM window, send exactly one more text-only, tools-disabled
+   request through the same base/model. Confirm
+   `subscription=enterprise` and the Enterprise usage-summary delta. This pair
+   is the one forced-overflow sequence; do not repeat it.
+5. Stop the temporary server immediately, restore the normal reviewed config,
+   restart in the normal process, and verify `/ready` plus `subscriptions
+   health`. Restoration is mandatory even when the test fails.
+
+The overflow requests use the same least-privilege flags as the Pro text-only
+command; only `ANTHROPIC_BASE_URL` becomes the bare `/anthropic` base and
+`--model` becomes `gpt`. Do not use `needs-reauth`, logout, debug capture, or an
+Enterprise pin to force this test. If timing crosses the rate window or evidence
+is inconclusive, restore normal operation and investigate offline rather than
+spending another Enterprise call.
+
+The integration gate must also validate startup and periodic retention pruning,
+`subscriptions health`, and `usage summary` grouping/ratio semantics without
+additional Enterprise inference.
 
 Every live prompt can consume subscription quota and may expose prompt/tool
-content to ChatGPT. Keep acceptance prompts minimal, do not repeat Enterprise
-inference unnecessarily, and obtain explicit owner approval before the live
-gate.
+content to ChatGPT. Keep the controlled prompts and fixture non-sensitive. The
+two-message pinned tool loop and the one Enterprise overflow leg are the only
+approved Enterprise message requests; do not create any others.
 
 Deferred and explicitly excluded work is tracked in
 [`docs/DEFERRED.md`](docs/DEFERRED.md).
