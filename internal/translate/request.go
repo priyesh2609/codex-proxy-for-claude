@@ -129,11 +129,12 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 	if err != nil {
 		return Translation{}, errors.New("invalid request")
 	}
+	inputNames := names.withHistorical(request.Messages)
 	tools := make([]responseTool, 0, len(request.Tools))
 	for _, tool := range request.Tools {
 		tools = append(tools, responseTool{Type: "function", Name: names.forward[tool.Name], Description: tool.Description, Parameters: append(json.RawMessage(nil), tool.InputSchema...)})
 	}
-	input, continuityMiss, err := responseInput(request, names, context, store, hmacKey)
+	input, continuityMiss, err := responseInput(request, inputNames, context, store, hmacKey)
 	if err != nil {
 		return Translation{}, err
 	}
@@ -203,24 +204,49 @@ func marshalPrefix(instructions *string, input []any, tools []responseTool, effo
 func buildToolNames(tools []canonical.Tool) (ToolNameMap, error) {
 	names := ToolNameMap{forward: make(map[string]string, len(tools)), reverse: make(map[string]string, len(tools))}
 	for _, tool := range tools {
-		base := invalidToolNameCharacters.ReplaceAllString(tool.Name, "_")
-		if base == "" {
-			base = "_"
-		}
-		candidate := base
-		for suffix := 2; ; suffix++ {
-			if _, exists := names.reverse[candidate]; !exists {
-				break
-			}
-			candidate = base + "_" + strconvItoa(suffix)
-		}
-		if _, duplicate := names.forward[tool.Name]; duplicate {
+		if !names.reserve(tool.Name) {
 			return ToolNameMap{}, errors.New("duplicate tool name")
 		}
-		names.forward[tool.Name] = candidate
-		names.reverse[candidate] = tool.Name
 	}
 	return names, nil
+}
+
+func (names ToolNameMap) withHistorical(messages []canonical.Message) ToolNameMap {
+	result := ToolNameMap{forward: make(map[string]string, len(names.forward)), reverse: make(map[string]string, len(names.reverse))}
+	for original, upstream := range names.forward {
+		result.forward[original] = upstream
+	}
+	for upstream, original := range names.reverse {
+		result.reverse[upstream] = original
+	}
+	for _, message := range messages {
+		for _, part := range message.Parts {
+			if part.Kind == canonical.PartToolUse {
+				result.reserve(part.ToolName)
+			}
+		}
+	}
+	return result
+}
+
+func (names *ToolNameMap) reserve(original string) bool {
+	if _, duplicate := names.forward[original]; duplicate {
+		return false
+	}
+	base := invalidToolNameCharacters.ReplaceAllString(original, "_")
+	if base == "" {
+		base = "_"
+	}
+	candidate := base
+	for suffix := 2; ; suffix++ {
+		if _, exists := names.reverse[candidate]; !exists {
+			break
+		}
+		candidate = base + "_" + strconvItoa(suffix)
+	}
+	names.forward[original] = candidate
+	names.reverse[candidate] = original
+	return true
 }
 
 func responseInput(request canonical.Request, names ToolNameMap, context canonical.PipelineContext, store *SigStore, hmacKey []byte) ([]any, bool, error) {

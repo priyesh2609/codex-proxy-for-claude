@@ -352,16 +352,44 @@ func TestMintSignatureFormula(t *testing.T) {
 	}
 }
 
-func TestTranslateRejectsAmbiguousOrUnknownToolReferences(t *testing.T) {
+func TestTranslatePreservesHistoricalToolCallsWhenDefinitionsChange(t *testing.T) {
 	store, key := newContinuity(t)
-	for _, body := range []string{
-		`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"x","name":"missing","input":{}}]}],"tools":[]}`,
-		`{"model":"gpt","messages":[],"tools":[{"name":"x","input_schema":{}}],"tool_choice":{"type":"tool","name":"missing"}}`,
-	} {
-		request := parseRequest(t, body, "s")
-		if _, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key); err == nil {
-			t.Fatalf("accepted ambiguous tool reference: %s", body)
+	request := parseRequest(t, `{
+  "model":"gpt",
+  "messages":[
+    {"role":"assistant","content":[{"type":"tool_use","id":"retired-call","name":"team.task","input":{"state":"done"}}]},
+    {"role":"user","content":[{"type":"tool_result","tool_use_id":"retired-call","content":"completed"}]},
+    {"role":"user","content":"Summarize the conversation for compaction."}
+  ],
+  "tools":[{"name":"team@task","input_schema":{"type":"object"}}]
+}`, "compact-session")
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "enterprise", SessionID: "compact-session", ResolvedModel: "gpt-5.6-terra"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(translated.Body)
+	for _, required := range []string{`"type":"function_call","call_id":"retired-call","name":"team_task_2"`, `"type":"function_call_output","call_id":"retired-call","output":"completed"`, `"tools":[{"type":"function","name":"team_task"`} {
+		if !strings.Contains(body, required) {
+			t.Fatalf("historical tool translation missing %s: %s", required, body)
 		}
+	}
+	if strings.Contains(body, `"name":"team_task_2","parameters":`) {
+		t.Fatalf("retired tool was reintroduced as callable: %s", body)
+	}
+	if original, callable := translated.ToolNames.Resolve("team_task"); !callable || original != "team@task" {
+		t.Fatalf("current collision mapping=%q callable=%t", original, callable)
+	}
+	if _, callable := translated.ToolNames.Resolve("team_task_2"); callable {
+		t.Fatal("retired historical tool became callable in response translation")
+	}
+}
+
+func TestTranslateRejectsUnknownNamedToolChoice(t *testing.T) {
+	store, key := newContinuity(t)
+	body := `{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"old","name":"missing","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"old","content":"done"}]}],"tools":[{"name":"x","input_schema":{}}],"tool_choice":{"type":"tool","name":"missing"}}`
+	request := parseRequest(t, body, "s")
+	if _, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key); err == nil {
+		t.Fatalf("accepted unknown named tool choice: %s", body)
 	}
 }
 

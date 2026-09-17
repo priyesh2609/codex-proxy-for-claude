@@ -37,7 +37,7 @@ func CountLocalTokensWithDiagnostics(request canonical.Request, context canonica
 	if err != nil {
 		return 0, false, errors.New("invalid request")
 	}
-	input, continuityMiss, err := responseInput(request, names, context, store, hmacKey)
+	input, continuityMiss, err := responseInput(request, names.withHistorical(request.Messages), context, store, hmacKey)
 	if err != nil {
 		return 0, false, err
 	}

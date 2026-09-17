@@ -526,7 +526,10 @@ unset CODEX_PROXY_CLIENT_KEY
   and rebuilds the translated request and cache context.
 - `tool_use` maps to a Responses function call and `tool_result` maps back to a
   `function_call_output` with the original call ID. Tool results do not cross
-  subscription boundaries through hidden continuity.
+  subscription boundaries through hidden continuity. Historical tool calls
+  remain valid compaction input when their definitions are no longer in the
+  current request; they are normalized as inert history and are not restored
+  to the current callable-tool registry.
 - The model list reports the real input window for each account/model. A
   generated `-extended[1m]` variant appears when the same live target reports a
   larger `MaxContextTokens` value. It advertises that exact value below 1M and
@@ -606,6 +609,7 @@ tail -n 20 "$DATA_DIR/diagnostics/errors.jsonl"
 | Anthropic 429 | Check `Retry-After`, local RPM/concurrency settings, and breaker state. `0` means unlimited; use `1`, not `0`, when deliberately testing overflow. |
 | Anthropic 499 | The client disconnected and the upstream request was canceled. This does not strike a breaker or create usage. |
 | Anthropic 400 with a request ID | Find that exact ID in `$DATA_DIR/diagnostics/errors.jsonl`; compare `provider.param` with `request_shape.missing_required`. Share the one sanitized line, not the Claude transcript or auth files. |
+| Existing conversation fails only during `/compact` | Confirm the server includes the historical-tool compaction fix and restart it. Compaction can replay tool calls from plugins, MCP servers, or team mode that are no longer in the current tool registry. |
 | Repeated cache misses | Keep the same Claude session, alias, effort, tools, and model-visible prefix. A hit is not guaranteed by ChatGPT. |
 | Thinking has no signature | `signature.key` was unavailable/invalid. Restore secure key handling; continuity is intentionally disabled rather than guessed. |
 | A stale `-long` or directly suffixed `[1m]` alias appears | Remove Claude's gateway-model cache file and restart Claude Code; both are now compatibility-only and advertised context variants use `-extended[1m]`. |

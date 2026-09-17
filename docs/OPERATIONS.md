@@ -188,6 +188,12 @@ selection or a later switch, run `/autocompact 251200` before the next prompt.
 If a future live model reports at least 1M, the proxy caps this client-facing
 profile at 1M and activates its usage normalization for that profile.
 
+Compaction replays the conversation's historical tool calls. The proxy keeps
+calls from tools that are no longer currently registered as inert Responses
+input while exposing only the request's present tool definitions as callable.
+This supports resumed conversations whose plugin, MCP, or team-tool set has
+changed without silently making a retired tool callable again.
+
 Read the plaintext-once proxy key into a non-exported shell variable without
 echoing it or placing it in shell history:
 

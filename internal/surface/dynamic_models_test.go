@@ -316,6 +316,61 @@ func TestDynamicLongModelRoutesExactAccountTierModelAndEffort(t *testing.T) {
 	}
 }
 
+func TestDynamicExtendedModelCompactsHistoryWithRetiredTools(t *testing.T) {
+	var posted []byte
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Enterprise: func(_ context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			posted = append([]byte(nil), request.Body...)
+			return &sliceStream{frames: textFrames("summary", 120_000, 100)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), dynamicCatalogs(), clients)
+	wireID := "gpt-claude-ent-5-6-terra-normal-extended"
+	body := []byte(`{
+  "model":"` + wireID + `",
+  "messages":[
+    {"role":"assistant","content":[{"type":"tool_use","id":"retired-call","name":"team.task","input":{"state":"done"}}]},
+    {"role":"user","content":[{"type":"tool_result","tool_use_id":"retired-call","content":"completed"}]},
+    {"role":"user","content":"Summarize the conversation for compaction."}
+  ],
+  "tools":[{"name":"team@task","input_schema":{"type":"object"}}]
+}`)
+	response := h.request(http.MethodPost, "/s/enterprise/anthropic/v1/messages", body)
+	if response.Code != http.StatusOK {
+		t.Fatalf("compact status=%d body=%s", response.Code, response.Body.String())
+	}
+	upstream := string(posted)
+	for _, required := range []string{`"model":"gpt-5.6-terra"`, `"type":"function_call","call_id":"retired-call","name":"team_task_2"`, `"type":"function_call_output","call_id":"retired-call","output":"completed"`, `"tools":[{"type":"function","name":"team_task"`} {
+		if !strings.Contains(upstream, required) {
+			t.Fatalf("compact upstream body missing %s: %s", required, upstream)
+		}
+	}
+	if strings.Contains(upstream, `"name":"team_task_2","parameters":`) {
+		t.Fatalf("retired tool was reintroduced as callable: %s", upstream)
+	}
+	var firstCount int64
+	for attempt := 0; attempt < 2; attempt++ {
+		countResponse := h.request(http.MethodPost, "/s/enterprise/anthropic/v1/messages/count_tokens", body)
+		if countResponse.Code != http.StatusOK {
+			t.Fatalf("compact count attempt=%d status=%d body=%s", attempt, countResponse.Code, countResponse.Body.String())
+		}
+		var count struct {
+			InputTokens int64 `json:"input_tokens"`
+		}
+		if err := json.Unmarshal(countResponse.Body.Bytes(), &count); err != nil {
+			t.Fatal(err)
+		}
+		if count.InputTokens <= 0 {
+			t.Fatalf("compact count attempt=%d input_tokens=%d", attempt, count.InputTokens)
+		}
+		if attempt == 0 {
+			firstCount = count.InputTokens
+		} else if count.InputTokens != firstCount {
+			t.Fatalf("compact counts are not deterministic: first=%d second=%d", firstCount, count.InputTokens)
+		}
+	}
+}
+
 func TestDynamicFastAndNormalModelsRouteExactTierModelAndEffort(t *testing.T) {
 	for _, test := range []struct {
 		name       string
