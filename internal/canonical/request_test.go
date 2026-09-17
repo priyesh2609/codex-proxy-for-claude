@@ -91,13 +91,38 @@ func TestParseAnthropicEffortFirstMatch(t *testing.T) {
 	}
 }
 
+func TestParseAnthropicFoldsMessageRoleSystemTextIntoInstructions(t *testing.T) {
+	body := []byte(`{
+  "model":"gpt",
+  "system":"base",
+  "messages":[
+    {"role":"user","content":"question"},
+    {"role":"system","content":"late instruction"},
+    {"role":"system","content":[{"type":"text","text":"last instruction","cache_control":{"type":"ephemeral"}}]},
+    {"role":"assistant","content":"answer"}
+  ]
+}`)
+	request, diagnostics, err := canonical.ParseAnthropic(body, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := request.System; len(got) != 3 || got[0] != "base" || got[1] != "late instruction" || got[2] != "last instruction" {
+		t.Fatalf("system=%#v", got)
+	}
+	if len(request.Messages) != 2 || request.Messages[0].Role != "user" || request.Messages[1].Role != "assistant" {
+		t.Fatalf("messages=%#v", request.Messages)
+	}
+	if !diagnostics.DroppedCacheControl {
+		t.Fatal("system-message cache_control was not diagnosed")
+	}
+}
+
 func TestParseAnthropicRejectsMalformedKnownShapesAndDuplicateKeys(t *testing.T) {
 	tests := []string{
 		`{"model":"gpt","model":"other","messages":[]}`,
 		`{"model":"gpt","messages":[{"role":"user","content":{"type":"text","type":"image","text":"x"}}]}`,
 		`{"model":" ","messages":[]}`,
 		`{"model":"gpt","messages":null}`,
-		`{"model":"gpt","messages":[{"role":"system","content":"x"}]}`,
 		`{"model":"gpt","messages":[{"role":"user","content":[{"type":"image","source":{"type":"file","id":"x"}}]}]}`,
 		`{"model":"gpt","messages":[],"output_config":{"effort":"banana"}}`,
 		`{"model":"gpt","messages":[],"tool_choice":{"type":"tool"}}`,
@@ -151,6 +176,7 @@ func TestParseAnthropicCapturesParallelToolCallIntent(t *testing.T) {
 
 func TestParseAnthropicRejectsRoleViolationsAndAmbiguousToolLinkage(t *testing.T) {
 	tests := []string{
+		`{"model":"gpt","messages":[{"role":"system","content":[{"type":"tool_use","id":"c","name":"x","input":{}}]}],"tools":[{"name":"x","input_schema":{}}]}`,
 		`{"model":"gpt","messages":[{"role":"user","content":[{"type":"tool_use","id":"c","name":"x","input":{}}]}],"tools":[{"name":"x","input_schema":{}}]}`,
 		`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"tool_result","tool_use_id":"c","content":"x"}]}]}`,
 		`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"image","source":{"type":"url","url":"https://example.invalid"}}]}]}`,

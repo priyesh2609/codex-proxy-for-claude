@@ -160,7 +160,7 @@ func parseSystem(raw json.RawMessage, request *Request, diagnostics *Diagnostics
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
-		request.System = []string{text}
+		request.System = append(request.System, text)
 		return nil
 	}
 	var blocks []struct {
@@ -199,6 +199,12 @@ func parseMessages(raw json.RawMessage, request *Request, diagnostics *Diagnosti
 		return errors.New("invalid messages")
 	}
 	for _, message := range messages {
+		if message.Role == "system" {
+			if err := parseSystem(message.Content, request, diagnostics); err != nil {
+				return errors.New("invalid system message")
+			}
+			continue
+		}
 		if message.Role != "user" && message.Role != "assistant" {
 			return errors.New("invalid role")
 		}
