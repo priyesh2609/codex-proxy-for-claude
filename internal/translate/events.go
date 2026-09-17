@@ -1,13 +1,14 @@
 package translate
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
 	"math/big"
-	"sort"
+	"reflect"
 	"strings"
 
 	"codex-proxy-for-claude/internal/canonical"
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	StreamMalformed = "malformed_stream"
-	StreamFailed    = "upstream_failed"
+	StreamMalformed        = "malformed_stream"
+	StreamFailed           = "upstream_failed"
+	UnknownEventDiagnostic = "unknown_response_event"
 )
 
 type StreamError struct{ kind string }
@@ -38,45 +40,82 @@ func (err *StreamError) Kind() string {
 func streamError(kind string) error { return &StreamError{kind: kind} }
 
 type EventOptions struct {
-	ID           func() string
-	UnknownEvent func(string)
-	ScaleSkipped func()
-}
-
-type itemState struct {
-	id          string
-	kind        string
-	outputIndex int
-	callID      string
-	name        string
-	blocks      map[int]*blockState
-	done        bool
+	ID               func() string
+	UnknownEvent     func(string)
+	ScaleDiagnostics *ScaleDiagnostics
 }
 
 type blockState struct {
 	index   int
 	kind    string
-	text    strings.Builder
-	started bool
 	stopped bool
 }
 
+type partState struct {
+	index    int
+	text     strings.Builder
+	textDone bool
+	done     bool
+	block    *blockState
+}
+
+type itemState struct {
+	id             string
+	kind           string
+	outputIndex    int
+	callID         string
+	name           string
+	parts          []*partState
+	activePart     int
+	reasoningBlock *blockState
+	functionBlock  *blockState
+	arguments      strings.Builder
+	argumentsDone  bool
+	done           bool
+	rawDone        json.RawMessage
+}
+
+type outputItemWire struct {
+	ID               json.RawMessage `json:"id"`
+	Type             json.RawMessage `json:"type"`
+	CallID           json.RawMessage `json:"call_id"`
+	Name             json.RawMessage `json:"name"`
+	Arguments        json.RawMessage `json:"arguments"`
+	EncryptedContent json.RawMessage `json:"encrypted_content"`
+	Content          json.RawMessage `json:"content"`
+	Summary          json.RawMessage `json:"summary"`
+}
+
+type parsedItem struct {
+	id               string
+	kind             string
+	callID           string
+	name             string
+	arguments        string
+	encryptedContent string
+	content          []string
+	summary          []string
+}
+
 type EventTranslator struct {
-	context      canonical.PipelineContext
-	model        string
-	names        ToolNameMap
-	store        *SigStore
-	hmacKey      []byte
-	options      EventOptions
-	messageID    string
-	messageStart bool
-	terminal     bool
-	nextIndex    int
-	items        map[string]*itemState
-	outputIDs    map[int]string
-	completed    map[string]struct{}
-	unknown      map[string]struct{}
-	toolSeen     bool
+	context             canonical.PipelineContext
+	model               string
+	names               ToolNameMap
+	store               *SigStore
+	hmacKey             []byte
+	options             EventOptions
+	messageID           string
+	messageStart        bool
+	terminal            bool
+	nextBlockIndex      int
+	nextOutputIndex     int
+	nextCompletionIndex int
+	items               map[string]*itemState
+	outputIDs           map[int]string
+	callIDs             map[string]string
+	openBlock           *blockState
+	unknownNotified     bool
+	toolSeen            bool
 }
 
 func NewEventTranslator(context canonical.PipelineContext, requestedModel string, names ToolNameMap, store *SigStore, hmacKey []byte, options EventOptions) *EventTranslator {
@@ -87,7 +126,7 @@ func NewEventTranslator(context canonical.PipelineContext, requestedModel string
 		context: context, model: requestedModel, names: names, store: store,
 		hmacKey: append([]byte(nil), hmacKey...), options: options,
 		items: make(map[string]*itemState), outputIDs: make(map[int]string),
-		completed: make(map[string]struct{}), unknown: make(map[string]struct{}),
+		callIDs: make(map[string]string),
 	}
 }
 
@@ -104,30 +143,44 @@ func (translator *EventTranslator) Consume(frame codex.Frame) ([]canonical.Event
 	switch envelope.Type {
 	case "response.created":
 		return translator.ensureMessageStart(), nil
-	case "response.in_progress", "response.content_part.added", "response.content_part.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.reasoning_summary_text.done", "response.output_text.done", "response.function_call_arguments.done":
+	case "response.in_progress":
 		return nil, nil
 	case "response.output_item.added":
 		return translator.addItem(frame.Data)
-	case "response.reasoning_summary_text.delta":
-		return translator.delta(frame.Data, "reasoning")
+	case "response.content_part.added":
+		return translator.addPart(frame.Data, "message")
+	case "response.reasoning_summary_part.added":
+		return translator.addPart(frame.Data, "reasoning")
 	case "response.output_text.delta":
 		return translator.delta(frame.Data, "message")
+	case "response.reasoning_summary_text.delta":
+		return translator.delta(frame.Data, "reasoning")
 	case "response.function_call_arguments.delta":
 		return translator.delta(frame.Data, "function_call")
+	case "response.output_text.done":
+		return translator.textDone(frame.Data, "message")
+	case "response.reasoning_summary_text.done":
+		return translator.textDone(frame.Data, "reasoning")
+	case "response.content_part.done":
+		return translator.partDone(frame.Data, "message")
+	case "response.reasoning_summary_part.done":
+		return translator.partDone(frame.Data, "reasoning")
+	case "response.function_call_arguments.done":
+		return translator.argumentsDone(frame.Data)
 	case "response.output_item.done":
 		return translator.completeItem(frame.Data)
 	case "response.completed":
-		return translator.completeResponse(frame.Data, false)
+		return translator.completeResponse(frame.Data, false, true)
 	case "response.incomplete":
-		return translator.completeResponse(frame.Data, true)
+		return translator.completeResponse(frame.Data, true, false)
 	case "response.failed", "error":
 		translator.terminal = true
 		return nil, streamError("failed")
 	default:
-		if _, seen := translator.unknown[envelope.Type]; !seen {
-			translator.unknown[envelope.Type] = struct{}{}
+		if !translator.unknownNotified {
+			translator.unknownNotified = true
 			if translator.options.UnknownEvent != nil {
-				translator.options.UnknownEvent(envelope.Type)
+				translator.options.UnknownEvent(UnknownEventDiagnostic)
 			}
 		}
 		return nil, nil
@@ -155,270 +208,629 @@ func (translator *EventTranslator) ensureMessageStart() []canonical.Event {
 
 func (translator *EventTranslator) addItem(data []byte) ([]canonical.Event, error) {
 	var wire struct {
-		OutputIndex *int `json:"output_index"`
-		Item        struct {
-			ID     string `json:"id"`
-			Type   string `json:"type"`
-			CallID string `json:"call_id"`
-			Name   string `json:"name"`
-		} `json:"item"`
+		OutputIndex *int            `json:"output_index"`
+		Item        json.RawMessage `json:"item"`
 	}
-	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || *wire.OutputIndex < 0 || wire.Item.ID == "" || !validItemKind(wire.Item.Type) {
+	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || len(wire.Item) == 0 {
 		return nil, streamError("item")
 	}
-	if translator.items[wire.Item.ID] != nil || translator.outputIDs[*wire.OutputIndex] != "" {
+	parsed, err := parseOutputItem(wire.Item, false)
+	if err != nil {
+		return nil, streamError("item")
+	}
+	if _, err := translator.registerItem(*wire.OutputIndex, parsed); err != nil {
+		return nil, err
+	}
+	return translator.ensureMessageStart(), nil
+}
+
+func (translator *EventTranslator) registerItem(outputIndex int, parsed parsedItem) (*itemState, error) {
+	if outputIndex < 0 || outputIndex != translator.nextOutputIndex || parsed.id == "" || !validItemKind(parsed.kind) {
+		return nil, streamError("ordering")
+	}
+	if translator.items[parsed.id] != nil || translator.outputIDs[outputIndex] != "" {
 		return nil, streamError("duplicate")
 	}
-	if wire.Item.Type == "function_call" && (wire.Item.CallID == "" || wire.Item.Name == "") {
-		return nil, streamError("item")
-	}
-	if wire.Item.Type == "function_call" {
-		if _, ok := translator.names.Resolve(wire.Item.Name); !ok {
+	if parsed.kind == "function_call" {
+		if strings.TrimSpace(parsed.callID) == "" || strings.TrimSpace(parsed.name) == "" {
 			return nil, streamError("item")
 		}
+		if _, ok := translator.names.Resolve(parsed.name); !ok {
+			return nil, streamError("item")
+		}
+		if translator.callIDs[parsed.callID] != "" {
+			return nil, streamError("duplicate")
+		}
+		translator.callIDs[parsed.callID] = parsed.id
 	}
-	state := &itemState{id: wire.Item.ID, kind: wire.Item.Type, outputIndex: *wire.OutputIndex, callID: wire.Item.CallID, name: wire.Item.Name, blocks: make(map[int]*blockState)}
+	state := &itemState{
+		id: parsed.id, kind: parsed.kind, outputIndex: outputIndex,
+		callID: parsed.callID, name: parsed.name, activePart: -1,
+	}
 	translator.items[state.id] = state
-	translator.outputIDs[state.outputIndex] = state.id
-	return translator.ensureMessageStart(), nil
+	translator.outputIDs[outputIndex] = state.id
+	translator.nextOutputIndex++
+	return state, nil
+}
+
+type partEventWire struct {
+	OutputIndex int
+	ItemID      string
+}
+
+func (translator *EventTranslator) addPart(data []byte, wantKind string) ([]canonical.Event, error) {
+	wire, partIndex, text, err := parsePartEvent(data, wantKind)
+	if err != nil {
+		return nil, streamError("part")
+	}
+	item, err := translator.matchItem(wire.OutputIndex, wire.ItemID, wantKind)
+	if err != nil || item.activePart >= 0 || partIndex != len(item.parts) || text != "" {
+		return nil, streamError("ordering")
+	}
+	part := &partState{index: partIndex}
+	var events []canonical.Event
+	if wantKind == "message" {
+		part.block, events, err = translator.startBlock("text", "", "")
+	} else if item.reasoningBlock == nil {
+		item.reasoningBlock, events, err = translator.startBlock("thinking", "", "")
+	} else if translator.openBlock != item.reasoningBlock || item.reasoningBlock.stopped {
+		err = streamError("ordering")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if wantKind == "reasoning" {
+		part.block = item.reasoningBlock
+	}
+	item.parts = append(item.parts, part)
+	item.activePart = partIndex
+	return events, nil
+}
+
+func parsePartEvent(data []byte, wantKind string) (partEventWire, int, string, error) {
+	var raw struct {
+		OutputIndex  *int            `json:"output_index"`
+		ContentIndex *int            `json:"content_index"`
+		SummaryIndex *int            `json:"summary_index"`
+		ItemID       json.RawMessage `json:"item_id"`
+		Part         json.RawMessage `json:"part"`
+	}
+	if json.Unmarshal(data, &raw) != nil || raw.OutputIndex == nil || *raw.OutputIndex < 0 {
+		return partEventWire{}, 0, "", errors.New("invalid part")
+	}
+	var itemID string
+	if decodeStrictString(raw.ItemID, &itemID) != nil || strings.TrimSpace(itemID) == "" {
+		return partEventWire{}, 0, "", errors.New("invalid part")
+	}
+	index := raw.ContentIndex
+	partType := "output_text"
+	if wantKind == "reasoning" {
+		index = raw.SummaryIndex
+		partType = "summary_text"
+	}
+	if index == nil || *index < 0 {
+		return partEventWire{}, 0, "", errors.New("invalid part")
+	}
+	text, err := parseTextPart(raw.Part, partType)
+	if err != nil {
+		return partEventWire{}, 0, "", err
+	}
+	return partEventWire{OutputIndex: *raw.OutputIndex, ItemID: itemID}, *index, text, nil
 }
 
 func (translator *EventTranslator) delta(data []byte, wantKind string) ([]canonical.Event, error) {
 	var wire struct {
-		OutputIndex  *int    `json:"output_index"`
-		ContentIndex *int    `json:"content_index"`
-		SummaryIndex *int    `json:"summary_index"`
-		ItemID       string  `json:"item_id"`
-		Delta        *string `json:"delta"`
+		OutputIndex  *int            `json:"output_index"`
+		ContentIndex *int            `json:"content_index"`
+		SummaryIndex *int            `json:"summary_index"`
+		ItemID       json.RawMessage `json:"item_id"`
+		Delta        json.RawMessage `json:"delta"`
 	}
-	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || *wire.OutputIndex < 0 || wire.ItemID == "" || wire.Delta == nil {
+	var itemID, value string
+	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || *wire.OutputIndex < 0 || decodeStrictString(wire.ItemID, &itemID) != nil || decodeStrictString(wire.Delta, &value) != nil {
 		return nil, streamError("delta")
 	}
-	item := translator.items[wire.ItemID]
-	if item == nil || item.done || item.kind != wantKind || item.outputIndex != *wire.OutputIndex || translator.outputIDs[*wire.OutputIndex] != wire.ItemID {
+	item, err := translator.matchItem(*wire.OutputIndex, itemID, wantKind)
+	if err != nil {
+		return nil, err
+	}
+	if wantKind == "function_call" {
+		if item.argumentsDone {
+			return nil, streamError("ordering")
+		}
+		var events []canonical.Event
+		if item.functionBlock == nil {
+			item.functionBlock, events, err = translator.startBlock("tool_use", item.callID, translator.names.Restore(item.name))
+			if err != nil {
+				return nil, err
+			}
+			translator.toolSeen = true
+		} else if translator.openBlock != item.functionBlock || item.functionBlock.stopped {
+			return nil, streamError("ordering")
+		}
+		item.arguments.WriteString(value)
+		return append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: item.functionBlock.index, BlockType: "input_json_delta", JSONDelta: value}), nil
+	}
+	partIndex := wire.ContentIndex
+	if wantKind == "reasoning" {
+		partIndex = wire.SummaryIndex
+	}
+	if partIndex == nil || *partIndex < 0 || item.activePart != *partIndex || *partIndex >= len(item.parts) {
 		return nil, streamError("ordering")
 	}
-	partIndex := 0
+	part := item.parts[*partIndex]
+	if part.done || part.textDone || translator.openBlock != part.block || part.block.stopped {
+		return nil, streamError("ordering")
+	}
+	part.text.WriteString(value)
+	blockType := "text_delta"
 	if wantKind == "reasoning" {
-		if wire.SummaryIndex == nil || *wire.SummaryIndex < 0 {
-			return nil, streamError("delta")
-		}
-		partIndex = *wire.SummaryIndex
-	} else if wantKind == "message" {
-		if wire.ContentIndex == nil || *wire.ContentIndex < 0 {
-			return nil, streamError("delta")
-		}
-		partIndex = *wire.ContentIndex
+		blockType = "thinking_delta"
 	}
-	block, events := translator.ensureBlock(item, partIndex)
-	block.text.WriteString(*wire.Delta)
-	delta := canonical.Event{Kind: canonical.EventBlockDelta, Index: block.index, Text: *wire.Delta}
-	switch wantKind {
-	case "reasoning":
-		delta.BlockType = "thinking_delta"
-	case "message":
-		delta.BlockType = "text_delta"
-	case "function_call":
-		delta.BlockType = "input_json_delta"
-		delta.JSONDelta = *wire.Delta
-		delta.Text = ""
-	}
-	return append(events, delta), nil
+	return []canonical.Event{{Kind: canonical.EventBlockDelta, Index: part.block.index, BlockType: blockType, Text: value}}, nil
 }
 
-func (translator *EventTranslator) ensureBlock(item *itemState, partIndex int) (*blockState, []canonical.Event) {
-	if block := item.blocks[partIndex]; block != nil {
-		return block, nil
+func (translator *EventTranslator) textDone(data []byte, wantKind string) ([]canonical.Event, error) {
+	var wire struct {
+		OutputIndex  *int            `json:"output_index"`
+		ContentIndex *int            `json:"content_index"`
+		SummaryIndex *int            `json:"summary_index"`
+		ItemID       json.RawMessage `json:"item_id"`
+		Text         json.RawMessage `json:"text"`
 	}
-	block := &blockState{index: translator.nextIndex, kind: item.kind, started: true}
-	translator.nextIndex++
-	item.blocks[partIndex] = block
-	event := canonical.Event{Kind: canonical.EventBlockStart, Index: block.index}
-	switch item.kind {
-	case "reasoning":
-		event.BlockType = "thinking"
-	case "message":
-		event.BlockType = "text"
-	case "function_call":
-		event.BlockType = "tool_use"
-		event.ToolUseID = item.callID
-		event.ToolName = translator.names.Restore(item.name)
+	var itemID, text string
+	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || *wire.OutputIndex < 0 || decodeStrictString(wire.ItemID, &itemID) != nil || decodeStrictString(wire.Text, &text) != nil {
+		return nil, streamError("part")
+	}
+	item, err := translator.matchItem(*wire.OutputIndex, itemID, wantKind)
+	if err != nil {
+		return nil, err
+	}
+	partIndex := wire.ContentIndex
+	if wantKind == "reasoning" {
+		partIndex = wire.SummaryIndex
+	}
+	if partIndex == nil || *partIndex < 0 || item.activePart != *partIndex || *partIndex >= len(item.parts) {
+		return nil, streamError("ordering")
+	}
+	part := item.parts[*partIndex]
+	if part.textDone || part.done || translator.openBlock != part.block || part.block.stopped {
+		return nil, streamError("ordering")
+	}
+	var events []canonical.Event
+	if part.text.Len() == 0 && text != "" {
+		part.text.WriteString(text)
+		blockType := "text_delta"
+		if wantKind == "reasoning" {
+			blockType = "thinking_delta"
+		}
+		events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: part.block.index, BlockType: blockType, Text: text})
+	} else if part.text.String() != text {
+		return nil, streamError("part")
+	}
+	part.textDone = true
+	return events, nil
+}
+
+func (translator *EventTranslator) partDone(data []byte, wantKind string) ([]canonical.Event, error) {
+	wire, partIndex, text, err := parsePartEvent(data, wantKind)
+	if err != nil {
+		return nil, streamError("part")
+	}
+	item, err := translator.matchItem(wire.OutputIndex, wire.ItemID, wantKind)
+	if err != nil || item.activePart != partIndex || partIndex >= len(item.parts) {
+		return nil, streamError("ordering")
+	}
+	part := item.parts[partIndex]
+	if !part.textDone || part.done || part.text.String() != text || translator.openBlock != part.block || part.block.stopped {
+		return nil, streamError("part")
+	}
+	part.done = true
+	item.activePart = -1
+	if wantKind == "message" {
+		return translator.stopBlock(part.block)
+	}
+	return nil, nil
+}
+
+func (translator *EventTranslator) argumentsDone(data []byte) ([]canonical.Event, error) {
+	var wire struct {
+		OutputIndex *int            `json:"output_index"`
+		ItemID      json.RawMessage `json:"item_id"`
+		Arguments   json.RawMessage `json:"arguments"`
+	}
+	var itemID, arguments string
+	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || *wire.OutputIndex < 0 || decodeStrictString(wire.ItemID, &itemID) != nil || decodeStrictString(wire.Arguments, &arguments) != nil || !validJSONObject(arguments) {
+		return nil, streamError("item")
+	}
+	item, err := translator.matchItem(*wire.OutputIndex, itemID, "function_call")
+	if err != nil || item.argumentsDone {
+		return nil, streamError("ordering")
+	}
+	var events []canonical.Event
+	if item.functionBlock == nil {
+		item.functionBlock, events, err = translator.startBlock("tool_use", item.callID, translator.names.Restore(item.name))
+		if err != nil {
+			return nil, err
+		}
 		translator.toolSeen = true
 	}
-	return block, []canonical.Event{event}
+	if item.arguments.Len() == 0 && arguments != "" {
+		item.arguments.WriteString(arguments)
+		events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: item.functionBlock.index, BlockType: "input_json_delta", JSONDelta: arguments})
+	} else if item.arguments.String() != arguments {
+		return nil, streamError("item")
+	}
+	item.argumentsDone = true
+	return events, nil
+}
+
+func (translator *EventTranslator) matchItem(outputIndex int, itemID, wantKind string) (*itemState, error) {
+	item := translator.items[itemID]
+	if item == nil || item.done || item.kind != wantKind || item.outputIndex != outputIndex || translator.outputIDs[outputIndex] != itemID {
+		return nil, streamError("ordering")
+	}
+	return item, nil
+}
+
+func (translator *EventTranslator) startBlock(kind, toolUseID, toolName string) (*blockState, []canonical.Event, error) {
+	if translator.openBlock != nil {
+		return nil, nil, streamError("ordering")
+	}
+	block := &blockState{index: translator.nextBlockIndex, kind: kind}
+	translator.nextBlockIndex++
+	translator.openBlock = block
+	return block, []canonical.Event{{Kind: canonical.EventBlockStart, Index: block.index, BlockType: kind, ToolUseID: toolUseID, ToolName: toolName}}, nil
+}
+
+func (translator *EventTranslator) stopBlock(block *blockState) ([]canonical.Event, error) {
+	if block == nil || block.stopped || translator.openBlock != block {
+		return nil, streamError("ordering")
+	}
+	block.stopped = true
+	translator.openBlock = nil
+	return []canonical.Event{{Kind: canonical.EventBlockStop, Index: block.index}}, nil
 }
 
 func (translator *EventTranslator) completeItem(data []byte) ([]canonical.Event, error) {
 	var wire struct {
-		OutputIndex *int `json:"output_index"`
-		Item        struct {
-			ID               string `json:"id"`
-			Type             string `json:"type"`
-			CallID           string `json:"call_id"`
-			Name             string `json:"name"`
-			Arguments        string `json:"arguments"`
-			EncryptedContent string `json:"encrypted_content"`
-			Content          []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-			Summary []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"summary"`
-		} `json:"item"`
+		OutputIndex *int            `json:"output_index"`
+		Item        json.RawMessage `json:"item"`
 	}
-	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || *wire.OutputIndex < 0 || wire.Item.ID == "" || !validItemKind(wire.Item.Type) {
+	if json.Unmarshal(data, &wire) != nil || wire.OutputIndex == nil || len(wire.Item) == 0 {
 		return nil, streamError("item")
 	}
-	if _, exists := translator.completed[wire.Item.ID]; exists {
-		return nil, streamError("duplicate")
+	return translator.completeItemRaw(*wire.OutputIndex, wire.Item)
+}
+
+func (translator *EventTranslator) completeItemRaw(outputIndex int, raw json.RawMessage) ([]canonical.Event, error) {
+	parsed, err := parseOutputItem(raw, true)
+	if err != nil {
+		return nil, streamError("item")
 	}
-	item := translator.items[wire.Item.ID]
+	item := translator.items[parsed.id]
 	if item == nil {
-		if translator.outputIDs[*wire.OutputIndex] != "" {
-			return nil, streamError("duplicate")
+		item, err = translator.registerItem(outputIndex, parsed)
+		if err != nil {
+			return nil, err
 		}
-		item = &itemState{id: wire.Item.ID, kind: wire.Item.Type, outputIndex: *wire.OutputIndex, blocks: make(map[int]*blockState)}
-		translator.items[item.id] = item
-		translator.outputIDs[item.outputIndex] = item.id
 	}
-	if item.done || item.kind != wire.Item.Type || item.outputIndex != *wire.OutputIndex || translator.outputIDs[*wire.OutputIndex] != wire.Item.ID {
+	if item.done || item.outputIndex != outputIndex || item.id != parsed.id || item.kind != parsed.kind || translator.outputIDs[outputIndex] != parsed.id || outputIndex != translator.nextCompletionIndex {
 		return nil, streamError("ordering")
 	}
-	var events []canonical.Event
-	events = append(events, translator.ensureMessageStart()...)
-	switch wire.Item.Type {
+	if parsed.kind == "function_call" && (item.callID != parsed.callID || item.name != parsed.name) {
+		return nil, streamError("item")
+	}
+	events := translator.ensureMessageStart()
+	switch parsed.kind {
 	case "message":
-		for contentIndex, content := range wire.Item.Content {
-			if content.Type != "output_text" {
-				return nil, streamError("item")
-			}
-			block, starts := translator.ensureBlock(item, contentIndex)
-			events = append(events, starts...)
-			if block.text.Len() == 0 && content.Text != "" {
-				block.text.WriteString(content.Text)
-				events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: block.index, BlockType: "text_delta", Text: content.Text})
-			} else if block.text.String() != content.Text {
-				return nil, streamError("item")
-			}
+		contentEvents, err := translator.completeTextItem(item, parsed.content, false, parsed.encryptedContent)
+		if err != nil {
+			return nil, err
 		}
-	case "function_call":
-		if wire.Item.CallID == "" || wire.Item.Name == "" || !validJSONObject(wire.Item.Arguments) {
-			return nil, streamError("item")
-		}
-		if _, ok := translator.names.Resolve(wire.Item.Name); !ok {
-			return nil, streamError("item")
-		}
-		if item.callID != "" && (item.callID != wire.Item.CallID || item.name != wire.Item.Name) {
-			return nil, streamError("item")
-		}
-		item.callID, item.name = wire.Item.CallID, wire.Item.Name
-		block, starts := translator.ensureBlock(item, 0)
-		events = append(events, starts...)
-		if block.text.Len() == 0 && wire.Item.Arguments != "" {
-			block.text.WriteString(wire.Item.Arguments)
-			events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: block.index, BlockType: "input_json_delta", JSONDelta: wire.Item.Arguments})
-		} else if block.text.String() != wire.Item.Arguments {
-			return nil, streamError("item")
-		}
+		events = append(events, contentEvents...)
 	case "reasoning":
-		for summaryIndex, summary := range wire.Item.Summary {
-			if summary.Type != "summary_text" {
-				return nil, streamError("item")
-			}
-			block, starts := translator.ensureBlock(item, summaryIndex)
-			events = append(events, starts...)
-			if block.text.Len() == 0 && summary.Text != "" {
-				block.text.WriteString(summary.Text)
-				events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: block.index, BlockType: "thinking_delta", Text: summary.Text})
-			} else if summary.Text != "" && block.text.String() != summary.Text {
-				return nil, streamError("item")
-			}
+		contentEvents, err := translator.completeTextItem(item, parsed.summary, true, parsed.encryptedContent)
+		if err != nil {
+			return nil, err
 		}
-		if wire.Item.EncryptedContent != "" {
-			signatureIndex := len(wire.Item.Summary) - 1
-			if signatureIndex < 0 {
-				signatureIndex = highestPartIndex(item.blocks)
-			}
-			block, starts := translator.ensureBlock(item, signatureIndex)
-			events = append(events, starts...)
-			if signature, ok := translator.store.Store(translator.context.Subscription, []byte(wire.Item.EncryptedContent), translator.hmacKey); ok {
-				events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: block.index, BlockType: "signature_delta", Signature: signature})
-			}
+		events = append(events, contentEvents...)
+	case "function_call":
+		contentEvents, err := translator.completeFunctionItem(item, parsed.arguments)
+		if err != nil {
+			return nil, err
 		}
-	}
-	partIndexes := make([]int, 0, len(item.blocks))
-	for partIndex := range item.blocks {
-		partIndexes = append(partIndexes, partIndex)
-	}
-	sort.Ints(partIndexes)
-	for _, partIndex := range partIndexes {
-		block := item.blocks[partIndex]
-		if !block.stopped {
-			block.stopped = true
-			events = append(events, canonical.Event{Kind: canonical.EventBlockStop, Index: block.index})
-		}
+		events = append(events, contentEvents...)
 	}
 	item.done = true
-	translator.completed[item.id] = struct{}{}
+	item.rawDone = append(json.RawMessage(nil), raw...)
+	translator.nextCompletionIndex++
 	return events, nil
 }
 
-func highestPartIndex(blocks map[int]*blockState) int {
-	highest := 0
-	for index := range blocks {
-		if index > highest {
-			highest = index
+func (translator *EventTranslator) completeTextItem(item *itemState, texts []string, reasoning bool, encrypted string) ([]canonical.Event, error) {
+	if item.activePart >= 0 {
+		return nil, streamError("ordering")
+	}
+	var events []canonical.Event
+	if len(item.parts) != 0 {
+		if len(item.parts) != len(texts) {
+			return nil, streamError("item")
+		}
+		for index, part := range item.parts {
+			if part.index != index || !part.textDone || !part.done || part.text.String() != texts[index] {
+				return nil, streamError("item")
+			}
+		}
+	} else if reasoning {
+		if len(texts) != 0 || encrypted != "" {
+			block, starts, err := translator.startBlock("thinking", "", "")
+			if err != nil {
+				return nil, err
+			}
+			item.reasoningBlock = block
+			events = append(events, starts...)
+			for index, text := range texts {
+				part := &partState{index: index, textDone: true, done: true, block: block}
+				part.text.WriteString(text)
+				item.parts = append(item.parts, part)
+				if text != "" {
+					events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: block.index, BlockType: "thinking_delta", Text: text})
+				}
+			}
+		}
+	} else {
+		for index, text := range texts {
+			block, starts, err := translator.startBlock("text", "", "")
+			if err != nil {
+				return nil, err
+			}
+			part := &partState{index: index, textDone: true, done: true, block: block}
+			part.text.WriteString(text)
+			item.parts = append(item.parts, part)
+			events = append(events, starts...)
+			if text != "" {
+				events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: block.index, BlockType: "text_delta", Text: text})
+			}
+			stops, err := translator.stopBlock(block)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, stops...)
 		}
 	}
-	return highest
+	if !reasoning {
+		return events, nil
+	}
+	if item.reasoningBlock == nil {
+		return events, nil
+	}
+	if translator.openBlock != item.reasoningBlock || item.reasoningBlock.stopped {
+		return nil, streamError("ordering")
+	}
+	if encrypted != "" {
+		if signature, ok := translator.store.Store(translator.context.Subscription, []byte(encrypted), translator.hmacKey); ok {
+			events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: item.reasoningBlock.index, BlockType: "signature_delta", Signature: signature})
+		}
+	}
+	stops, err := translator.stopBlock(item.reasoningBlock)
+	if err != nil {
+		return nil, err
+	}
+	return append(events, stops...), nil
 }
 
-func (translator *EventTranslator) completeResponse(data []byte, incomplete bool) ([]canonical.Event, error) {
-	var wire struct {
-		Response struct {
-			Status            string          `json:"status"`
-			IncompleteDetails json.RawMessage `json:"incomplete_details"`
-			Usage             json.RawMessage `json:"usage"`
-		} `json:"response"`
+func (translator *EventTranslator) completeFunctionItem(item *itemState, arguments string) ([]canonical.Event, error) {
+	if !validJSONObject(arguments) {
+		return nil, streamError("item")
 	}
-	if json.Unmarshal(data, &wire) != nil {
-		return nil, streamError("terminal")
+	var events []canonical.Event
+	var err error
+	if item.functionBlock == nil {
+		item.functionBlock, events, err = translator.startBlock("tool_use", item.callID, translator.names.Restore(item.name))
+		if err != nil {
+			return nil, err
+		}
+		translator.toolSeen = true
 	}
-	if wire.Response.Status == "incomplete" {
-		incomplete = true
+	if translator.openBlock != item.functionBlock || item.functionBlock.stopped {
+		return nil, streamError("ordering")
 	}
-	for _, item := range translator.items {
-		if !item.done {
-			return nil, streamError("ordering")
+	if item.argumentsDone {
+		if item.arguments.String() != arguments {
+			return nil, streamError("item")
+		}
+	} else {
+		if item.arguments.Len() != 0 {
+			return nil, streamError("item")
+		}
+		item.arguments.WriteString(arguments)
+		events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: item.functionBlock.index, BlockType: "input_json_delta", JSONDelta: arguments})
+		item.argumentsDone = true
+	}
+	stops, err := translator.stopBlock(item.functionBlock)
+	if err != nil {
+		return nil, err
+	}
+	return append(events, stops...), nil
+}
+
+func parseOutputItem(raw json.RawMessage, complete bool) (parsedItem, error) {
+	var wire outputItemWire
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &wire) != nil {
+		return parsedItem{}, errors.New("invalid item")
+	}
+	var item parsedItem
+	if decodeStrictString(wire.ID, &item.id) != nil || strings.TrimSpace(item.id) == "" || decodeStrictString(wire.Type, &item.kind) != nil || !validItemKind(item.kind) {
+		return parsedItem{}, errors.New("invalid item")
+	}
+	if item.kind == "function_call" {
+		if decodeStrictString(wire.CallID, &item.callID) != nil || strings.TrimSpace(item.callID) == "" || decodeStrictString(wire.Name, &item.name) != nil || strings.TrimSpace(item.name) == "" {
+			return parsedItem{}, errors.New("invalid function item")
+		}
+		if complete && decodeStrictString(wire.Arguments, &item.arguments) != nil {
+			return parsedItem{}, errors.New("invalid function item")
 		}
 	}
-	if incomplete {
-		if wire.Response.Status != "" && wire.Response.Status != "incomplete" {
+	if !complete {
+		return item, nil
+	}
+	var err error
+	switch item.kind {
+	case "message":
+		item.content, err = parseTextParts(wire.Content, "output_text")
+	case "reasoning":
+		item.summary, err = parseTextParts(wire.Summary, "summary_text")
+		if err == nil && len(wire.EncryptedContent) != 0 {
+			err = decodeStrictString(wire.EncryptedContent, &item.encryptedContent)
+		}
+	}
+	if err != nil {
+		return parsedItem{}, err
+	}
+	return item, nil
+}
+
+func parseTextParts(raw json.RawMessage, wantType string) ([]string, error) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, errors.New("missing parts")
+	}
+	var blocks []json.RawMessage
+	if json.Unmarshal(raw, &blocks) != nil || blocks == nil {
+		return nil, errors.New("invalid parts")
+	}
+	texts := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		text, err := parseTextPart(block, wantType)
+		if err != nil {
+			return nil, err
+		}
+		texts = append(texts, text)
+	}
+	return texts, nil
+}
+
+func parseTextPart(raw json.RawMessage, wantType string) (string, error) {
+	var wire struct {
+		Type json.RawMessage `json:"type"`
+		Text json.RawMessage `json:"text"`
+	}
+	var partType, text string
+	if len(raw) == 0 || json.Unmarshal(raw, &wire) != nil || decodeStrictString(wire.Type, &partType) != nil || partType != wantType || decodeStrictString(wire.Text, &text) != nil {
+		return "", errors.New("invalid text part")
+	}
+	return text, nil
+}
+
+func decodeStrictString(raw json.RawMessage, target *string) error {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, target) != nil {
+		return errors.New("invalid string")
+	}
+	return nil
+}
+
+func (translator *EventTranslator) completeResponse(data []byte, incomplete, requireOutput bool) ([]canonical.Event, error) {
+	var envelope struct {
+		Response json.RawMessage `json:"response"`
+	}
+	if json.Unmarshal(data, &envelope) != nil || len(envelope.Response) == 0 || bytes.Equal(bytes.TrimSpace(envelope.Response), []byte("null")) {
+		return nil, streamError("terminal")
+	}
+	var response struct {
+		Status            string          `json:"status"`
+		Output            json.RawMessage `json:"output"`
+		IncompleteDetails json.RawMessage `json:"incomplete_details"`
+		Usage             json.RawMessage `json:"usage"`
+	}
+	if json.Unmarshal(envelope.Response, &response) != nil {
+		return nil, streamError("terminal")
+	}
+	var events []canonical.Event
+	if requireOutput {
+		if len(response.Output) == 0 || bytes.Equal(bytes.TrimSpace(response.Output), []byte("null")) {
 			return nil, streamError("terminal")
 		}
-	} else if wire.Response.Status != "" && wire.Response.Status != "completed" {
+		var output []json.RawMessage
+		if json.Unmarshal(response.Output, &output) != nil || output == nil {
+			return nil, streamError("terminal")
+		}
+		if len(output) == 0 {
+			if translator.nextCompletionIndex != translator.nextOutputIndex {
+				return nil, streamError("ordering")
+			}
+		} else {
+			for index, raw := range output {
+				itemID := translator.outputIDs[index]
+				if itemID != "" && translator.items[itemID].done {
+					if !equalJSON(translator.items[itemID].rawDone, raw) {
+						return nil, streamError("terminal")
+					}
+					continue
+				}
+				itemEvents, err := translator.completeItemRaw(index, raw)
+				if err != nil {
+					return nil, err
+				}
+				events = append(events, itemEvents...)
+			}
+			if len(output) != translator.nextOutputIndex || translator.nextCompletionIndex != translator.nextOutputIndex {
+				return nil, streamError("terminal")
+			}
+		}
+	} else if translator.nextCompletionIndex != translator.nextOutputIndex {
+		return nil, streamError("ordering")
+	}
+	if response.Status == "incomplete" {
+		incomplete = true
+	}
+	if incomplete {
+		if response.Status != "" && response.Status != "incomplete" {
+			return nil, streamError("terminal")
+		}
+	} else if response.Status != "" && response.Status != "completed" {
 		return nil, streamError("terminal")
 	}
-	raw, err := parseProviderUsage(wire.Response.Usage)
+	raw, err := parseProviderUsage(response.Usage)
 	if err != nil {
 		return nil, streamError("usage")
 	}
-	mapped := MapUsage(raw, ScaleOptions{RequestedModel: translator.model, Eligible: translator.context.OneMillionEligible, MaxInputTokens: translator.context.Model.MaxInputTokens, OnSkipped: translator.options.ScaleSkipped})
+	mapped := MapUsage(raw, ScaleOptions{
+		RequestedModel: translator.model,
+		Eligible:       translator.context.OneMillionEligible,
+		MaxInputTokens: translator.context.Model.MaxInputTokens,
+		Diagnostics:    translator.options.ScaleDiagnostics,
+	})
 	stop := "end_turn"
 	if translator.toolSeen {
 		stop = "tool_use"
 	} else if incomplete {
 		stop = "max_tokens"
 	}
-	events := translator.ensureMessageStart()
+	events = append(events, translator.ensureMessageStart()...)
 	events = append(events,
 		canonical.Event{Kind: canonical.EventMessageDelta, StopReason: stop, Usage: mapped.Client, RawUsage: mapped.Raw},
 		canonical.Event{Kind: canonical.EventMessageStop},
 	)
 	translator.terminal = true
 	return events, nil
+}
+
+func equalJSON(left, right json.RawMessage) bool {
+	decode := func(raw json.RawMessage) (any, error) {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		if decoder.Decode(&struct{}{}) == nil {
+			return nil, errors.New("trailing JSON")
+		}
+		return value, nil
+	}
+	leftValue, leftErr := decode(left)
+	rightValue, rightErr := decode(right)
+	return leftErr == nil && rightErr == nil && reflect.DeepEqual(leftValue, rightValue)
 }
 
 func validItemKind(value string) bool {

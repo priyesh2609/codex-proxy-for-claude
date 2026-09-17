@@ -13,15 +13,25 @@ type ScaleOptions struct {
 	RequestedModel string
 	Eligible       bool
 	MaxInputTokens int64
-	OnSkipped      func()
+	Diagnostics    *ScaleDiagnostics
+}
+
+// ScaleDiagnostics owns once-only scale diagnostics for one proxy runtime.
+// It is deliberately not package-global so independent server and test
+// instances cannot suppress one another's notices.
+type ScaleDiagnostics struct {
+	once   sync.Once
+	notify func()
+}
+
+func NewScaleDiagnostics(notify func()) *ScaleDiagnostics {
+	return &ScaleDiagnostics{notify: notify}
 }
 
 type UsageResult struct {
 	Raw    canonical.ProviderUsage
 	Client canonical.Usage
 }
-
-var skippedScaleNotice sync.Once
 
 func MapUsage(raw canonical.ProviderUsage, options ScaleOptions) UsageResult {
 	raw.InputTokens = clampNonnegative(raw.InputTokens)
@@ -48,8 +58,8 @@ func MapUsage(raw canonical.ProviderUsage, options ScaleOptions) UsageResult {
 }
 
 func notifyScaleSkipped(options ScaleOptions) {
-	if options.OnSkipped != nil {
-		skippedScaleNotice.Do(options.OnSkipped)
+	if options.Diagnostics != nil && options.Diagnostics.notify != nil {
+		options.Diagnostics.once.Do(options.Diagnostics.notify)
 	}
 }
 

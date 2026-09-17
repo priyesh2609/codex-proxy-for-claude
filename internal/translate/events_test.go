@@ -42,11 +42,15 @@ func TestEventTranslatorReasoningToolAndUsage(t *testing.T) {
 	frames := []codex.Frame{
 		frame("response.created", `"response":{"id":"provider-id"}`),
 		frame("response.output_item.added", `"output_index":0,"item":{"id":"provider-reasoning","type":"reasoning","summary":[]}`),
+		frame("response.reasoning_summary_part.added", `"output_index":0,"summary_index":0,"item_id":"provider-reasoning","part":{"type":"summary_text","text":""}`),
 		frame("response.reasoning_summary_text.delta", `"output_index":0,"summary_index":0,"item_id":"provider-reasoning","delta":"think"`),
+		frame("response.reasoning_summary_text.done", `"output_index":0,"summary_index":0,"item_id":"provider-reasoning","text":"think"`),
+		frame("response.reasoning_summary_part.done", `"output_index":0,"summary_index":0,"item_id":"provider-reasoning","part":{"type":"summary_text","text":"think"}`),
 		frame("response.output_item.done", `"output_index":0,"item":{"id":"provider-reasoning","type":"reasoning","encrypted_content":"ciphertext","summary":[{"type":"summary_text","text":"think"}]}`),
 		frame("response.output_item.added", `"output_index":1,"item":{"id":"provider-tool","type":"function_call","call_id":"call_1","name":"tool_one","arguments":""}`),
 		frame("response.function_call_arguments.delta", `"output_index":1,"item_id":"provider-tool","delta":"{\"x\":"`),
 		frame("response.function_call_arguments.delta", `"output_index":1,"item_id":"provider-tool","delta":"1}"`),
+		frame("response.function_call_arguments.done", `"output_index":1,"item_id":"provider-tool","arguments":"{\"x\":1}"`),
 		frame("response.output_item.done", `"output_index":1,"item":{"id":"provider-tool","type":"function_call","call_id":"call_1","name":"tool_one","arguments":"{\"x\":1}"}`),
 		frame("response.future", `"secret":"not reported"`),
 		frame("response.future", `"secret":"not reported twice"`),
@@ -89,7 +93,7 @@ func TestEventTranslatorReasoningToolAndUsage(t *testing.T) {
 	if last.StopReason != "tool_use" || last.Usage.InputTokens != 45 || last.Usage.CacheReadTokens != 40 || last.Usage.CacheWriteTokens != 15 || last.Usage.OutputTokens != 10 || last.Usage.ReasoningTokens != 4 {
 		t.Fatalf("terminal event mismatch: %#v", last)
 	}
-	if last.RawUsage.InputTokens != 100 || unknown["response.future"] != 1 {
+	if last.RawUsage.InputTokens != 100 || unknown[translate.UnknownEventDiagnostic] != 1 || len(unknown) != 1 {
 		t.Fatalf("raw usage/unknown callback mismatch: %#v / %#v", last.RawUsage, unknown)
 	}
 	serialized, err := translate.MarshalAnthropicEvent(events[3])
@@ -142,7 +146,7 @@ func TestEventTranslatorSynthesizesDoneItemsAndStopsAtTerminalWithoutEOF(t *test
 func TestEventTranslatorIncompleteUsesMaxTokens(t *testing.T) {
 	for _, terminal := range []codex.Frame{
 		frame("response.incomplete", `"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1,"output_tokens":2}}`),
-		frame("response.completed", `"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1,"output_tokens":2}}`),
+		frame("response.completed", `"response":{"status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1,"output_tokens":2}}`),
 	} {
 		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg_max" }})
 		events, err := translator.Consume(terminal)
@@ -167,7 +171,7 @@ func TestEventTranslatorRejectsMalformedOrderingAndFailuresSafely(t *testing.T) 
 		{"duplicate index", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_item.added", `"output_index":0,"item":{"id":"y","type":"message"}`)}},
 		{"cross item delta", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"y","delta":"bad"`)}},
 		{"duplicate completion", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"message","content":[]}`), frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"message","content":[]}`)}},
-		{"incomplete active item", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.completed", `"response":{"status":"completed"}`)}},
+		{"incomplete active item", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.completed", `"response":{"status":"completed","output":[]}`)}},
 		{"bad function arguments", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{"}`)}},
 		{"unknown function name", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{}"}`)}},
 		{"missing content index", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_text.delta", `"output_index":0,"item_id":"x","delta":"bad"`)}},
@@ -202,7 +206,7 @@ func TestEventTranslatorFinishRejectsMissingTerminal(t *testing.T) {
 	if err := translator.Finish(); err == nil {
 		t.Fatal("missing terminal event was accepted")
 	}
-	if _, err := translator.Consume(frame("response.completed", `"response":{"status":"completed"}`)); err != nil {
+	if _, err := translator.Consume(frame("response.completed", `"response":{"status":"completed","output":[]}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := translator.Finish(); err != nil {
@@ -214,10 +218,13 @@ func TestEventTranslatorNoDuplicateWhenDeltasAndDoneAgree(t *testing.T) {
 	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
 	frames := []codex.Frame{
 		frame("response.output_item.added", `"output_index":0,"item":{"id":"m","type":"message"}`),
+		frame("response.content_part.added", `"output_index":0,"content_index":0,"item_id":"m","part":{"type":"output_text","text":""}`),
 		frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"m","delta":"a"`),
 		frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"m","delta":"b"`),
+		frame("response.output_text.done", `"output_index":0,"content_index":0,"item_id":"m","text":"ab"`),
+		frame("response.content_part.done", `"output_index":0,"content_index":0,"item_id":"m","part":{"type":"output_text","text":"ab"}`),
 		frame("response.output_item.done", `"output_index":0,"item":{"id":"m","type":"message","content":[{"type":"output_text","text":"ab"}]}`),
-		frame("response.completed", `"response":{"status":"completed"}`),
+		frame("response.completed", `"response":{"status":"completed","output":[]}`),
 	}
 	var events []canonical.Event
 	for _, input := range frames {
@@ -262,14 +269,13 @@ func TestEventTranslatorPreservesMultipleDoneBlockOrder(t *testing.T) {
 		}
 		if got := eventKinds(events); !reflect.DeepEqual(got, []canonical.EventKind{
 			canonical.EventMessageStart,
-			canonical.EventBlockStart, canonical.EventBlockDelta,
-			canonical.EventBlockStart, canonical.EventBlockDelta,
-			canonical.EventBlockStop, canonical.EventBlockStop,
+			canonical.EventBlockStart, canonical.EventBlockDelta, canonical.EventBlockStop,
+			canonical.EventBlockStart, canonical.EventBlockDelta, canonical.EventBlockStop,
 		}) {
 			t.Fatalf("iteration %d: events=%#v", iteration, events)
 		}
-		if events[5].Index != 0 || events[6].Index != 1 {
-			t.Fatalf("iteration %d: unordered stops %#v", iteration, events[5:])
+		if events[3].Index != 0 || events[6].Index != 1 {
+			t.Fatalf("iteration %d: unordered stops %#v", iteration, events)
 		}
 	}
 }
@@ -279,8 +285,14 @@ func TestEventTranslatorSupportsMultipleReasoningSummaryParts(t *testing.T) {
 	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), store, key, translate.EventOptions{ID: func() string { return "msg" }})
 	frames := []codex.Frame{
 		frame("response.output_item.added", `"output_index":0,"item":{"id":"r","type":"reasoning"}`),
+		frame("response.reasoning_summary_part.added", `"output_index":0,"summary_index":0,"item_id":"r","part":{"type":"summary_text","text":""}`),
 		frame("response.reasoning_summary_text.delta", `"output_index":0,"summary_index":0,"item_id":"r","delta":"first"`),
+		frame("response.reasoning_summary_text.done", `"output_index":0,"summary_index":0,"item_id":"r","text":"first"`),
+		frame("response.reasoning_summary_part.done", `"output_index":0,"summary_index":0,"item_id":"r","part":{"type":"summary_text","text":"first"}`),
+		frame("response.reasoning_summary_part.added", `"output_index":0,"summary_index":1,"item_id":"r","part":{"type":"summary_text","text":""}`),
 		frame("response.reasoning_summary_text.delta", `"output_index":0,"summary_index":1,"item_id":"r","delta":"second"`),
+		frame("response.reasoning_summary_text.done", `"output_index":0,"summary_index":1,"item_id":"r","text":"second"`),
+		frame("response.reasoning_summary_part.done", `"output_index":0,"summary_index":1,"item_id":"r","part":{"type":"summary_text","text":"second"}`),
 		frame("response.output_item.done", `"output_index":0,"item":{"id":"r","type":"reasoning","encrypted_content":"cipher","summary":[{"type":"summary_text","text":"first"},{"type":"summary_text","text":"second"}]}`),
 	}
 	var events []canonical.Event
@@ -291,20 +303,27 @@ func TestEventTranslatorSupportsMultipleReasoningSummaryParts(t *testing.T) {
 		}
 		events = append(events, out...)
 	}
-	if events[1].Index != 0 || events[3].Index != 1 {
-		t.Fatalf("summary part indexes lost: %#v", events)
+	if events[1].Index != 0 {
+		t.Fatalf("summary block index lost: %#v", events)
 	}
 	var signatureCount int
 	for _, event := range events {
 		if event.BlockType == "signature_delta" {
 			signatureCount++
-			if event.Index != 1 {
+			if event.Index != 0 {
 				t.Fatalf("signature attached to wrong summary: %#v", event)
 			}
 		}
 	}
 	if signatureCount != 1 {
 		t.Fatalf("signature count=%d", signatureCount)
+	}
+	if got := eventKinds(events); !reflect.DeepEqual(got, []canonical.EventKind{
+		canonical.EventMessageStart, canonical.EventBlockStart,
+		canonical.EventBlockDelta, canonical.EventBlockDelta, canonical.EventBlockDelta,
+		canonical.EventBlockStop,
+	}) {
+		t.Fatalf("reasoning parts were not collapsed: %#v", events)
 	}
 }
 
@@ -365,5 +384,272 @@ func TestFrozenPhase0FramesTranslateWithoutTerminalOutput(t *testing.T) {
 				t.Fatalf("turn2 did not preserve text completion: %s", buffered)
 			}
 		})
+	}
+}
+
+func TestEventTranslatorReconcilesTerminalOutputAndSynthesizesTerminalOnlyItems(t *testing.T) {
+	message := `{"id":"m","type":"message","content":[{"type":"output_text","text":"terminal"}]}`
+	toolNames := translate.NewToolNameMap(nil)
+
+	t.Run("terminal only", func(t *testing.T) {
+		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", toolNames, nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+		events, err := translator.Consume(frame("response.completed", `"response":{"status":"completed","output":[`+message+`]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		buffered, err := translate.ReduceAnthropic(events)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(buffered, []byte(`"text":"terminal"`)) {
+			t.Fatalf("terminal item was not synthesized: %s", buffered)
+		}
+	})
+
+	t.Run("matching done and terminal", func(t *testing.T) {
+		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", toolNames, nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+		if _, err := translator.Consume(frame("response.output_item.done", `"output_index":0,"item":`+message)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := translator.Consume(frame("response.completed", `"response":{"status":"completed","output":[`+message+`]}`)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, test := range []struct {
+		name     string
+		terminal string
+	}{
+		{"conflicting identity", `[{"id":"other","type":"message","content":[{"type":"output_text","text":"terminal"}]}]`},
+		{"conflicting content", `[{"id":"m","type":"message","content":[{"type":"output_text","text":"different"}]}]`},
+		{"lost completed item", `[{"id":"m","type":"message","content":[{"type":"output_text","text":"terminal"}]}]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", toolNames, nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+			if _, err := translator.Consume(frame("response.output_item.done", `"output_index":0,"item":`+message)); err != nil {
+				t.Fatal(err)
+			}
+			if test.name == "lost completed item" {
+				second := `{"id":"m2","type":"message","content":[{"type":"output_text","text":"second"}]}`
+				if _, err := translator.Consume(frame("response.output_item.done", `"output_index":1,"item":`+second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := translator.Consume(frame("response.completed", `"response":{"status":"completed","output":`+test.terminal+`}`)); err == nil {
+				t.Fatal("conflicting terminal output was accepted")
+			}
+		})
+	}
+
+	t.Run("active item completed by matching terminal item", func(t *testing.T) {
+		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", toolNames, nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+		if _, err := translator.Consume(frame("response.output_item.added", `"output_index":0,"item":{"id":"m","type":"message"}`)); err != nil {
+			t.Fatal(err)
+		}
+		events, err := translator.Consume(frame("response.completed", `"response":{"status":"completed","output":[`+message+`]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) < 4 {
+			t.Fatalf("active terminal completion did not synthesize events: %#v", events)
+		}
+	})
+
+	t.Run("active item requires matching terminal item", func(t *testing.T) {
+		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", toolNames, nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+		if _, err := translator.Consume(frame("response.output_item.added", `"output_index":0,"item":{"id":"m","type":"message"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := translator.Consume(frame("response.completed", `"response":{"status":"completed","output":[{"id":"other","type":"message","content":[]}]}`)); err == nil {
+			t.Fatal("mismatched active item was accepted")
+		}
+	})
+}
+
+func TestEventTranslatorRequiresContiguousOutputIndexesAndUniqueCallIDs(t *testing.T) {
+	toolNames := translate.NewToolNameMap(map[string]string{"one": "one", "two": "two"})
+	tests := []struct {
+		name   string
+		frames []codex.Frame
+	}{
+		{"lone index five", []codex.Frame{frame("response.output_item.added", `"output_index":5,"item":{"id":"m","type":"message"}`)}},
+		{"gap", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"m0","type":"message"}`), frame("response.output_item.added", `"output_index":2,"item":{"id":"m2","type":"message"}`)}},
+		{"reverse completion", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"m0","type":"message"}`), frame("response.output_item.added", `"output_index":1,"item":{"id":"m1","type":"message"}`), frame("response.output_item.done", `"output_index":1,"item":{"id":"m1","type":"message","content":[]}`)}},
+		{"duplicate call id", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"f0","type":"function_call","call_id":"same","name":"one"}`), frame("response.output_item.added", `"output_index":1,"item":{"id":"f1","type":"function_call","call_id":"same","name":"two"}`)}},
+		{"blank call id", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"f0","type":"function_call","call_id":"  ","name":"one"}`)}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", toolNames, nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+			var got error
+			for _, input := range test.frames {
+				_, got = translator.Consume(input)
+				if got != nil {
+					break
+				}
+			}
+			if got == nil {
+				t.Fatal("invalid output ordering/call ID was accepted")
+			}
+		})
+	}
+}
+
+func TestEventTranslatorEnforcesSequentialAuthoritativeContentParts(t *testing.T) {
+	validPrefix := []codex.Frame{
+		frame("response.output_item.added", `"output_index":0,"item":{"id":"m","type":"message"}`),
+		frame("response.content_part.added", `"output_index":0,"content_index":0,"item_id":"m","part":{"type":"output_text","text":""}`),
+		frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"m","delta":"one"`),
+		frame("response.output_text.done", `"output_index":0,"content_index":0,"item_id":"m","text":"one"`),
+		frame("response.content_part.done", `"output_index":0,"content_index":0,"item_id":"m","part":{"type":"output_text","text":"one"}`),
+	}
+	t.Run("valid sequential blocks", func(t *testing.T) {
+		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+		frames := append(append([]codex.Frame{}, validPrefix...),
+			frame("response.content_part.added", `"output_index":0,"content_index":1,"item_id":"m","part":{"type":"output_text","text":""}`),
+			frame("response.output_text.done", `"output_index":0,"content_index":1,"item_id":"m","text":"two"`),
+			frame("response.content_part.done", `"output_index":0,"content_index":1,"item_id":"m","part":{"type":"output_text","text":"two"}`),
+			frame("response.output_item.done", `"output_index":0,"item":{"id":"m","type":"message","content":[{"type":"output_text","text":"one"},{"type":"output_text","text":"two"}]}`),
+		)
+		var events []canonical.Event
+		for _, input := range frames {
+			out, err := translator.Consume(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events = append(events, out...)
+		}
+		if got := eventKinds(events); !reflect.DeepEqual(got, []canonical.EventKind{
+			canonical.EventMessageStart,
+			canonical.EventBlockStart, canonical.EventBlockDelta, canonical.EventBlockStop,
+			canonical.EventBlockStart, canonical.EventBlockDelta, canonical.EventBlockStop,
+		}) {
+			t.Fatalf("invalid block lifecycle: %#v", events)
+		}
+	})
+
+	tests := []struct {
+		name   string
+		frames []codex.Frame
+	}{
+		{"first part gap", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"m","type":"message"}`), frame("response.content_part.added", `"output_index":0,"content_index":1,"item_id":"m","part":{"type":"output_text","text":""}`)}},
+		{"next part before stop", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"m","type":"message"}`), frame("response.content_part.added", `"output_index":0,"content_index":0,"item_id":"m","part":{"type":"output_text","text":""}`), frame("response.content_part.added", `"output_index":0,"content_index":1,"item_id":"m","part":{"type":"output_text","text":""}`)}},
+		{"delta after part done", append(append([]codex.Frame{}, validPrefix...), frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"m","delta":"late"`))},
+		{"streamed part absent from done", append(append([]codex.Frame{}, validPrefix...), frame("response.output_item.done", `"output_index":0,"item":{"id":"m","type":"message","content":[]}`))},
+		{"done part absent from stream", append(append([]codex.Frame{}, validPrefix...), frame("response.output_item.done", `"output_index":0,"item":{"id":"m","type":"message","content":[{"type":"output_text","text":"one"},{"type":"output_text","text":"extra"}]}`))},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+			var got error
+			for _, input := range test.frames {
+				_, got = translator.Consume(input)
+				if got != nil {
+					break
+				}
+			}
+			if got == nil {
+				t.Fatal("invalid content part sequence was accepted")
+			}
+		})
+	}
+}
+
+func TestReasoningSummariesCollapseAndNoKeyRemainsRoundTrippable(t *testing.T) {
+	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+	frames := []codex.Frame{
+		frame("response.output_item.added", `"output_index":0,"item":{"id":"r","type":"reasoning"}`),
+		frame("response.reasoning_summary_part.added", `"output_index":0,"summary_index":0,"item_id":"r","part":{"type":"summary_text","text":""}`),
+		frame("response.reasoning_summary_text.done", `"output_index":0,"summary_index":0,"item_id":"r","text":"first"`),
+		frame("response.reasoning_summary_part.done", `"output_index":0,"summary_index":0,"item_id":"r","part":{"type":"summary_text","text":"first"}`),
+		frame("response.reasoning_summary_part.added", `"output_index":0,"summary_index":1,"item_id":"r","part":{"type":"summary_text","text":""}`),
+		frame("response.reasoning_summary_text.done", `"output_index":0,"summary_index":1,"item_id":"r","text":"second"`),
+		frame("response.reasoning_summary_part.done", `"output_index":0,"summary_index":1,"item_id":"r","part":{"type":"summary_text","text":"second"}`),
+		frame("response.output_item.done", `"output_index":0,"item":{"id":"r","type":"reasoning","encrypted_content":"ciphertext","summary":[{"type":"summary_text","text":"first"},{"type":"summary_text","text":"second"}]}`),
+		frame("response.completed", `"response":{"status":"completed","output":[]}`),
+	}
+	var events []canonical.Event
+	for _, input := range frames {
+		out, err := translator.Consume(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, out...)
+	}
+	starts, stops, signatures := 0, 0, 0
+	for _, event := range events {
+		switch event.Kind {
+		case canonical.EventBlockStart:
+			starts++
+		case canonical.EventBlockStop:
+			stops++
+		}
+		if event.BlockType == "signature_delta" {
+			signatures++
+		}
+	}
+	if starts != 1 || stops != 1 || signatures != 0 {
+		t.Fatalf("reasoning did not collapse safely: starts=%d stops=%d signatures=%d events=%#v", starts, stops, signatures, events)
+	}
+	buffered, err := translate.ReduceAnthropic(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(buffered, []byte(`"thinking":"firstsecond"`)) || bytes.Contains(buffered, []byte("signature")) || bytes.Contains(buffered, []byte("ciphertext")) {
+		t.Fatalf("invalid unsigned thinking output: %s", buffered)
+	}
+	var response struct {
+		Content []json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(buffered, &response); err != nil || len(response.Content) != 1 {
+		t.Fatalf("decode buffered: %v %s", err, buffered)
+	}
+	roundTrip := `{"model":"gpt","messages":[{"role":"assistant","content":[` + string(response.Content[0]) + `]}]}`
+	if _, _, err := canonical.ParseAnthropic([]byte(roundTrip), "s"); err != nil {
+		t.Fatalf("unsigned thinking did not round trip: %v body=%s", err, roundTrip)
+	}
+}
+
+func TestBufferedBlocksUseTypeSpecificRequiredFields(t *testing.T) {
+	events := []canonical.Event{
+		{Kind: canonical.EventMessageStart, MessageID: "msg", Model: "gpt"},
+		{Kind: canonical.EventBlockStart, Index: 0, BlockType: "text"},
+		{Kind: canonical.EventBlockStop, Index: 0},
+		{Kind: canonical.EventBlockStart, Index: 1, BlockType: "thinking"},
+		{Kind: canonical.EventBlockStop, Index: 1},
+		{Kind: canonical.EventMessageDelta, StopReason: "end_turn"},
+		{Kind: canonical.EventMessageStop},
+	}
+	buffered, err := translate.ReduceAnthropic(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Content []map[string]json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(buffered, &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Content) != 2 {
+		t.Fatalf("content=%s", buffered)
+	}
+	if _, ok := response.Content[0]["text"]; !ok || len(response.Content[0]) != 2 {
+		t.Fatalf("text block is not type-specific/required: %s", response.Content[0])
+	}
+	if _, ok := response.Content[1]["thinking"]; !ok || len(response.Content[1]) != 2 {
+		t.Fatalf("thinking block is not type-specific/required: %s", response.Content[1])
+	}
+}
+
+func TestUnknownEventDiagnosticIsConstantAndOncePerTranslator(t *testing.T) {
+	var values []string
+	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{UnknownEvent: func(value string) { values = append(values, value) }})
+	for _, eventType := range []string{"response.future_one", "response.future_two", "response.future_three"} {
+		if _, err := translator.Consume(frame(eventType, `"attacker_controlled":"value"`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !reflect.DeepEqual(values, []string{translate.UnknownEventDiagnostic}) {
+		t.Fatalf("unsafe/amplified diagnostics: %#v", values)
 	}
 }

@@ -171,3 +171,67 @@ func TestSignatureKeyResultFormattingIsRedacted(t *testing.T) {
 		t.Fatalf("signature key JSON exposed key bytes: %s", encoded)
 	}
 }
+
+func TestConcurrentNoEnvironmentSignatureKeyCreatorsConverge(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 32
+	results := make([]translate.SignatureKeyResult, workers)
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for worker := range workers {
+		group.Add(1)
+		go func(worker int) {
+			defer group.Done()
+			<-start
+			results[worker] = translate.LoadSignatureKey(dataDir, "")
+		}(worker)
+	}
+	close(start)
+	group.Wait()
+	for worker, result := range results {
+		if result.Warning != "" || len(result.Key) != 32 {
+			t.Fatalf("worker %d did not converge: warning=%q key_bytes=%d", worker, result.Warning, len(result.Key))
+		}
+		if !bytes.Equal(result.Key, results[0].Key) {
+			t.Fatalf("worker %d returned a different key", worker)
+		}
+	}
+}
+
+func TestConcurrentDifferentEnvironmentSignatureKeysReportConflict(t *testing.T) {
+	for iteration := 0; iteration < 20; iteration++ {
+		dataDir := t.TempDir()
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		keys := [][]byte{bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)}
+		results := make([]translate.SignatureKeyResult, len(keys))
+		start := make(chan struct{})
+		var group sync.WaitGroup
+		for worker := range keys {
+			group.Add(1)
+			go func(worker int) {
+				defer group.Done()
+				<-start
+				results[worker] = translate.LoadSignatureKey(dataDir, base64.StdEncoding.EncodeToString(keys[worker]))
+			}(worker)
+		}
+		close(start)
+		group.Wait()
+		successes, conflicts := 0, 0
+		for _, result := range results {
+			if len(result.Key) != 0 {
+				successes++
+			}
+			if strings.Contains(result.Warning, "conflicts") {
+				conflicts++
+			}
+		}
+		if successes != 1 || conflicts != 1 {
+			t.Fatalf("iteration %d: successes=%d conflicts=%d results=%#v", iteration, successes, conflicts, results)
+		}
+	}
+}

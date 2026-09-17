@@ -155,6 +155,9 @@ func parseSystem(raw json.RawMessage, request *Request, diagnostics *Diagnostics
 	if len(raw) == 0 {
 		return nil
 	}
+	if isJSONNull(raw) {
+		return errors.New("invalid system")
+	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		request.System = []string{text}
@@ -173,7 +176,7 @@ func parseSystem(raw json.RawMessage, request *Request, diagnostics *Diagnostics
 			return errors.New("invalid system block")
 		}
 		var value string
-		if json.Unmarshal(block.Text, &value) != nil {
+		if strictString(block.Text, &value) != nil {
 			return errors.New("invalid system text")
 		}
 		request.System = append(request.System, value)
@@ -201,7 +204,7 @@ func parseMessages(raw json.RawMessage, request *Request, diagnostics *Diagnosti
 		}
 		parsed := Message{Role: message.Role}
 		var text string
-		if json.Unmarshal(message.Content, &text) == nil {
+		if strictString(message.Content, &text) == nil {
 			parsed.Parts = []Part{{Kind: PartText, Text: text}}
 		} else {
 			var blocks []json.RawMessage
@@ -243,7 +246,7 @@ func parsePart(raw json.RawMessage, diagnostics *Diagnostics) (Part, bool, error
 			Text json.RawMessage `json:"text"`
 		}
 		var text string
-		if json.Unmarshal(raw, &block) != nil || json.Unmarshal(block.Text, &text) != nil {
+		if json.Unmarshal(raw, &block) != nil || strictString(block.Text, &text) != nil {
 			return Part{}, false, errors.New("invalid text block")
 		}
 		return Part{Kind: PartText, Text: text}, true, nil
@@ -302,7 +305,10 @@ func parsePart(raw json.RawMessage, diagnostics *Diagnostics) (Part, bool, error
 			Signature json.RawMessage `json:"signature"`
 		}
 		var thinking, signature string
-		if json.Unmarshal(raw, &block) != nil || json.Unmarshal(block.Thinking, &thinking) != nil || json.Unmarshal(block.Signature, &signature) != nil {
+		if json.Unmarshal(raw, &block) != nil || strictString(block.Thinking, &thinking) != nil {
+			return Part{}, false, errors.New("invalid thinking")
+		}
+		if len(block.Signature) != 0 && strictString(block.Signature, &signature) != nil {
 			return Part{}, false, errors.New("invalid thinking")
 		}
 		return Part{Kind: PartReasoning, Text: thinking, Signature: signature}, true, nil
@@ -323,7 +329,7 @@ func parseTools(raw json.RawMessage, request *Request, diagnostics *Diagnostics)
 	}
 	var tools []struct {
 		Name         string          `json:"name"`
-		Description  string          `json:"description"`
+		Description  json.RawMessage `json:"description"`
 		InputSchema  json.RawMessage `json:"input_schema"`
 		CacheControl json.RawMessage `json:"cache_control"`
 	}
@@ -338,8 +344,12 @@ func parseTools(raw json.RawMessage, request *Request, diagnostics *Diagnostics)
 		if _, exists := seen[tool.Name]; exists {
 			return errors.New("duplicate tool")
 		}
+		var description string
+		if len(tool.Description) != 0 && strictString(tool.Description, &description) != nil {
+			return errors.New("invalid tool description")
+		}
 		seen[tool.Name] = struct{}{}
-		request.Tools = append(request.Tools, Tool{Name: tool.Name, Description: tool.Description, InputSchema: compactJSON(tool.InputSchema)})
+		request.Tools = append(request.Tools, Tool{Name: tool.Name, Description: description, InputSchema: compactJSON(tool.InputSchema)})
 		if len(tool.CacheControl) != 0 {
 			diagnostics.DroppedCacheControl = true
 		}
@@ -495,8 +505,23 @@ func parseStops(primary, fallback json.RawMessage, request *Request) error {
 		request.StopSequences = []string{one}
 		return nil
 	}
-	if json.Unmarshal(raw, &request.StopSequences) != nil || request.StopSequences == nil {
+	var values []json.RawMessage
+	if json.Unmarshal(raw, &values) != nil || values == nil {
 		return errors.New("invalid stops")
+	}
+	for _, value := range values {
+		var stop string
+		if strictString(value, &stop) != nil {
+			return errors.New("invalid stops")
+		}
+		request.StopSequences = append(request.StopSequences, stop)
+	}
+	return nil
+}
+
+func strictString(raw json.RawMessage, target *string) error {
+	if len(raw) == 0 || isJSONNull(raw) || json.Unmarshal(raw, target) != nil {
+		return errors.New("invalid string")
 	}
 	return nil
 }

@@ -12,6 +12,8 @@ import (
 
 const SignatureKeyFileName = "signature.key"
 
+var errSignatureKeyConflict = errors.New("signature key conflict")
+
 type SignatureKeyResult struct {
 	Key     []byte
 	Warning string
@@ -28,6 +30,7 @@ func LoadSignatureKey(dataDir, encodedEnvironmentKey string) SignatureKeyResult 
 		return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
 	}
 	var desired []byte
+	environmentProvided := encodedEnvironmentKey != ""
 	if encodedEnvironmentKey != "" {
 		decoded, err := base64.StdEncoding.DecodeString(encodedEnvironmentKey)
 		if err != nil || len(decoded) < 32 {
@@ -58,9 +61,12 @@ func LoadSignatureKey(dataDir, encodedEnvironmentKey string) SignatureKeyResult 
 			return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
 		}
 	}
-	installed, err := installSignatureKey(dataDir, path, desired)
+	installed, err := installSignatureKey(dataDir, path, desired, environmentProvided)
 	zero(desired)
 	if err != nil {
+		if errors.Is(err, errSignatureKeyConflict) {
+			return SignatureKeyResult{Warning: "thinking continuity key conflicts with existing key"}
+		}
 		return SignatureKeyResult{Warning: "thinking continuity key unavailable"}
 	}
 	return SignatureKeyResult{Key: installed}
@@ -104,7 +110,7 @@ func readSignatureKey(path string) ([]byte, error) {
 	return key, nil
 }
 
-func installSignatureKey(dataDir, path string, key []byte) ([]byte, error) {
+func installSignatureKey(dataDir, path string, key []byte, requireMatch bool) ([]byte, error) {
 	temporary, err := os.CreateTemp(dataDir, ".signature-key-*")
 	if err != nil {
 		return nil, err
@@ -130,8 +136,12 @@ func installSignatureKey(dataDir, path string, key []byte) ([]byte, error) {
 	if err := os.Link(temporaryPath, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			existing, readErr := readSignatureKey(path)
-			if readErr == nil && bytes.Equal(existing, key) {
-				return existing, nil
+			if readErr == nil {
+				if !requireMatch || bytes.Equal(existing, key) {
+					return existing, nil
+				}
+				zero(existing)
+				return nil, errSignatureKeyConflict
 			}
 			zero(existing)
 		}

@@ -167,3 +167,38 @@ func TestParseAnthropicRejectsRoleViolationsAndAmbiguousToolLinkage(t *testing.T
 		}
 	}
 }
+
+func TestParseAnthropicRejectsNullOrMalformedKnownStrings(t *testing.T) {
+	tests := []string{
+		`{"model":"gpt","system":null,"messages":[]}`,
+		`{"model":"gpt","system":[{"type":"text","text":null}],"messages":[]}`,
+		`{"model":"gpt","messages":[{"role":"user","content":null}]}`,
+		`{"model":"gpt","messages":[{"role":"user","content":[{"type":"text","text":null}]}]}`,
+		`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":null}]}]}`,
+		`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"ok","signature":null}]}]}`,
+		`{"model":"gpt","messages":[],"stop_sequences":["ok",null]}`,
+		`{"model":"gpt","messages":[],"tools":[{"name":"x","description":null,"input_schema":{}}]}`,
+	}
+	for _, body := range tests {
+		_, _, err := canonical.ParseAnthropic([]byte(body), "")
+		var invalid *canonical.InvalidRequestError
+		if !errors.As(err, &invalid) {
+			t.Fatalf("accepted malformed known string: %s", body)
+		}
+	}
+}
+
+func TestParseAnthropicAcceptsUnsignedThinkingAsContinuityMiss(t *testing.T) {
+	for _, block := range []string{
+		`{"type":"thinking","thinking":"summary"}`,
+		`{"type":"thinking","thinking":"summary","signature":""}`,
+	} {
+		request, _, err := canonical.ParseAnthropic([]byte(`{"model":"gpt","messages":[{"role":"assistant","content":[`+block+`]}]}`), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := request.Messages[0].Parts[0]; got.Kind != canonical.PartReasoning || got.Text != "summary" || got.Signature != "" {
+			t.Fatalf("unexpected unsigned thinking: %#v", got)
+		}
+	}
+}

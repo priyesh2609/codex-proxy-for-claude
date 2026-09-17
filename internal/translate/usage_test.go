@@ -47,10 +47,11 @@ func TestMapUsageScalesEachInputComponentWithIntegerCeiling(t *testing.T) {
 
 func TestMapUsageSkipsIneligibleOrUnknownScaling(t *testing.T) {
 	var diagnostics atomic.Int64
+	notice := translate.NewScaleDiagnostics(func() { diagnostics.Add(1) })
 	for _, options := range []translate.ScaleOptions{
-		{RequestedModel: "gpt", Eligible: true, MaxInputTokens: 272000, OnSkipped: func() { diagnostics.Add(1) }},
-		{RequestedModel: "gpt[1m]", Eligible: false, MaxInputTokens: 272000, OnSkipped: func() { diagnostics.Add(1) }},
-		{RequestedModel: "gpt[1m]", Eligible: true, MaxInputTokens: 0, OnSkipped: func() { diagnostics.Add(1) }},
+		{RequestedModel: "gpt", Eligible: true, MaxInputTokens: 272000, Diagnostics: notice},
+		{RequestedModel: "gpt[1m]", Eligible: false, MaxInputTokens: 272000, Diagnostics: notice},
+		{RequestedModel: "gpt[1m]", Eligible: true, MaxInputTokens: 0, Diagnostics: notice},
 	} {
 		result := translate.MapUsage(canonical.ProviderUsage{InputTokens: 5}, options)
 		if result.Client.InputTokens != 5 {
@@ -62,6 +63,19 @@ func TestMapUsageSkipsIneligibleOrUnknownScaling(t *testing.T) {
 	}
 	if diagnostics.Load() != 1 {
 		t.Fatalf("diagnostics=%d, want 1", diagnostics.Load())
+	}
+}
+
+func TestScaleDiagnosticsAreIsolatedPerRuntime(t *testing.T) {
+	for runtime := 0; runtime < 2; runtime++ {
+		var calls atomic.Int64
+		notice := translate.NewScaleDiagnostics(func() { calls.Add(1) })
+		options := translate.ScaleOptions{RequestedModel: "gpt[1m]", Eligible: true, Diagnostics: notice}
+		_ = translate.MapUsage(canonical.ProviderUsage{InputTokens: 1}, options)
+		_ = translate.MapUsage(canonical.ProviderUsage{InputTokens: 1}, options)
+		if calls.Load() != 1 {
+			t.Fatalf("runtime %d calls=%d, want 1", runtime, calls.Load())
+		}
 	}
 }
 
