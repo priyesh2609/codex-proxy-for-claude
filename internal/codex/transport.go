@@ -468,6 +468,10 @@ func readProviderErrorDetails(body io.ReadCloser) providerErrorDetails {
 		return providerErrorDetails{}
 	}
 	defer zero(data)
+	return parseProviderErrorDetails(data)
+}
+
+func parseProviderErrorDetails(data []byte) providerErrorDetails {
 	var envelope struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
@@ -496,6 +500,67 @@ func readProviderErrorDetails(body io.ReadCloser) providerErrorDetails {
 		details.message = message
 	}
 	return details
+}
+
+// ClassifyFailureEvent maps a provider failure delivered inside an HTTP 200
+// Responses stream. Unknown failures fail closed as request rejections so an
+// overflow alias cannot spend a sibling subscription without an explicit
+// retryable provider signal.
+func ClassifyFailureEvent(event string, payload []byte) error {
+	if event != "response.failed" && event != "error" {
+		return nil
+	}
+	if usageLimitEvent(event, payload) {
+		return &ProviderError{StatusCode: http.StatusTooManyRequests, Kind: ErrorRateLimit, RetryAfter: 5 * time.Second}
+	}
+
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(payload, &envelope) != nil {
+		return &ProviderError{Kind: ErrorMalformedStream}
+	}
+	var errorPayload json.RawMessage
+	if event == "response.failed" {
+		response, err := terminalResponse(payload)
+		if err != nil {
+			return err
+		}
+		var failed struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(response, &failed) != nil {
+			return &ProviderError{Kind: ErrorMalformedStream}
+		}
+		errorPayload = failed.Error
+	} else {
+		errorPayload = envelope.Error
+		if !jsonObject(errorPayload) {
+			errorPayload = payload
+		}
+	}
+	details := parseProviderErrorDetails(errorPayload)
+	status, kind := http.StatusBadRequest, ErrorUpstream4xx
+	if retryableStreamFailure(details.errorType, details.code) {
+		status, kind = http.StatusBadGateway, ErrorUpstream5xx
+	}
+	return &ProviderError{
+		StatusCode: status,
+		Kind:       kind,
+		Message:    details.message,
+		Type:       details.errorType,
+		Code:       details.code,
+	}
+}
+
+func retryableStreamFailure(errorType, code string) bool {
+	for _, value := range []string{strings.ToLower(errorType), strings.ToLower(code)} {
+		switch value {
+		case "upstream_error", "server_error", "internal_error", "service_unavailable", "temporarily_unavailable", "overloaded_error":
+			return true
+		}
+	}
+	return false
 }
 
 func safeProviderIdentifier(value string) string {
@@ -709,6 +774,10 @@ func (s *Stream) dispatch() (Frame, error) {
 	if err := s.validateIdentities(shape.Type, payload); err != nil {
 		_ = s.Close()
 		return Frame{}, err
+	}
+	if failure := ClassifyFailureEvent(shape.Type, payload); failure != nil {
+		_ = s.Close()
+		return Frame{}, failure
 	}
 	frame := Frame{Event: event, Data: append([]byte(nil), payload...)}
 	if terminalEvent(shape.Type) {

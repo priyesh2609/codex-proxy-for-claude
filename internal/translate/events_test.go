@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -175,7 +176,6 @@ func TestEventTranslatorRejectsMalformedOrderingAndFailuresSafely(t *testing.T) 
 		{"bad function arguments", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{"}`)}},
 		{"unknown function name", []codex.Frame{frame("response.output_item.done", `"output_index":0,"item":{"id":"x","type":"function_call","call_id":"c","name":"n","arguments":"{}"}`)}},
 		{"missing content index", []codex.Frame{frame("response.output_item.added", `"output_index":0,"item":{"id":"x","type":"message"}`), frame("response.output_text.delta", `"output_index":0,"item_id":"x","delta":"bad"`)}},
-		{"failed response", []codex.Frame{frame("response.failed", `"response":{"status":"failed","error":{"message":"sensitive upstream body"}}`)}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -198,6 +198,18 @@ func TestEventTranslatorRejectsMalformedOrderingAndFailuresSafely(t *testing.T) 
 				t.Fatal("typed stream error omitted its safe kind")
 			}
 		})
+	}
+}
+
+func TestEventTranslatorClassifiesUnknownFailedResponseAsNonRetryable(t *testing.T) {
+	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt", translate.NewToolNameMap(nil), nil, nil, translate.EventOptions{ID: func() string { return "msg" }})
+	_, err := translator.Consume(frame("response.failed", `"response":{"status":"failed","error":{"message":"sensitive upstream body"}}`))
+	var provider *codex.ProviderError
+	if !errors.As(err, &provider) || provider.Kind != codex.ErrorUpstream4xx || provider.StatusCode != http.StatusBadRequest {
+		t.Fatalf("failure error = %#v, want non-retryable ProviderError", err)
+	}
+	if strings.Contains(provider.Error(), "sensitive") || provider.Message != "" {
+		t.Fatalf("unsafe provider failure: %#v", provider)
 	}
 }
 

@@ -318,12 +318,17 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 				attempts = append(attempts, outcome)
 				continue
 			}
-			state.origin, state.status, state.errorType = meter.OriginProvider, http.StatusBadGateway, "api_error"
+			state.origin = meter.OriginProvider
 			if result.committed {
-				writeStreamError(w, "api_error", "upstream stream failed")
+				message := "upstream stream failed"
+				state.status, state.errorType, message = providerResponse(failure)
+				if imageUnsupported(message) {
+					state.addDiagnostic(r.Context(), meter.DiagnosticImageUnsupported)
+				}
+				writeStreamError(w, state.errorType, message)
 			} else {
 				setEvidenceHeaders(w, state.subscription, upstreamAttempts.Load())
-				writeError(w, state.status, state.errorType, "upstream request failed")
+				h.writeProviderError(w, r.Context(), state, failure)
 			}
 			return
 		}
@@ -488,33 +493,36 @@ func (h *Handler) settleFailure(permit router.Permit, err error) (router.Attempt
 }
 
 func (h *Handler) writeProviderError(w http.ResponseWriter, ctx context.Context, state *messageState, err error) {
+	status, errorType, message := providerResponse(err)
+	state.status, state.errorType = status, errorType
+	var provider *codex.ProviderError
+	if errors.As(err, &provider) && provider.Kind == codex.ErrorRateLimit {
+		w.Header().Set("Retry-After", retryAfterSeconds(provider.RetryAfter))
+	}
+	writeError(w, state.status, state.errorType, message)
+	if imageUnsupported(message) {
+		state.addDiagnostic(ctx, meter.DiagnosticImageUnsupported)
+	}
+}
+
+func providerResponse(err error) (status int, errorType, message string) {
 	var provider *codex.ProviderError
 	if !errors.As(err, &provider) {
-		state.status, state.errorType = http.StatusBadGateway, "api_error"
-		writeError(w, state.status, state.errorType, "upstream request failed")
-		return
+		return http.StatusBadGateway, "api_error", "upstream request failed"
 	}
 	switch provider.Kind {
 	case codex.ErrorAuth:
-		state.status, state.errorType = http.StatusUnauthorized, "authentication_error"
-		writeError(w, state.status, state.errorType, "subscription authentication required")
+		return http.StatusUnauthorized, "authentication_error", "subscription authentication required"
 	case codex.ErrorRateLimit:
-		state.status, state.errorType = http.StatusTooManyRequests, "rate_limit_error"
-		w.Header().Set("Retry-After", retryAfterSeconds(provider.RetryAfter))
-		writeError(w, state.status, state.errorType, "rate limit exceeded")
+		return http.StatusTooManyRequests, "rate_limit_error", "rate limit exceeded"
 	case codex.ErrorUpstream4xx:
-		state.status, state.errorType = http.StatusBadRequest, "invalid_request_error"
-		message := provider.Message
+		message = provider.Message
 		if message == "" {
 			message = sanitizedProviderRejection(provider)
 		}
-		writeError(w, state.status, state.errorType, message)
-		if imageUnsupported(message) {
-			state.addDiagnostic(ctx, meter.DiagnosticImageUnsupported)
-		}
+		return http.StatusBadRequest, "invalid_request_error", message
 	default:
-		state.status, state.errorType = http.StatusBadGateway, "api_error"
-		writeError(w, state.status, state.errorType, "upstream request failed")
+		return http.StatusBadGateway, "api_error", "upstream request failed"
 	}
 }
 

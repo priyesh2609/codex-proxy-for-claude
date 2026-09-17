@@ -175,6 +175,9 @@ func (translator *EventTranslator) Consume(frame codex.Frame) ([]canonical.Event
 		return translator.completeResponse(frame.Data, true, false)
 	case "response.failed", "error":
 		translator.terminal = true
+		if failure := codex.ClassifyFailureEvent(envelope.Type, frame.Data); failure != nil {
+			return nil, failure
+		}
 		return nil, streamError("failed")
 	default:
 		if !translator.unknownNotified {

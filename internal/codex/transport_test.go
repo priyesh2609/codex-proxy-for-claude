@@ -635,6 +635,13 @@ func TestStreamAcceptsDistinctTerminalSchemas(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stream := testStream(t, input, nil)
 			frame, err := stream.Next()
+			if name == "failed error object" {
+				var provider *ProviderError
+				if !errors.As(err, &provider) || provider.Kind != ErrorUpstream5xx {
+					t.Fatalf("error = %#v, want server ProviderError", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -801,6 +808,72 @@ func TestUsageLimitSSEMessageVariantsAreRateLimited(t *testing.T) {
 			var provider *ProviderError
 			if !errors.As(streamErr, &provider) || provider.Kind != ErrorRateLimit {
 				t.Fatalf("message %q error = %#v", message, streamErr)
+			}
+		})
+	}
+}
+
+func TestFailedSSEClassifiesRequestAndServerErrorsWithoutLeakingDetails(t *testing.T) {
+	tests := []struct {
+		name        string
+		event       string
+		errorBody   string
+		wantKind    string
+		wantStatus  int
+		wantMessage string
+		wantType    string
+		wantCode    string
+	}{
+		{
+			name: "context request rejection", event: "response.failed",
+			errorBody: `{"message":"request exceeds the context window"}`,
+			wantKind:  ErrorUpstream4xx, wantStatus: http.StatusBadRequest, wantMessage: "request exceeds the context window",
+		},
+		{
+			name: "image request rejection", event: "response.failed",
+			errorBody: `{"message":"image input is not supported"}`,
+			wantKind:  ErrorUpstream4xx, wantStatus: http.StatusBadRequest, wantMessage: "image input is not supported",
+		},
+		{
+			name: "generic request rejection", event: "response.failed",
+			errorBody: `{"type":"invalid_request_error","code":"unsupported_value","message":"private provider detail"}`,
+			wantKind:  ErrorUpstream4xx, wantStatus: http.StatusBadRequest, wantType: "invalid_request_error", wantCode: "unsupported_value",
+		},
+		{
+			name: "unknown failure fails closed", event: "response.failed",
+			errorBody: `{"message":"private unknown failure"}`,
+			wantKind:  ErrorUpstream4xx, wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "explicit upstream server failure", event: "response.failed",
+			errorBody: `{"code":"upstream_error","message":"private provider detail"}`,
+			wantKind:  ErrorUpstream5xx, wantStatus: http.StatusBadGateway, wantCode: "upstream_error",
+		},
+		{
+			name: "top-level server error", event: "error",
+			errorBody: `{"type":"error","error":{"type":"server_error","code":"server_error","message":"private provider detail"}}`,
+			wantKind:  ErrorUpstream5xx, wantStatus: http.StatusBadGateway, wantType: "server_error", wantCode: "server_error",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var payload string
+			if test.event == "response.failed" {
+				payload = `{"type":"response.failed","response":{"status":"failed","error":` + test.errorBody + `}}`
+			} else {
+				payload = test.errorBody
+			}
+			stream := testStream(t, "event: "+test.event+"\ndata: "+payload+"\n\n", nil)
+			_, err := stream.Next()
+			var provider *ProviderError
+			if !errors.As(err, &provider) {
+				t.Fatalf("stream error = %#v, want ProviderError", err)
+			}
+			if provider.Kind != test.wantKind || provider.StatusCode != test.wantStatus || provider.Message != test.wantMessage || provider.Type != test.wantType || provider.Code != test.wantCode {
+				t.Fatalf("provider error = %#v, want kind/status/message/type/code %q/%d/%q/%q/%q", provider, test.wantKind, test.wantStatus, test.wantMessage, test.wantType, test.wantCode)
+			}
+			if strings.Contains(provider.Error(), "private") || strings.Contains(provider.Message, "private") {
+				t.Fatalf("provider error disclosed private detail: %#v", provider)
 			}
 		})
 	}

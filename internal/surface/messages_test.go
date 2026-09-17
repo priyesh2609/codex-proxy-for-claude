@@ -540,6 +540,92 @@ func TestResponseFailedIsServerFailureAndRetriesOnlyBeforeCommit(t *testing.T) {
 	}
 }
 
+func TestResponseFailedRequestRejectionsDoNotOverflowOrStrike(t *testing.T) {
+	tests := []struct {
+		name        string
+		errorBody   string
+		wantMessage string
+		wantLogDiag string
+	}{
+		{
+			name: "context", errorBody: `{"message":"request exceeds the context window"}`,
+			wantMessage: "request exceeds the context window", wantLogDiag: `[]`,
+		},
+		{
+			name: "image", errorBody: `{"message":"image input is not supported"}`,
+			wantMessage: "image input is not supported", wantLogDiag: `["image_unsupported"]`,
+		},
+		{
+			name: "generic", errorBody: `{"type":"invalid_request_error","code":"unsupported_value","message":"private provider detail"}`,
+			wantMessage: "upstream rejected request (type=invalid_request_error, code=unsupported_value)", wantLogDiag: `[]`,
+		},
+		{
+			name: "unknown", errorBody: `{"message":"private unknown failure"}`,
+			wantMessage: "upstream rejected request", wantLogDiag: `[]`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":` + test.errorBody + `}}`)}
+			enterpriseCalls := 0
+			clients := map[credentials.Subscription]surface.StreamResponses{
+				credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+					return &sliceStream{frames: []codex.Frame{failed}}, nil
+				},
+				credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+					enterpriseCalls++
+					return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+				},
+			}
+			h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+			response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+			if response.Code != http.StatusBadRequest || enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
+				t.Fatalf("response=%d enterprise=%d strikes=%d body=%s", response.Code, enterpriseCalls, h.breaker.StrikeCount(), response.Body.String())
+			}
+			if !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) || !strings.Contains(response.Body.String(), test.wantMessage) || strings.Contains(response.Body.String(), "private") {
+				t.Fatalf("unsafe or incorrect response body=%s", response.Body.String())
+			}
+			var diagnostics string
+			if err := h.db.QueryRow(`SELECT diagnostics FROM request_log`).Scan(&diagnostics); err != nil {
+				t.Fatal(err)
+			}
+			if diagnostics != test.wantLogDiag {
+				t.Fatalf("diagnostics=%s want=%s", diagnostics, test.wantLogDiag)
+			}
+		})
+	}
+}
+
+func TestCommittedResponseFailedRequestRejectionEmitsNativeSSEErrorWithoutOverflow(t *testing.T) {
+	created := codex.Frame{Event: "response.created", Data: []byte(`{"type":"response.created","response":{"status":"in_progress"}}`)}
+	failed := codex.Frame{Event: "response.failed", Data: []byte(`{"type":"response.failed","response":{"status":"failed","error":{"message":"request exceeds the context window"}}}`)}
+	enterpriseCalls := 0
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: []codex.Frame{created, failed}}, nil
+		},
+		credentials.Enterprise: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls++
+			return &sliceStream{frames: textFrames("overflow", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK || enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
+		t.Fatalf("response=%d enterprise=%d strikes=%d body=%s", response.Code, enterpriseCalls, h.breaker.StrikeCount(), response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "event: message_start") || !strings.Contains(response.Body.String(), "event: error") || !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) || !strings.Contains(response.Body.String(), "request exceeds the context window") {
+		t.Fatalf("stream body=%s", response.Body.String())
+	}
+	var status int
+	if err := h.db.QueryRow(`SELECT status FROM request_log`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != http.StatusBadRequest {
+		t.Fatalf("request log status=%d want=%d", status, http.StatusBadRequest)
+	}
+}
+
 type failingResponseWriter struct {
 	header      http.Header
 	status      int
