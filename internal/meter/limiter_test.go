@@ -100,6 +100,73 @@ func TestLimiterAvailableDoesNotConsumeAndSubscriptionsHaveIndependentRPM(t *tes
 	enterpriseLease.Release()
 }
 
+func TestLimiterRPMSnapshotIsReadOnlyRaceSafeAndWindowAware(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 9, 17, 1, 0, 0, 0, time.UTC)}
+	limiter := NewLimiter(LimiterOptions{Now: clock.Now, RPMWindow: time.Minute})
+	limits := testLimits(t, 0, 0, 0, 1, 0, 3)
+
+	before, ok := limiter.RPMSnapshot(credentials.Pro, limits)
+	if !ok || before.Limit != 1 || before.Used != 0 {
+		t.Fatalf("initial Pro snapshot = %#v ok=%t", before, ok)
+	}
+	if len(limiter.subscriptions) != 0 {
+		t.Fatal("read-only snapshot allocated limiter state")
+	}
+	lease, decision := limiter.Acquire(credentials.Pro, limits)
+	if !decision.Allowed || lease == nil {
+		t.Fatalf("Pro acquire = %#v lease=%v", decision, lease)
+	}
+	lease.Release()
+	after, ok := limiter.RPMSnapshot(credentials.Pro, limits)
+	if !ok || after.Limit != 1 || after.Used != 1 {
+		t.Fatalf("used Pro snapshot = %#v ok=%t", after, ok)
+	}
+
+	clock.Advance(time.Minute)
+	expired, ok := limiter.RPMSnapshot(credentials.Pro, limits)
+	if !ok || expired.Limit != 1 || expired.Used != 0 {
+		t.Fatalf("expired Pro snapshot = %#v ok=%t", expired, ok)
+	}
+	if limiter.subscriptions[credentials.Pro].rpm.used != 1 {
+		t.Fatal("snapshot refreshed or consumed the stored RPM bucket")
+	}
+	if _, ok := limiter.RPMSnapshot("unknown", limits); ok {
+		t.Fatal("snapshot accepted unknown subscription")
+	}
+}
+
+func TestLimiterRPMSnapshotIsSafeDuringConcurrentAcquires(t *testing.T) {
+	limiter := NewLimiter(LimiterOptions{})
+	limits := testLimits(t, 0, 0, 0, 10_000, 0, 10_000)
+	var workers sync.WaitGroup
+	for range 16 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for range 100 {
+				lease, decision := limiter.Acquire(credentials.Pro, limits)
+				if !decision.Allowed || lease == nil {
+					t.Errorf("concurrent acquire = %#v lease=%v", decision, lease)
+					return
+				}
+				lease.Release()
+			}
+		}()
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for range 100 {
+				snapshot, ok := limiter.RPMSnapshot(credentials.Pro, limits)
+				if !ok || snapshot.Limit != 10_000 || snapshot.Used < 0 || snapshot.Used > 10_000 {
+					t.Errorf("concurrent snapshot = %#v ok=%t", snapshot, ok)
+					return
+				}
+			}
+		}()
+	}
+	workers.Wait()
+}
+
 func TestLimiterFailedAcquireConsumesNoGlobalOrSubscriptionRPM(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)}
 	limiter := NewLimiter(LimiterOptions{Now: clock.Now})

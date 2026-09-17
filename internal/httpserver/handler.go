@@ -31,6 +31,7 @@ type HandlerOptions struct {
 	Keys            keyLookup
 	Anthropic       http.Handler
 	Recorder        *meter.Recorder
+	RuntimeEvidence *RuntimeEvidence
 	BreakerSnapshot func() map[router.TargetID]router.CircuitSnapshot
 	BreakerTargets  []router.TargetID
 	RequestComplete func(RequestCompletion)
@@ -234,7 +235,7 @@ func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, opti
 	chain := withBodyLimit(maxRequestBody, options.Recorder, mux)
 	chain = withClientKey(options.Keys, options.Recorder, chain)
 	chain = withAuditFallback(options.Recorder, options.RequestComplete, chain)
-	return withRequestID(chain)
+	return withRuntimeEvidence(options.RuntimeEvidence, withRequestID(chain))
 }
 
 func withClientKey(keys keyLookup, recorder *meter.Recorder, next http.Handler) http.Handler {

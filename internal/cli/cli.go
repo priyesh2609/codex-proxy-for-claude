@@ -249,6 +249,15 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 		warn("signature_key_missing")
 	}
 	recorder := meter.NewRecorder(database, meter.RecorderOptions{Warn: warn})
+	limiter := meter.NewLimiter(meter.LimiterOptions{})
+	runtimeEvidence, err := httpserver.NewRuntimeEvidence(func() (meter.RPMSnapshot, bool) {
+		return limiter.RPMSnapshot(credentials.Pro, limits)
+	})
+	if err != nil {
+		stopRuntime()
+		<-lifecycleDone
+		return err
+	}
 	streamers := make(map[credentials.Subscription]surface.StreamResponses, len(runtimeClients))
 	for subscription, client := range runtimeClients {
 		client := client
@@ -258,7 +267,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	}
 	anthropicSurface, err := surface.New(surface.Dependencies{
 		Config: cfg, Catalog: catalog.Models, Router: routes, Clients: streamers,
-		Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits, Recorder: recorder,
+		Limiter: limiter, Limits: limits, Recorder: recorder,
 		SigStore: sigStore, SignatureKey: signature.Key, ProviderTotals: providerTotals,
 		Scale: translate.NewScaleDiagnostics(func() { warn("one_million_usage_scaling_skipped") }),
 	})
@@ -285,7 +294,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	}()
 	serveErr := httpserver.Serve(runtimeContext, listener, httpserver.NewHandlerWithOptions(statuses, cfg.Settings.MaxRequestBody, httpserver.HandlerOptions{
 		Keys: clientkeys.New(database), Anthropic: anthropicSurface, Recorder: recorder,
-		BreakerSnapshot: routes.BreakerSnapshot, BreakerTargets: breakerTargets,
+		RuntimeEvidence: runtimeEvidence, BreakerSnapshot: routes.BreakerSnapshot, BreakerTargets: breakerTargets,
 		RequestComplete: runtimeLog.request,
 	}), 10*time.Second)
 	stopRuntime()

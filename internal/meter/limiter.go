@@ -73,6 +73,14 @@ type Decision struct {
 	Reason     LimitReason
 }
 
+// RPMSnapshot is a read-only view of one subscription's current RPM window.
+// A zero limit means unlimited; Used is then always zero because unlimited
+// requests are not counted by the limiter.
+type RPMSnapshot struct {
+	Limit int
+	Used  int
+}
+
 type LimiterOptions struct {
 	Now       func() time.Time
 	RPMWindow time.Duration
@@ -124,6 +132,31 @@ func (l *Limiter) Available(subscription credentials.Subscription, limits Limits
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.decisionLocked(subscription, limits, l.now())
+}
+
+// RPMSnapshot reports the configured subscription limit and logically current
+// usage without allocating state, consuming a request, or refreshing an
+// expired bucket.
+func (l *Limiter) RPMSnapshot(subscription credentials.Subscription, limits Limits) (RPMSnapshot, bool) {
+	if l == nil {
+		return RPMSnapshot{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	configured, ok := limits.subscriptions[subscription]
+	if !ok || (subscription != credentials.Pro && subscription != credentials.Enterprise) {
+		return RPMSnapshot{}, false
+	}
+	snapshot := RPMSnapshot{Limit: configured.RPM}
+	state := l.subscriptions[subscription]
+	if configured.RPM == 0 || state == nil || state.rpm.windowStart.IsZero() {
+		return snapshot, true
+	}
+	now := l.now()
+	if now.Before(state.rpm.windowStart.Add(l.rpmWindow)) {
+		snapshot.Used = state.rpm.used
+	}
+	return snapshot, true
 }
 
 // Acquire atomically checks global and per-subscription limits. A successful

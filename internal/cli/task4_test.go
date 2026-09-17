@@ -14,6 +14,7 @@ import (
 
 	"codex-proxy-for-claude/internal/cli"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/httpserver"
 )
 
 func TestServeBootProbesImportedSubscriptionEvenWhenKeepaliveDisabled(t *testing.T) {
@@ -31,7 +32,7 @@ subscriptions:
     plan: pro
     models: auto
     concurrency_limit: 0
-    rpm_limit: 0
+    rpm_limit: 1
 aliases:
   gpt-pro:
     display_name: GPT Pro
@@ -113,6 +114,18 @@ settings:
 	if response.StatusCode != http.StatusOK {
 		cancel()
 		t.Fatalf("ready status = %d, want 200", response.StatusCode)
+	}
+	healthResponse, err := http.Get("http://" + listener.Addr().String() + "/health")
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	_ = healthResponse.Body.Close()
+	if len(healthResponse.Header.Get(httpserver.StartupIDHeader)) != 32 ||
+		healthResponse.Header.Get(httpserver.ProRPMLimitHeader) != "1" ||
+		healthResponse.Header.Get(httpserver.ProRPMUsedHeader) != "0" {
+		cancel()
+		t.Fatalf("serve health evidence = %#v", healthResponse.Header)
 	}
 	request, err := http.NewRequest(http.MethodGet, "http://"+listener.Addr().String()+"/anthropic/v1/models/gpt-pro", nil)
 	if err != nil {

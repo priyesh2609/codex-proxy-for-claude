@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,85 @@ import (
 	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/store"
 )
+
+func TestRuntimeEvidenceHeadersAreLoopbackOnlySecretFreeAndProcessStable(t *testing.T) {
+	var used atomic.Int64
+	evidence, err := httpserver.NewRuntimeEvidence(func() (meter.RPMSnapshot, bool) {
+		return meter.RPMSnapshot{Limit: 1, Used: int(used.Load())}, true
+	})
+	if err != nil {
+		t.Fatalf("NewRuntimeEvidence: %v", err)
+	}
+	if len(evidence.StartupID()) != 32 {
+		t.Fatalf("startup ID length = %d", len(evidence.StartupID()))
+	}
+	statuses := health.NewRegistry()
+	handler := httpserver.NewHandlerWithOptions(statuses, 1024, httpserver.HandlerOptions{RuntimeEvidence: evidence})
+
+	healthRequest := httptest.NewRequest(http.MethodGet, "/health", nil)
+	healthRequest.RemoteAddr = "127.0.0.1:43210"
+	health := httptest.NewRecorder()
+	handler.ServeHTTP(health, healthRequest)
+	if health.Header().Get(httpserver.StartupIDHeader) != evidence.StartupID() ||
+		health.Header().Get(httpserver.ProRPMLimitHeader) != "1" ||
+		health.Header().Get(httpserver.ProRPMUsedHeader) != "0" {
+		t.Fatalf("initial evidence headers = %#v", health.Header())
+	}
+	for _, forbidden := range []string{"authorization", "bearer", "account", "credential"} {
+		if strings.Contains(strings.ToLower(health.Header().Get(httpserver.StartupIDHeader)), forbidden) {
+			t.Fatalf("startup ID exposed forbidden material: %q", health.Header().Get(httpserver.StartupIDHeader))
+		}
+	}
+
+	used.Store(1)
+	secondHealthRequest := httptest.NewRequest(http.MethodGet, "/health", nil)
+	secondHealthRequest.RemoteAddr = "[::1]:43211"
+	secondHealth := httptest.NewRecorder()
+	handler.ServeHTTP(secondHealth, secondHealthRequest)
+	if secondHealth.Header().Get(httpserver.StartupIDHeader) != evidence.StartupID() || secondHealth.Header().Get(httpserver.ProRPMUsedHeader) != "1" {
+		t.Fatalf("updated evidence headers = %#v", secondHealth.Header())
+	}
+
+	anthropicRequest := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{}`))
+	anthropicRequest.RemoteAddr = "127.0.0.1:43212"
+	anthropic := httptest.NewRecorder()
+	handler.ServeHTTP(anthropic, anthropicRequest)
+	if anthropic.Header().Get(httpserver.StartupIDHeader) != evidence.StartupID() {
+		t.Fatalf("Anthropic startup header = %q", anthropic.Header().Get(httpserver.StartupIDHeader))
+	}
+	if anthropic.Header().Get(httpserver.ProRPMLimitHeader) != "" || anthropic.Header().Get(httpserver.ProRPMUsedHeader) != "" {
+		t.Fatalf("Anthropic response exposed limiter state: %#v", anthropic.Header())
+	}
+
+	remoteRequest := httptest.NewRequest(http.MethodGet, "/health", nil)
+	remoteRequest.RemoteAddr = "192.0.2.10:43213"
+	remoteRequest.Header.Set("X-Forwarded-For", "127.0.0.1")
+	remote := httptest.NewRecorder()
+	handler.ServeHTTP(remote, remoteRequest)
+	for _, header := range []string{httpserver.StartupIDHeader, httpserver.ProRPMLimitHeader, httpserver.ProRPMUsedHeader} {
+		if remote.Header().Get(header) != "" {
+			t.Fatalf("non-loopback response exposed %s", header)
+		}
+	}
+
+	readyRequest := httptest.NewRequest(http.MethodGet, "/ready", nil)
+	readyRequest.RemoteAddr = "127.0.0.1:43214"
+	ready := httptest.NewRecorder()
+	handler.ServeHTTP(ready, readyRequest)
+	for _, header := range []string{httpserver.StartupIDHeader, httpserver.ProRPMLimitHeader, httpserver.ProRPMUsedHeader} {
+		if ready.Header().Get(header) != "" {
+			t.Fatalf("non-health control response exposed %s", header)
+		}
+	}
+
+	other, err := httpserver.NewRuntimeEvidence(func() (meter.RPMSnapshot, bool) { return meter.RPMSnapshot{}, true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.StartupID() == evidence.StartupID() {
+		t.Fatal("two serve-process evidence instances reused a startup ID")
+	}
+}
 
 func TestHealthAndInitialReadiness(t *testing.T) {
 	statuses := health.NewRegistry()
