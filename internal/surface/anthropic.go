@@ -132,9 +132,11 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 	}
 	requestedModel := request.Model
 	state.requestedModel = requestedModel
-	httpserver.SetRequestAlias(r.Context(), requestedModel)
 	state.addParseDiagnostics(r.Context(), parseDiagnostics)
 	request.Model = strings.TrimSuffix(request.Model, "[1m]")
+	if _, configured := h.deps.Config.Aliases[request.Model]; configured {
+		httpserver.SetRequestAlias(r.Context(), requestedModel)
+	}
 	oneMillion := strings.HasSuffix(requestedModel, "[1m]")
 	catalogs := h.catalogSnapshot()
 	attempts := make([]router.AttemptOutcome, 0, 2)
@@ -837,7 +839,6 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 		return
 	}
 	requestedModel := request.Model
-	httpserver.SetRequestAlias(r.Context(), requestedModel)
 	addCountDiagnostics(r.Context(), diagnostics)
 	request.Model = strings.TrimSuffix(request.Model, "[1m]")
 	catalogs := h.catalogSnapshot()
@@ -846,6 +847,7 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 		writeError(w, http.StatusNotFound, "not_found_error", "model not found")
 		return
 	}
+	httpserver.SetRequestAlias(r.Context(), requestedModel)
 	targets := h.filteredAliasTargets(alias, pin, catalogs)
 	preferred, _ := h.deps.Router.AffinityTarget(sessionID)
 	chosen, ok := statelessTarget(targets, preferred)
@@ -857,10 +859,13 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	httpserver.SetRequestRoute(r.Context(), resolution.Subscription, requestedModel, resolution.Model)
 	metadata := modelMetadata(catalogs[resolution.Subscription], resolution.Model)
 	context := pipelineContext(resolution, key.ID, sessionID, strings.HasSuffix(requestedModel, "[1m]"), metadata)
-	local, err := translate.CountLocalTokensWithContext(request, context, h.deps.SigStore, h.deps.SignatureKey)
+	local, continuityMiss, err := translate.CountLocalTokensWithDiagnostics(request, context, h.deps.SigStore, h.deps.SignatureKey)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid request")
 		return
+	}
+	if continuityMiss {
+		httpserver.AddRequestDiagnostic(r.Context(), meter.DiagnosticThinkingContinuityMiss)
 	}
 	count := h.deps.ProviderTotals.Estimate(context, local, translate.ScaleOptions{RequestedModel: requestedModel, Eligible: strings.HasSuffix(requestedModel, "[1m]"), MaxInputTokens: metadata.MaxInputTokens, Diagnostics: h.deps.Scale})
 	writeJSON(w, http.StatusOK, struct {

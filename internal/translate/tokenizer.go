@@ -25,13 +25,21 @@ func CountLocalTokens(request canonical.Request) (int64, error) {
 }
 
 func CountLocalTokensWithContext(request canonical.Request, context canonical.PipelineContext, store *SigStore, hmacKey []byte) (int64, error) {
+	count, _, err := CountLocalTokensWithDiagnostics(request, context, store, hmacKey)
+	return count, err
+}
+
+// CountLocalTokensWithDiagnostics returns the same bounded local estimate as
+// CountLocalTokensWithContext plus whether signed thinking continuity could not
+// be restored for the selected subscription.
+func CountLocalTokensWithDiagnostics(request canonical.Request, context canonical.PipelineContext, store *SigStore, hmacKey []byte) (int64, bool, error) {
 	names, err := buildToolNames(request.Tools)
 	if err != nil {
-		return 0, errors.New("invalid request")
+		return 0, false, errors.New("invalid request")
 	}
-	input, _, err := responseInput(request, names, context, store, hmacKey)
+	input, continuityMiss, err := responseInput(request, names, context, store, hmacKey)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	tools := make([]responseTool, 0, len(request.Tools))
 	for _, tool := range request.Tools {
@@ -48,20 +56,20 @@ func CountLocalTokensWithContext(request canonical.Request, context canonical.Pi
 		Tools        []responseTool `json:"tools,omitempty"`
 	}{Instructions: instructions, Input: input, Tools: tools})
 	if err != nil {
-		return 0, errors.New("encode token prefix")
+		return 0, false, errors.New("encode token prefix")
 	}
 	o200kOnce.Do(func() { o200kCodec, o200kErr = tokenizer.Get(tokenizer.O200kBase) })
 	if o200kErr != nil {
-		return 0, errors.New("initialize o200k tokenizer")
+		return 0, false, errors.New("initialize o200k tokenizer")
 	}
 	count, err := o200kCodec.Count(string(prefix))
 	if err != nil {
-		return 0, errors.New("count local tokens")
+		return 0, false, errors.New("count local tokens")
 	}
 	if count < 1 && len(prefix) != 0 {
 		count = 1
 	}
-	return int64(count), nil
+	return int64(count), continuityMiss, nil
 }
 
 type providerTotalRecord struct {

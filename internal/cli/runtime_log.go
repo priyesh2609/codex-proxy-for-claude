@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
+	"unicode"
 
 	"codex-proxy-for-claude/internal/httpserver"
 )
@@ -42,7 +44,7 @@ func (logger *runtimeLogger) request(event httpserver.RequestCompletion) {
 		Diagnostics  []string `json:"diagnostics,omitempty"`
 	}{
 		Level: "info", Event: "request_complete", RequestID: event.RequestID,
-		Subscription: event.Subscription, Alias: event.Alias, ActualModel: event.ActualModel,
+		Subscription: safeLogIdentifier(event.Subscription), Alias: safeLogIdentifier(event.Alias), ActualModel: safeLogIdentifier(event.ActualModel),
 		Status: event.Status, Diagnostics: append([]string(nil), event.Diagnostics...),
 	}
 	encoded, err := json.Marshal(payload)
@@ -52,4 +54,17 @@ func (logger *runtimeLogger) request(event httpserver.RequestCompletion) {
 	logger.mu.Lock()
 	defer logger.mu.Unlock()
 	_, _ = fmt.Fprintln(logger.writer, string(encoded))
+}
+
+func safeLogIdentifier(value string) string {
+	if value == "" || len(value) > 128 || strings.TrimSpace(value) != value {
+		return ""
+	}
+	for _, r := range value {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("-_.:[]/", r) {
+			continue
+		}
+		return ""
+	}
+	return value
 }

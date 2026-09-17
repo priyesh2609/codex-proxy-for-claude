@@ -438,6 +438,39 @@ func TestModelDetailUnknownAndCountTokensAreNativeAnthropic(t *testing.T) {
 	}
 }
 
+func TestUnknownModelIsNotCopiedIntoCompletionLog(t *testing.T) {
+	h := newHarness(t, testConfig(), testCatalogs())
+	unknown := strings.Repeat("credential-shaped-model", 64)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+unknown+`","messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	events := h.logs.snapshot()
+	if len(events) != 1 || events[0].Alias != "" || events[0].ActualModel != "" {
+		t.Fatalf("completion=%#v", events)
+	}
+}
+
+func TestCountTokensPersistsResolvedSubscriptionAndContinuityDiagnostic(t *testing.T) {
+	h := newHarness(t, testConfig(), testCatalogs())
+	body := []byte(`{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":"missing-signature"}]},{"role":"user","content":"next"}]}`)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", body)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	var subscription, diagnostics string
+	if err := h.db.QueryRow(`SELECT subscription,diagnostics FROM request_log`).Scan(&subscription, &diagnostics); err != nil {
+		t.Fatal(err)
+	}
+	if subscription != "pro" || diagnostics != `["thinking_continuity_miss"]` {
+		t.Fatalf("subscription=%q diagnostics=%s", subscription, diagnostics)
+	}
+	events := h.logs.snapshot()
+	if len(events) != 1 || events[0].Subscription != "pro" || len(events[0].Diagnostics) != 1 || events[0].Diagnostics[0] != "thinking_continuity_miss" {
+		t.Fatalf("completion=%#v", events)
+	}
+}
+
 func TestCountTokensDoesNotCreateOrRefreshSessionAffinity(t *testing.T) {
 	h := newHarness(t, testConfig(), testCatalogs())
 	h.affinity.Set("existing", "enterprise:gpt-5.5")

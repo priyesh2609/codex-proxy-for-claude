@@ -31,6 +31,30 @@ func TestRuntimeRequestLogIsStructuredBoundedAndSecretFree(t *testing.T) {
 	}
 }
 
+func TestRuntimeRequestLogDropsUntrustedOrOversizedIdentifiers(t *testing.T) {
+	var output bytes.Buffer
+	logger := newRuntimeLogger(&output)
+	logger.request(httpserver.RequestCompletion{
+		RequestID:    "01SAFE",
+		Subscription: "pro\nforged=true",
+		Alias:        strings.Repeat("credential-shaped-model", 32),
+		ActualModel:  "gpt-5.5\nauthorization=secret",
+		Status:       404,
+	})
+	var event map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &event); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"subscription", "alias", "actual_model"} {
+		if _, exists := event[field]; exists {
+			t.Fatalf("untrusted %s reached structured log: %#v", field, event)
+		}
+	}
+	if strings.Contains(output.String(), "credential-shaped-model") || strings.Contains(output.String(), "authorization") || strings.Contains(output.String(), "forged") {
+		t.Fatalf("untrusted identifier reached stderr: %s", output.String())
+	}
+}
+
 func TestRuntimeWarningsKeepStaticOperatorContract(t *testing.T) {
 	var output bytes.Buffer
 	newRuntimeLogger(&output).warning("meter retention prune failed")

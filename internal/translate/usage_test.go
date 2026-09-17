@@ -130,6 +130,18 @@ func TestCountLocalTokensWithContextIncludesRestoredContinuity(t *testing.T) {
 	}
 }
 
+func TestCountLocalTokensWithDiagnosticsReportsContinuityMiss(t *testing.T) {
+	store, key := newContinuity(t)
+	request := parseRequest(t, `{"model":"gpt","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":"missing-signature"}]},{"role":"user","content":"next"}]}`, "s")
+	count, continuityMiss, err := translate.CountLocalTokensWithDiagnostics(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count < 1 || !continuityMiss {
+		t.Fatalf("count=%d continuityMiss=%t", count, continuityMiss)
+	}
+}
+
 func TestProviderTotalCacheExactSessionSubscriptionFallbackAndExpiry(t *testing.T) {
 	now := time.Unix(1, 0)
 	cache, err := translate.NewProviderTotalCache(time.Minute, 2, func() time.Time { return now })

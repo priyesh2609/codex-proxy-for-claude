@@ -469,7 +469,7 @@ func withAuditFallback(recorder *meter.Recorder, complete func(RequestCompletion
 		}
 		if !RequestLogged(r.Context()) {
 			errorType := auditErrorType(status)
-			recordAudit(r, recorder, clientKeyOrAudit(r), pathSubscription(r.URL.Path), status, meter.OriginGateway, errorType, nil)
+			recordAudit(r, recorder, clientKeyOrAudit(r), resolvedAuditSubscription(r), status, meter.OriginGateway, errorType, nil)
 		}
 		if complete == nil {
 			return
@@ -489,6 +489,22 @@ func withAuditFallback(recorder *meter.Recorder, complete func(RequestCompletion
 			complete(event)
 		}()
 	})
+}
+
+func resolvedAuditSubscription(r *http.Request) *credentials.Subscription {
+	if subscription := pathSubscription(r.URL.Path); subscription != nil {
+		return subscription
+	}
+	switch auditSnapshot(r.Context()).Subscription {
+	case string(credentials.Pro):
+		subscription := credentials.Pro
+		return &subscription
+	case string(credentials.Enterprise):
+		subscription := credentials.Enterprise
+		return &subscription
+	default:
+		return nil
+	}
 }
 
 func auditErrorType(status int) string {
