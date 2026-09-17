@@ -553,13 +553,8 @@ func ClassifyFailureEvent(event string, payload []byte) error {
 	}
 }
 
-func retryableStreamFailure(errorType, code string) bool {
-	for _, value := range []string{strings.ToLower(errorType), strings.ToLower(code)} {
-		if value == "upstream_error" {
-			return true
-		}
-	}
-	return false
+func retryableStreamFailure(_ string, code string) bool {
+	return strings.EqualFold(code, "upstream_error")
 }
 
 func safeProviderIdentifier(value string) string {
