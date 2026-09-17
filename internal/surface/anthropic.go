@@ -877,6 +877,9 @@ func (h *Handler) models(pin *credentials.Subscription, catalogs map[credentials
 	sort.Strings(aliases)
 	views := make([]modelView, 0, len(aliases))
 	for _, name := range aliases {
+		if reservedGeneratedModelID(name) {
+			continue
+		}
 		alias := h.deps.Config.Aliases[name]
 		targets := h.filteredAliasTargets(alias, pin, catalogs)
 		models := modelsForTargets(targets)

@@ -22,6 +22,19 @@ type generatedModelVariant struct {
 	oneMillion   bool
 }
 
+type generatedModelCandidate struct {
+	subscription credentials.Subscription
+	model        codex.Model
+	root         string
+	targetID     string
+}
+
+type generatedTier struct {
+	suffix  string
+	label   string
+	service canonical.ServiceTier
+}
+
 type requestedModelSelection struct {
 	alias           string
 	targets         []filteredTarget
@@ -31,46 +44,14 @@ type requestedModelSelection struct {
 }
 
 func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) []generatedModelVariant {
-	configured := configuredModels(h.deps.Config)
 	denied := make(map[string]struct{}, len(h.deps.Config.Denylist))
 	for _, value := range h.deps.Config.Denylist {
 		denied[value] = struct{}{}
 	}
-	type candidate struct {
-		subscription credentials.Subscription
-		model        codex.Model
-		root         string
-		targetID     string
-	}
-	candidates := make([]candidate, 0)
+	candidates := h.generatedModelCandidates(pin, catalogs)
 	rootCounts := make(map[string]int)
-	for _, subscription := range []credentials.Subscription{credentials.Pro, credentials.Enterprise} {
-		if pin != nil && subscription != *pin {
-			continue
-		}
-		allowed, exists := configured[subscription]
-		if !exists {
-			continue
-		}
-		for _, model := range catalogs[subscription] {
-			if model.Visibility != "list" || model.MaxInputTokens <= 0 || !configuredModelAllowed(allowed, model.ID) {
-				continue
-			}
-			targetID := string(subscription) + h.deps.Config.ModelNamespaceSeparator + model.ID
-			if _, blocked := denied[model.ID]; blocked {
-				continue
-			}
-			if _, blocked := denied[targetID]; blocked {
-				continue
-			}
-			stem, safe := generatedModelStem(model.ID)
-			if !safe {
-				continue
-			}
-			root := "claude-gpt-" + accountID(subscription) + "-" + stem
-			rootCounts[root]++
-			candidates = append(candidates, candidate{subscription: subscription, model: model, root: root, targetID: targetID})
-		}
+	for _, item := range candidates {
+		rootCounts[item.root]++
 	}
 
 	variants := make([]generatedModelVariant, 0, len(candidates)*2)
@@ -78,18 +59,13 @@ func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs
 		if rootCounts[item.root] != 1 {
 			continue
 		}
-		for _, tier := range []struct {
-			suffix  string
-			label   string
-			service canonical.ServiceTier
-			on      bool
-		}{
-			{suffix: "normal", label: "Normal", service: canonical.ServiceTierDefault, on: true},
-			{suffix: "fast", label: "Fast", service: canonical.ServiceTierPriority, on: item.model.HasFastSpeedTier || item.model.HasPriorityServiceTier},
-		} {
-			if !tier.on {
-				continue
-			}
+		if _, blocked := denied[item.model.ID]; blocked {
+			continue
+		}
+		if _, blocked := denied[item.targetID]; blocked {
+			continue
+		}
+		for _, tier := range generatedModelTiers(item.model) {
 			id := item.root + "-" + tier.suffix
 			if generatedIDBlocked(id, h.deps.Config.Aliases, denied) {
 				continue
@@ -129,6 +105,44 @@ func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs
 	return variants
 }
 
+func (h *Handler) generatedModelCandidates(pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) []generatedModelCandidate {
+	configured := configuredModels(h.deps.Config)
+	var candidates []generatedModelCandidate
+	for _, subscription := range []credentials.Subscription{credentials.Pro, credentials.Enterprise} {
+		if pin != nil && subscription != *pin {
+			continue
+		}
+		allowed, exists := configured[subscription]
+		if !exists {
+			continue
+		}
+		for _, model := range catalogs[subscription] {
+			if model.Visibility != "list" || model.MaxInputTokens <= 0 || !configuredModelAllowed(allowed, model.ID) {
+				continue
+			}
+			stem, safe := generatedModelStem(model.ID)
+			if !safe {
+				continue
+			}
+			candidates = append(candidates, generatedModelCandidate{
+				subscription: subscription,
+				model:        model,
+				root:         "claude-gpt-" + accountID(subscription) + "-" + stem,
+				targetID:     string(subscription) + h.deps.Config.ModelNamespaceSeparator + model.ID,
+			})
+		}
+	}
+	return candidates
+}
+
+func generatedModelTiers(model codex.Model) []generatedTier {
+	tiers := []generatedTier{{suffix: "normal", label: "Normal", service: canonical.ServiceTierDefault}}
+	if model.HasFastSpeedTier || model.HasPriorityServiceTier {
+		tiers = append(tiers, generatedTier{suffix: "fast", label: "Fast", service: canonical.ServiceTierPriority})
+	}
+	return tiers
+}
+
 func (h *Handler) selectRequestedModel(requested string, pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) (requestedModelSelection, bool) {
 	for _, variant := range h.generatedModelVariants(pin, catalogs) {
 		if variant.view.ID != requested {
@@ -148,6 +162,9 @@ func (h *Handler) selectRequestedModel(requested string, pin *credentials.Subscr
 			oneMillion:      variant.oneMillion,
 		}, true
 	}
+	if reservedGeneratedModelID(requested) {
+		return requestedModelSelection{}, false
+	}
 
 	oneMillion := strings.HasSuffix(requested, "[1m]")
 	aliasName := strings.TrimSuffix(requested, "[1m]")
@@ -161,6 +178,10 @@ func (h *Handler) selectRequestedModel(requested string, pin *credentials.Subscr
 		return requestedModelSelection{}, false
 	}
 	return requestedModelSelection{alias: aliasName, targets: targets, oneMillion: oneMillion}, true
+}
+
+func reservedGeneratedModelID(id string) bool {
+	return strings.HasPrefix(id, "claude-gpt-pro-") || strings.HasPrefix(id, "claude-gpt-ent-")
 }
 
 func generatedModelStem(id string) (string, bool) {

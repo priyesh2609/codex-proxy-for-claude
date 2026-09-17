@@ -437,31 +437,142 @@ func TestDynamicModelsRejectHiddenDeniedUnsafeCollidingAndAbsentIDs(t *testing.T
 func TestDynamicModelsDoNotCollideWithConfiguredAliases(t *testing.T) {
 	cfg := testConfig()
 	collisionID := "claude-gpt-pro-5-6-sol-normal"
-	cfg.Aliases[collisionID] = config.Alias{
-		DisplayName: "Configured collision",
-		Surfaces:    []string{"anthropic"},
-		Targets:     []config.AliasTarget{{Target: "pro:configured-model-not-in-catalog", Weight: 1}},
+	for _, id := range []string{collisionID, collisionID + "[1m]"} {
+		cfg.Aliases[id] = config.Alias{
+			DisplayName: "Configured cross-account collision",
+			Surfaces:    []string{"anthropic"},
+			Targets:     []config.AliasTarget{{Target: "enterprise:gpt-5.5", Weight: 1}},
+		}
 	}
 	catalogs := map[credentials.Subscription][]codex.Model{
 		credentials.Pro: {{
 			ID: "gpt-5.6-sol", Visibility: "list", MaxInputTokens: 272000,
-			MaxContextTokens: 872000, HasFastSpeedTier: true,
+			MaxContextTokens: 1_050_000, HasFastSpeedTier: true,
 		}},
+		credentials.Enterprise: {{ID: "gpt-5.5", MaxInputTokens: 272000, MaxContextTokens: 272000}},
 	}
-	h := newHarness(t, cfg, catalogs)
-	response := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
-	payload := decodeDynamicModels(t, response.Body.Bytes())
-	for _, model := range payload.Data {
-		if model.ID == collisionID {
-			t.Fatalf("generated ID collided with configured alias: %#v", payload.Data)
+	var proCalls, enterpriseCalls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls.Add(1)
+			return &sliceStream{frames: textFrames("pro", 1, 1)}, nil
+		},
+		credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls.Add(1)
+			return &sliceStream{frames: textFrames("enterprise", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, cfg, catalogs, clients)
+	for _, path := range []string{"/anthropic/v1/models", "/s/pro/anthropic/v1/models", "/s/enterprise/anthropic/v1/models"} {
+		response := h.request(http.MethodGet, path, nil)
+		payload := decodeDynamicModels(t, response.Body.Bytes())
+		for _, model := range payload.Data {
+			if model.ID == collisionID || model.ID == collisionID+"[1m]" {
+				t.Fatalf("reserved collision listed on %s: %#v", path, payload.Data)
+			}
 		}
 	}
-	if _, exists := claudeModels(payload)["claude-gpt-pro-5-6-sol-fast"]; !exists {
-		t.Fatalf("non-colliding tier was lost: %#v", payload.Data)
+
+	for _, prefix := range []string{"", "/s/pro", "/s/enterprise"} {
+		for _, id := range []string{collisionID, collisionID + "[1m]"} {
+			detail := h.request(http.MethodGet, prefix+"/anthropic/v1/models/"+id, nil)
+			if detail.Code != http.StatusNotFound {
+				t.Fatalf("reserved detail path=%s id=%s status=%d body=%s", prefix, id, detail.Code, detail.Body.String())
+			}
+			for _, endpoint := range []string{"messages", "messages/count_tokens"} {
+				request := h.request(http.MethodPost, prefix+"/anthropic/v1/"+endpoint, []byte(`{"model":"`+id+`","messages":[{"role":"user","content":"hi"}]}`))
+				if request.Code != http.StatusNotFound {
+					t.Fatalf("reserved route path=%s endpoint=%s id=%s status=%d body=%s", prefix, endpoint, id, request.Code, request.Body.String())
+				}
+			}
+		}
 	}
-	request := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+collisionID+`","messages":[{"role":"user","content":"hi"}]}`))
-	if request.Code != http.StatusNotFound {
-		t.Fatalf("colliding ID routed ambiguously: status=%d body=%s", request.Code, request.Body.String())
+	if proCalls.Load() != 0 || enterpriseCalls.Load() != 0 {
+		t.Fatalf("reserved collisions reached upstream: pro=%d enterprise=%d", proCalls.Load(), enterpriseCalls.Load())
+	}
+
+	fastID := "claude-gpt-pro-5-6-sol-fast"
+	fast := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"`+fastID+`","messages":[{"role":"user","content":"hi"}]}`))
+	if fast.Code != http.StatusOK || proCalls.Load() != 1 || enterpriseCalls.Load() != 0 {
+		t.Fatalf("non-colliding generated tier failed: status=%d pro=%d enterprise=%d body=%s", fast.Code, proCalls.Load(), enterpriseCalls.Load(), fast.Body.String())
+	}
+}
+
+func TestGeneratedNamespaceNeverFallsBackToLegacyAliases(t *testing.T) {
+	cfg := testConfig()
+	blockedIDs := []string{
+		"claude-gpt-pro-5-6-sol-fast",
+		"claude-gpt-pro-5-6-sol-normal[1m]",
+		"claude-gpt-pro-removed-normal",
+	}
+	for _, id := range blockedIDs {
+		cfg.Aliases[id] = config.Alias{
+			DisplayName: "Reserved namespace collision",
+			Surfaces:    []string{"anthropic"},
+			Targets:     []config.AliasTarget{{Target: "enterprise:gpt-5.5", Weight: 1}},
+		}
+	}
+	ordinaryID := "claude-gpt-preview"
+	cfg.Aliases[ordinaryID] = config.Alias{
+		DisplayName: "Ordinary legacy alias",
+		Surfaces:    []string{"anthropic"},
+		Targets:     []config.AliasTarget{{Target: "enterprise:gpt-5.5", Weight: 1}},
+	}
+	catalogs := map[credentials.Subscription][]codex.Model{
+		credentials.Pro: {{
+			ID: "gpt-5.6-sol", Visibility: "list", MaxInputTokens: 272000,
+			MaxContextTokens: 872000,
+		}},
+		credentials.Enterprise: {{ID: "gpt-5.5", MaxInputTokens: 272000, MaxContextTokens: 272000}},
+	}
+	var proCalls, enterpriseCalls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls.Add(1)
+			return &sliceStream{frames: textFrames("pro", 1, 1)}, nil
+		},
+		credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls.Add(1)
+			return &sliceStream{frames: textFrames("enterprise", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, cfg, catalogs, clients)
+
+	for _, prefix := range []string{"", "/s/pro", "/s/enterprise"} {
+		listed := h.request(http.MethodGet, prefix+"/anthropic/v1/models", nil)
+		payload := decodeDynamicModels(t, listed.Body.Bytes())
+		for _, model := range payload.Data {
+			for _, blocked := range blockedIDs {
+				if model.ID == blocked {
+					t.Fatalf("reserved ID %s listed on %s: %#v", blocked, prefix, payload.Data)
+				}
+			}
+		}
+		for _, id := range blockedIDs {
+			detail := h.request(http.MethodGet, prefix+"/anthropic/v1/models/"+id, nil)
+			if detail.Code != http.StatusNotFound {
+				t.Fatalf("reserved detail prefix=%s id=%s status=%d body=%s", prefix, id, detail.Code, detail.Body.String())
+			}
+			for _, endpoint := range []string{"messages", "messages/count_tokens"} {
+				response := h.request(http.MethodPost, prefix+"/anthropic/v1/"+endpoint, []byte(`{"model":"`+id+`","messages":[{"role":"user","content":"hi"}]}`))
+				if response.Code != http.StatusNotFound {
+					t.Fatalf("reserved route prefix=%s endpoint=%s id=%s status=%d body=%s", prefix, endpoint, id, response.Code, response.Body.String())
+				}
+			}
+		}
+	}
+	if proCalls.Load() != 0 || enterpriseCalls.Load() != 0 {
+		t.Fatalf("reserved namespace reached upstream: pro=%d enterprise=%d", proCalls.Load(), enterpriseCalls.Load())
+	}
+
+	normalID := "claude-gpt-pro-5-6-sol-normal"
+	normal := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"`+normalID+`","messages":[{"role":"user","content":"hi"}]}`))
+	if normal.Code != http.StatusOK || proCalls.Load() != 1 || enterpriseCalls.Load() != 0 {
+		t.Fatalf("actual generated normal failed: status=%d pro=%d enterprise=%d body=%s", normal.Code, proCalls.Load(), enterpriseCalls.Load(), normal.Body.String())
+	}
+	ordinary := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"`+ordinaryID+`","messages":[{"role":"user","content":"hi"}]}`))
+	if ordinary.Code != http.StatusOK || proCalls.Load() != 1 || enterpriseCalls.Load() != 1 {
+		t.Fatalf("ordinary alias was caught by prefix boundary: status=%d pro=%d enterprise=%d body=%s", ordinary.Code, proCalls.Load(), enterpriseCalls.Load(), ordinary.Body.String())
 	}
 }
 
