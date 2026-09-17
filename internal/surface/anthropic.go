@@ -171,16 +171,26 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 	requestedModel := request.Model
 	state.requestedModel = requestedModel
 	state.addParseDiagnostics(r.Context(), parseDiagnostics)
-	request.Model = strings.TrimSuffix(request.Model, "[1m]")
-	if _, configured := h.deps.Config.Aliases[request.Model]; configured {
-		httpserver.SetRequestAlias(r.Context(), requestedModel)
-	}
-	oneMillion := strings.HasSuffix(requestedModel, "[1m]")
 	catalogs := h.catalogSnapshot()
+	selection, found := h.selectRequestedModel(requestedModel, pin, catalogs)
+	if !found {
+		state.status, state.errorType = http.StatusNotFound, "not_found_error"
+		writeError(w, state.status, state.errorType, "model not found")
+		return
+	}
+	request.Model = selection.alias
+	httpserver.SetRequestAlias(r.Context(), requestedModel)
+	routeTargets := effortCompatibleTargets(selection.targets, request.Effort)
+	if len(routeTargets) == 0 {
+		state.status, state.errorType = http.StatusBadRequest, "invalid_request_error"
+		writeError(w, state.status, state.errorType, "reasoning effort is not supported by the selected model")
+		return
+	}
+	allowedTargets := targetSet(routeTargets)
 	attempts := make([]router.AttemptOutcome, 0, 2)
 	excluded := make(map[router.TargetID]router.UnavailableReason)
 	var upstreamAttempts atomic.Int64
-	maxAttempts := h.aliasAttemptLimit(request.Model)
+	maxAttempts := len(routeTargets)
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
@@ -192,6 +202,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		}
 		resolution, resolveErr := h.deps.Router.Resolve(router.Request{
 			Alias: request.Model, Surface: router.SurfaceAnthropic, PathSubscription: pin,
+			OverrideTargets: selection.overrideTargets, AllowedTargets: allowedTargets,
 			SessionID: state.sessionID, Attempts: attempts, ExcludedTargets: excluded, CatalogSnapshot: catalogs,
 			LocalEligible: func(subscription credentials.Subscription) bool {
 				return h.deps.Limiter.Available(subscription, h.deps.Limits).Allowed
@@ -226,7 +237,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		}
 
 		metadata := modelMetadata(catalogs[resolution.Subscription], resolution.Model)
-		pipeline := pipelineContext(resolution, key.ID, state.sessionID, oneMillion, metadata)
+		pipeline := pipelineContext(resolution, key.ID, state.sessionID, selection.oneMillion, selection.serviceTier, metadata)
 		translation, translateErr := translate.ToResponses(request, pipeline, h.deps.SigStore, h.deps.SignatureKey)
 		if translateErr != nil {
 			lease.Release()
@@ -619,10 +630,6 @@ func sanitizedProviderRejection(provider *codex.ProviderError) string {
 	return "upstream rejected request (" + strings.Join(parts, ", ") + ")"
 }
 
-func (h *Handler) aliasAttemptLimit(alias string) int {
-	return len(h.deps.Config.Aliases[alias].Targets)
-}
-
 func (h *Handler) recordMessageLog(r *http.Request, key *clientkeys.Record, state *messageState) {
 	if h.deps.Recorder == nil {
 		return
@@ -823,6 +830,7 @@ type modelView struct {
 	Type           string            `json:"type"`
 	ID             string            `json:"id"`
 	DisplayName    string            `json:"display_name"`
+	Description    string            `json:"description,omitempty"`
 	CreatedAt      string            `json:"created_at"`
 	MaxInputTokens int               `json:"max_input_tokens"`
 	MaxTokens      int               `json:"max_tokens"`
@@ -890,8 +898,12 @@ func (h *Handler) models(pin *credentials.Subscription, catalogs map[credentials
 			oneMillion := view
 			oneMillion.ID += "[1m]"
 			oneMillion.DisplayName += " [1m]"
+			oneMillion.MaxInputTokens = 1_000_000
 			views = append(views, oneMillion)
 		}
+	}
+	for _, variant := range h.generatedModelVariants(pin, catalogs) {
+		views = append(views, variant.view)
 	}
 	return views
 }
@@ -969,17 +981,21 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	}
 	requestedModel := request.Model
 	addCountDiagnostics(r.Context(), diagnostics)
-	request.Model = strings.TrimSuffix(request.Model, "[1m]")
 	catalogs := h.catalogSnapshot()
-	alias, exists := h.deps.Config.Aliases[request.Model]
-	if !exists {
+	selection, found := h.selectRequestedModel(requestedModel, pin, catalogs)
+	if !found {
 		writeError(w, http.StatusNotFound, "not_found_error", "model not found")
 		return
 	}
+	request.Model = selection.alias
 	httpserver.SetRequestAlias(r.Context(), requestedModel)
-	targets := h.filteredAliasTargets(alias, pin, catalogs)
 	preferred, _ := h.deps.Router.AffinityTarget(sessionID)
-	chosen, ok := statelessTarget(targets, preferred)
+	routeTargets := effortCompatibleTargets(selection.targets, request.Effort)
+	if len(routeTargets) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "reasoning effort is not supported by the selected model")
+		return
+	}
+	chosen, ok := statelessTarget(routeTargets, preferred)
 	if !ok {
 		writeError(w, http.StatusNotFound, "not_found_error", "model not found")
 		return
@@ -987,7 +1003,7 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	resolution := router.Resolution{Subscription: chosen.target.Subscription, Model: chosen.target.Model}
 	httpserver.SetRequestRoute(r.Context(), resolution.Subscription, requestedModel, resolution.Model)
 	metadata := modelMetadata(catalogs[resolution.Subscription], resolution.Model)
-	context := pipelineContext(resolution, key.ID, sessionID, strings.HasSuffix(requestedModel, "[1m]"), metadata)
+	context := pipelineContext(resolution, key.ID, sessionID, selection.oneMillion, selection.serviceTier, metadata)
 	local, continuityMiss, err := translate.CountLocalTokensWithDiagnostics(request, context, h.deps.SigStore, h.deps.SignatureKey)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid request")
@@ -996,7 +1012,7 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	if continuityMiss {
 		httpserver.AddRequestDiagnostic(r.Context(), meter.DiagnosticThinkingContinuityMiss)
 	}
-	count := h.deps.ProviderTotals.Estimate(context, local, translate.ScaleOptions{RequestedModel: requestedModel, Eligible: strings.HasSuffix(requestedModel, "[1m]"), MaxInputTokens: metadata.MaxInputTokens, Diagnostics: h.deps.Scale})
+	count := h.deps.ProviderTotals.Estimate(context, local, translate.ScaleOptions{RequestedModel: requestedModel, Eligible: selection.oneMillion, MaxInputTokens: metadata.MaxInputTokens, Diagnostics: h.deps.Scale})
 	writeJSON(w, http.StatusOK, struct {
 		InputTokens int64 `json:"input_tokens"`
 	}{InputTokens: count})
@@ -1033,7 +1049,7 @@ func statelessTarget(targets []filteredTarget, preferred router.TargetID) (filte
 	return targets[0], true
 }
 
-func pipelineContext(resolution router.Resolution, keyID, sessionID string, oneMillion bool, metadata canonical.ModelMetadata) canonical.PipelineContext {
+func pipelineContext(resolution router.Resolution, keyID, sessionID string, oneMillion bool, serviceTier canonical.ServiceTier, metadata canonical.ModelMetadata) canonical.PipelineContext {
 	cacheKey := sessionID
 	if cacheKey == "" {
 		digest := sha256.Sum256([]byte(keyID))
@@ -1042,7 +1058,7 @@ func pipelineContext(resolution router.Resolution, keyID, sessionID string, oneM
 	return canonical.PipelineContext{
 		Subscription: string(resolution.Subscription), KeyID: keyID, DropContinuity: resolution.DropContinuity,
 		PromptCacheKey: cacheKey, SessionID: sessionID, ResolvedModel: resolution.Model,
-		Model: metadata, OneMillionEligible: oneMillion,
+		ResolvedServiceTier: serviceTier, Model: metadata, OneMillionEligible: oneMillion,
 	}
 }
 

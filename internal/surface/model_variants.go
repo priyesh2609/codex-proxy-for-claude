@@ -1,0 +1,311 @@
+package surface
+
+import (
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"codex-proxy-for-claude/internal/canonical"
+	"codex-proxy-for-claude/internal/codex"
+	"codex-proxy-for-claude/internal/config"
+	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/router"
+)
+
+type generatedModelVariant struct {
+	view         modelView
+	subscription credentials.Subscription
+	model        codex.Model
+	target       config.AliasTarget
+	serviceTier  canonical.ServiceTier
+	oneMillion   bool
+}
+
+type requestedModelSelection struct {
+	alias           string
+	targets         []filteredTarget
+	overrideTargets []config.AliasTarget
+	serviceTier     canonical.ServiceTier
+	oneMillion      bool
+}
+
+func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) []generatedModelVariant {
+	configured := configuredModels(h.deps.Config)
+	denied := make(map[string]struct{}, len(h.deps.Config.Denylist))
+	for _, value := range h.deps.Config.Denylist {
+		denied[value] = struct{}{}
+	}
+	type candidate struct {
+		subscription credentials.Subscription
+		model        codex.Model
+		root         string
+		targetID     string
+	}
+	candidates := make([]candidate, 0)
+	rootCounts := make(map[string]int)
+	for _, subscription := range []credentials.Subscription{credentials.Pro, credentials.Enterprise} {
+		if pin != nil && subscription != *pin {
+			continue
+		}
+		allowed, exists := configured[subscription]
+		if !exists {
+			continue
+		}
+		for _, model := range catalogs[subscription] {
+			if model.Visibility != "list" || model.MaxInputTokens <= 0 || !configuredModelAllowed(allowed, model.ID) {
+				continue
+			}
+			targetID := string(subscription) + h.deps.Config.ModelNamespaceSeparator + model.ID
+			if _, blocked := denied[model.ID]; blocked {
+				continue
+			}
+			if _, blocked := denied[targetID]; blocked {
+				continue
+			}
+			stem, safe := generatedModelStem(model.ID)
+			if !safe {
+				continue
+			}
+			root := "claude-gpt-" + accountID(subscription) + "-" + stem
+			rootCounts[root]++
+			candidates = append(candidates, candidate{subscription: subscription, model: model, root: root, targetID: targetID})
+		}
+	}
+
+	variants := make([]generatedModelVariant, 0, len(candidates)*2)
+	for _, item := range candidates {
+		if rootCounts[item.root] != 1 {
+			continue
+		}
+		for _, tier := range []struct {
+			suffix  string
+			label   string
+			service canonical.ServiceTier
+			on      bool
+		}{
+			{suffix: "normal", label: "Normal", service: canonical.ServiceTierDefault, on: true},
+			{suffix: "fast", label: "Fast", service: canonical.ServiceTierPriority, on: item.model.HasFastSpeedTier || item.model.HasPriorityServiceTier},
+		} {
+			if !tier.on {
+				continue
+			}
+			id := item.root + "-" + tier.suffix
+			if generatedIDBlocked(id, h.deps.Config.Aliases, denied) {
+				continue
+			}
+			base := generatedModelVariant{
+				view: modelView{
+					Type:           "model",
+					ID:             id,
+					DisplayName:    generatedDisplayName(item.subscription, item.model.ID, tier.label, item.model.MaxInputTokens),
+					Description:    generatedDescription(item.model.Description, item.subscription, tier.label, item.model.MaxInputTokens),
+					CreatedAt:      modelCreatedAt,
+					MaxInputTokens: item.model.MaxInputTokens,
+					MaxTokens:      modelOutputTokens(item.model),
+					Capabilities:   modelCapabilities{ImageInput: item.model.SupportsImage},
+				},
+				subscription: item.subscription,
+				model:        item.model,
+				target:       config.AliasTarget{Target: item.targetID, Weight: 1},
+				serviceTier:  tier.service,
+			}
+			variants = append(variants, base)
+			if item.model.MaxContextTokens >= 1_000_000 {
+				million := base
+				million.oneMillion = true
+				million.view.ID += "[1m]"
+				if generatedIDBlocked(million.view.ID, h.deps.Config.Aliases, denied) {
+					continue
+				}
+				million.view.DisplayName = generatedDisplayName(item.subscription, item.model.ID, tier.label, 1_000_000)
+				million.view.Description = generatedDescription(item.model.Description, item.subscription, tier.label, 1_000_000)
+				million.view.MaxInputTokens = 1_000_000
+				variants = append(variants, million)
+			}
+		}
+	}
+	sort.Slice(variants, func(i, j int) bool { return variants[i].view.ID < variants[j].view.ID })
+	return variants
+}
+
+func (h *Handler) selectRequestedModel(requested string, pin *credentials.Subscription, catalogs map[credentials.Subscription][]codex.Model) (requestedModelSelection, bool) {
+	for _, variant := range h.generatedModelVariants(pin, catalogs) {
+		if variant.view.ID != requested {
+			continue
+		}
+		target := router.Target{Subscription: variant.subscription, Model: variant.model.ID}
+		return requestedModelSelection{
+			alias: requested,
+			targets: []filteredTarget{{
+				target: target,
+				id:     target.ID(h.deps.Config.ModelNamespaceSeparator),
+				model:  variant.model,
+				weight: 1,
+			}},
+			overrideTargets: []config.AliasTarget{variant.target},
+			serviceTier:     variant.serviceTier,
+			oneMillion:      variant.oneMillion,
+		}, true
+	}
+
+	oneMillion := strings.HasSuffix(requested, "[1m]")
+	aliasName := strings.TrimSuffix(requested, "[1m]")
+	alias, exists := h.deps.Config.Aliases[aliasName]
+	if !exists {
+		return requestedModelSelection{}, false
+	}
+	targets := h.filteredAliasTargets(alias, pin, catalogs)
+	models := modelsForTargets(targets)
+	if len(targets) == 0 || minimumInput(models) <= 0 || (oneMillion && !everyMillion(models)) {
+		return requestedModelSelection{}, false
+	}
+	return requestedModelSelection{alias: aliasName, targets: targets, oneMillion: oneMillion}, true
+}
+
+func generatedModelStem(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	var builder strings.Builder
+	lastSeparator := false
+	for _, character := range id {
+		switch {
+		case character >= 'a' && character <= 'z', character >= '0' && character <= '9':
+			builder.WriteRune(character)
+			lastSeparator = false
+		case character >= 'A' && character <= 'Z':
+			builder.WriteRune(unicode.ToLower(character))
+			lastSeparator = false
+		case character == '-', character == '.', character == '_':
+			if builder.Len() != 0 && !lastSeparator {
+				builder.WriteByte('-')
+				lastSeparator = true
+			}
+		default:
+			return "", false
+		}
+	}
+	stem := strings.Trim(builder.String(), "-")
+	stem = strings.TrimPrefix(stem, "gpt-")
+	if stem == "" {
+		return "", false
+	}
+	return stem, true
+}
+
+func generatedIDBlocked(id string, aliases map[string]config.Alias, denied map[string]struct{}) bool {
+	if _, exists := aliases[id]; exists {
+		return true
+	}
+	_, blocked := denied[id]
+	return blocked
+}
+
+func configuredModelAllowed(models config.Models, model string) bool {
+	if models.Auto {
+		return true
+	}
+	return contains(models.IDs, model)
+}
+
+func accountID(subscription credentials.Subscription) string {
+	if subscription == credentials.Enterprise {
+		return "ent"
+	}
+	return "pro"
+}
+
+func accountLabel(subscription credentials.Subscription) string {
+	if subscription == credentials.Enterprise {
+		return "Enterprise"
+	}
+	return "Pro"
+}
+
+func generatedDisplayName(subscription credentials.Subscription, modelID, tier string, inputTokens int) string {
+	name := humanModelName(modelID)
+	account := accountLabel(subscription)
+	if strings.HasPrefix(name, "GPT ") {
+		name = "GPT " + account + " " + strings.TrimPrefix(name, "GPT ")
+	} else {
+		name = "GPT " + account + " " + name
+	}
+	return name + " · " + tier + " · " + tokenWindowLabel(inputTokens)
+}
+
+func humanModelName(id string) string {
+	words := strings.FieldsFunc(id, func(character rune) bool { return character == '-' || character == '_' })
+	for index, word := range words {
+		switch strings.ToLower(word) {
+		case "gpt":
+			words[index] = "GPT"
+		case "codex":
+			words[index] = "Codex"
+		default:
+			runes := []rune(strings.ToLower(word))
+			if len(runes) != 0 && unicode.IsLetter(runes[0]) {
+				runes[0] = unicode.ToUpper(runes[0])
+			}
+			words[index] = string(runes)
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+func tokenWindowLabel(tokens int) string {
+	switch {
+	case tokens >= 1_000_000 && tokens%1_000_000 == 0:
+		return strconv.Itoa(tokens/1_000_000) + "M"
+	case tokens >= 1_000 && tokens%1_000 == 0:
+		return strconv.Itoa(tokens/1_000) + "K"
+	default:
+		return strconv.Itoa(tokens)
+	}
+}
+
+func generatedDescription(catalogDescription string, subscription credentials.Subscription, tier string, inputTokens int) string {
+	description := strings.Join(strings.Fields(catalogDescription), " ")
+	routing := "Routes to " + accountLabel(subscription) + " using " + tier + " mode with a " + tokenWindowLabel(inputTokens) + " input window."
+	if description == "" {
+		return routing
+	}
+	return description + " " + routing
+}
+
+func modelOutputTokens(model codex.Model) int {
+	if model.MaxOutputTokens > 0 {
+		return model.MaxOutputTokens
+	}
+	return defaultMaxOutputTokens
+}
+
+func effortSupported(effort canonical.Effort, model codex.Model) bool {
+	if effort == canonical.EffortNone || len(model.SupportedReasoningEfforts) == 0 {
+		return true
+	}
+	for _, supported := range model.SupportedReasoningEfforts {
+		if supported == string(effort) {
+			return true
+		}
+	}
+	return false
+}
+
+func effortCompatibleTargets(targets []filteredTarget, effort canonical.Effort) []filteredTarget {
+	compatible := make([]filteredTarget, 0, len(targets))
+	for _, target := range targets {
+		if effortSupported(effort, target.model) {
+			compatible = append(compatible, target)
+		}
+	}
+	return compatible
+}
+
+func targetSet(targets []filteredTarget) map[router.TargetID]struct{} {
+	result := make(map[router.TargetID]struct{}, len(targets))
+	for _, target := range targets {
+		result[target.id] = struct{}{}
+	}
+	return result
+}

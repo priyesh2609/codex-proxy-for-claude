@@ -74,6 +74,10 @@ func newHarnessWithLimiter(t *testing.T, cfg config.Config, catalogs map[credent
 }
 
 func newHarnessWithCatalogLookup(t *testing.T, cfg config.Config, lookup surface.CatalogLookup, clients map[credentials.Subscription]surface.StreamResponses, injected surface.LocalLimiter) harness {
+	return newHarnessWithCatalogLookupAndStatuses(t, cfg, lookup, clients, injected, nil)
+}
+
+func newHarnessWithCatalogLookupAndStatuses(t *testing.T, cfg config.Config, lookup surface.CatalogLookup, clients map[credentials.Subscription]surface.StreamResponses, injected surface.LocalLimiter, configuredStatuses map[credentials.Subscription]string) harness {
 	t.Helper()
 	database, err := store.Open(t.TempDir())
 	if err != nil {
@@ -88,7 +92,11 @@ func newHarnessWithCatalogLookup(t *testing.T, cfg config.Config, lookup surface
 	}
 	statuses := health.NewRegistry()
 	for _, subscription := range []credentials.Subscription{credentials.Pro, credentials.Enterprise} {
-		if err := statuses.Set(string(subscription), credentials.StatusOK, string(subscription)); err != nil {
+		status := credentials.StatusOK
+		if configured := configuredStatuses[subscription]; configured != "" {
+			status = configured
+		}
+		if err := statuses.Set(string(subscription), status, string(subscription)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -395,7 +403,8 @@ func TestModelsOneMillionAdvertisementRequiresEveryFilteredTarget(t *testing.T) 
 	response := h.request(http.MethodGet, "/anthropic/v1/models", nil)
 	var payload struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID             string `json:"id"`
+			MaxInputTokens int    `json:"max_input_tokens"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
@@ -408,10 +417,92 @@ func TestModelsOneMillionAdvertisementRequiresEveryFilteredTarget(t *testing.T) 
 	}
 	found := false
 	for _, model := range payload.Data {
-		found = found || model.ID == "gpt-pro[1m]"
+		if model.ID == "gpt-pro[1m]" {
+			found = true
+			if model.MaxInputTokens != 1_000_000 {
+				t.Fatalf("legacy 1M max_input_tokens=%d, want 1000000", model.MaxInputTokens)
+			}
+		}
 	}
 	if !found {
 		t.Fatalf("eligible pinned alias not advertised: %#v", payload.Data)
+	}
+}
+
+func TestLegacyAliasesRequirePositiveAdvertisedInputWindow(t *testing.T) {
+	catalogs := testCatalogs()
+	catalogs[credentials.Pro][0].MaxInputTokens = 0
+	catalogs[credentials.Pro][0].MaxContextTokens = 1_000_000
+	var calls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			calls.Add(1)
+			return &sliceStream{frames: textFrames("wrong", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), catalogs, clients)
+	listed := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
+	if strings.Contains(listed.Body.String(), `"id":"gpt-pro"`) || strings.Contains(listed.Body.String(), `"id":"gpt-pro[1m]"`) {
+		t.Fatalf("zero-input legacy alias advertised: %s", listed.Body.String())
+	}
+	for _, model := range []string{"gpt-pro", "gpt-pro[1m]"} {
+		for _, endpoint := range []string{"messages", "messages/count_tokens"} {
+			response := h.request(http.MethodPost, "/s/pro/anthropic/v1/"+endpoint, []byte(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+			if response.Code != http.StatusNotFound {
+				t.Fatalf("model=%s endpoint=%s status=%d body=%s", model, endpoint, response.Code, response.Body.String())
+			}
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("zero-input 1M alias reached upstream %d times", calls.Load())
+	}
+}
+
+func TestLegacyMixedKnownAndUnknownInputWindowsStayListAndSelectionConsistent(t *testing.T) {
+	catalogs := testCatalogs()
+	catalogs[credentials.Pro][0].MaxContextTokens = 1_000_000
+	catalogs[credentials.Enterprise][0].MaxInputTokens = 0
+	catalogs[credentials.Enterprise][0].MaxContextTokens = 1_000_000
+	var proCalls, enterpriseCalls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls.Add(1)
+			return &sliceStream{frames: textFrames("known-window", 272000, 1)}, nil
+		},
+		credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls.Add(1)
+			return &sliceStream{frames: textFrames("unknown-window", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), catalogs, clients)
+	listed := h.request(http.MethodGet, "/anthropic/v1/models", nil)
+	var payload struct {
+		Data []struct {
+			ID             string `json:"id"`
+			MaxInputTokens int    `json:"max_input_tokens"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(listed.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	limits := make(map[string]int)
+	for _, model := range payload.Data {
+		limits[model.ID] = model.MaxInputTokens
+	}
+	if limits["gpt"] != 272000 || limits["gpt[1m]"] != 1_000_000 {
+		t.Fatalf("mixed known/unknown limits=%#v body=%s", limits, listed.Body.String())
+	}
+	if _, exists := limits["gpt-ent[1m]"]; exists {
+		t.Fatalf("all-unknown Enterprise alias advertised 1M: %#v", limits)
+	}
+
+	message := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt[1m]","messages":[{"role":"user","content":"hi"}]}`))
+	if message.Code != http.StatusOK || proCalls.Load() != 1 || enterpriseCalls.Load() != 0 {
+		t.Fatalf("listed mixed alias was not selectable: status=%d pro=%d enterprise=%d body=%s", message.Code, proCalls.Load(), enterpriseCalls.Load(), message.Body.String())
+	}
+	count := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", []byte(`{"model":"gpt[1m]","messages":[{"role":"user","content":"hi"}]}`))
+	if count.Code != http.StatusOK {
+		t.Fatalf("listed mixed alias count=%d body=%s", count.Code, count.Body.String())
 	}
 }
 

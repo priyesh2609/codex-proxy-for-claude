@@ -151,6 +151,74 @@ func TestResolvePathPinNeverCrossesSubscription(t *testing.T) {
 	}
 }
 
+func TestResolveRequestScopedTargetsKeepRoutingGuardsWithoutMutatingAliases(t *testing.T) {
+	cfg := testConfig()
+	catalogs := bothCatalogs()
+	catalogs[credentials.Pro] = append(catalogs[credentials.Pro], codex.Model{ID: "gpt-5.6-sol"})
+	harness := newRouterHarness(t, cfg, catalogs, nil)
+	override := []config.AliasTarget{{Target: "pro:gpt-5.6-sol", Weight: 1}}
+
+	resolution, err := harness.router.Resolve(router.Request{
+		Alias: "claude-gpt-pro-5-6-sol-fast", Surface: router.SurfaceAnthropic, OverrideTargets: override,
+	})
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if resolution.Subscription != credentials.Pro || resolution.Model != "gpt-5.6-sol" {
+		t.Fatalf("Resolve() = %#v", resolution)
+	}
+	harness.router.Release(resolution.Permit)
+
+	enterprise := credentials.Enterprise
+	_, err = harness.router.Resolve(router.Request{
+		Alias: "claude-gpt-pro-5-6-sol-fast", Surface: router.SurfaceAnthropic,
+		PathSubscription: &enterprise, OverrideTargets: override,
+	})
+	if code := resolveCode(t, err); code != router.ErrorNotFound {
+		t.Fatalf("cross-account pin error = %q", code)
+	}
+	if _, err := harness.router.Resolve(router.Request{Alias: "claude-gpt-pro-5-6-sol-fast", Surface: router.SurfaceAnthropic}); resolveCode(t, err) != router.ErrorNotFound {
+		t.Fatalf("request-scoped target leaked into immutable aliases: %v", err)
+	}
+
+	cfg.Denylist = []string{"pro:gpt-5.6-sol"}
+	denied := newRouterHarness(t, cfg, catalogs, nil)
+	if _, err := denied.router.Resolve(router.Request{
+		Alias: "claude-gpt-pro-5-6-sol-fast", Surface: router.SurfaceAnthropic, OverrideTargets: override,
+	}); resolveCode(t, err) != router.ErrorNotFound {
+		t.Fatalf("override bypassed denylist: %v", err)
+	}
+}
+
+func TestResolveRequestScopedTargetsFailClosed(t *testing.T) {
+	harness := newRouterHarness(t, testConfig(), bothCatalogs(), nil)
+	for _, test := range []struct {
+		name    string
+		alias   string
+		targets []config.AliasTarget
+	}{
+		{name: "empty", alias: "generated", targets: []config.AliasTarget{}},
+		{name: "malformed", alias: "generated", targets: []config.AliasTarget{{Target: "malformed", Weight: 1}}},
+		{name: "negative weight", alias: "generated", targets: []config.AliasTarget{{Target: "pro:gpt-5.5", Weight: -1}}},
+		{name: "configured alias override", alias: "gpt-pro", targets: []config.AliasTarget{{Target: "enterprise:gpt-5.5", Weight: 1}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := harness.router.Resolve(router.Request{
+				Alias: test.alias, Surface: router.SurfaceAnthropic, OverrideTargets: test.targets,
+			})
+			if code := resolveCode(t, err); code != router.ErrorNotFound {
+				t.Fatalf("Resolve() code=%q err=%v", code, err)
+			}
+		})
+	}
+
+	resolution, err := harness.router.Resolve(router.Request{Alias: "gpt-pro", Surface: router.SurfaceAnthropic})
+	if err != nil || resolution.Subscription != credentials.Pro {
+		t.Fatalf("configured alias changed after rejected override: resolution=%#v err=%v", resolution, err)
+	}
+	harness.router.Release(resolution.Permit)
+}
+
 func TestResolveAppliesSurfaceCatalogConfiguredModelsAndDenylistWithoutBorrowing(t *testing.T) {
 	cfg := testConfig()
 	catalogs := bothCatalogs()

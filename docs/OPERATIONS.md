@@ -131,6 +131,13 @@ Claude Code `2.1.273` and the TypeScript Claude Agent SDK `0.3.274`. Do not
 substitute the Enterprise pin or bare overflow route, and do not write either
 variable into global Claude/Codex settings.
 
+For interactive use, set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` and
+choose a `claude-gpt-pro-...` model through `/model`. The Pro pin lists only
+Pro-bound generated models. Leave `ANTHROPIC_DEFAULT_MODEL` and
+`ANTHROPIC_MODEL` unset; `normal` and `fast` are trusted properties of the
+selected model ID, not client-controlled request fields. The legacy `gpt-pro`
+alias below remains useful for its frozen regression envelope.
+
 Read the plaintext-once proxy key into a non-exported shell variable without
 echoing it or placing it in shell history:
 

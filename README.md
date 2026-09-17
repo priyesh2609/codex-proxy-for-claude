@@ -67,18 +67,21 @@ The client-facing v1 routes are:
 |---|---|
 | `POST /anthropic/v1/messages` | Bare alias routing; streaming and buffered responses. |
 | `POST /anthropic/v1/messages/count_tokens` | Session-aware local token estimate. |
-| `GET /anthropic/v1/models` | Bare aliases visible through the current catalogs. |
-| `GET /anthropic/v1/models/{id}` | One bare alias. |
+| `GET /anthropic/v1/models` | Legacy aliases plus live account/model/tier variants for both subscriptions. |
+| `GET /anthropic/v1/models/{id}` | One currently eligible legacy or generated model. |
 | `POST /s/{subscription}/anthropic/v1/messages` | The messages route, with `{subscription}` exactly `pro` or `enterprise`. |
 | `POST /s/{subscription}/anthropic/v1/messages/count_tokens` | The token-count route, hard-filtered to the named subscription. |
-| `GET /s/{subscription}/anthropic/v1/models` | Aliases with a live target on the named subscription. |
-| `GET /s/{subscription}/anthropic/v1/models/{id}` | One alias after the named-subscription filter. |
+| `GET /s/{subscription}/anthropic/v1/models` | Legacy aliases plus live variants hard-filtered to the named subscription. |
+| `GET /s/{subscription}/anthropic/v1/models/{id}` | One model after the named-subscription filter. |
 | `GET /health` | Process liveness; unauthenticated. |
 | `GET /ready` | Provider readiness; unauthenticated. |
 | `GET /providers/auth` | Per-subscription auth/plan and breaker snapshot; unauthenticated. |
 
-The checked-in aliases are `gpt-pro`, `gpt-ent`, and `gpt`. Clients cannot send
-a raw `subscription:model` target. The commands `codex-proxy subscriptions
+The checked-in legacy aliases are `gpt-pro`, `gpt-ent`, and `gpt`. The proxy
+also derives Claude-discoverable model IDs from each subscription's current
+catalog, for example `claude-gpt-pro-5-6-sol-normal` and
+`claude-gpt-ent-5-6-sol-fast`. Generated IDs are hard-bound to the account in
+their name. Clients cannot send a raw `subscription:model` target. The commands `codex-proxy subscriptions
 health` and `codex-proxy usage summary`, and the Anthropic routes above, are the
 final v1 contract; do not substitute other flags or route names.
 
@@ -322,6 +325,35 @@ The public connection profiles remain:
 | Enterprise pin | `http://127.0.0.1:10001/s/enterprise/anthropic` | `gpt-ent` | Live budget exhausted; the original and targeted-retry ledgers are consumed, neither scenario passed, and no rerun is authorized. |
 | Overflow | `http://127.0.0.1:10001/anthropic` | `gpt` | Live budget exhausted; the ledger is consumed, Enterprise was not attempted, and no rerun is authorized. |
 
+### Interactive gateway model discovery
+
+Use the bare route to make both subscription catalogs available to Claude
+Code, enable gateway discovery, and choose the generated model with `/model`.
+Do not set `ANTHROPIC_DEFAULT_MODEL` or `ANTHROPIC_MODEL`; the selected model ID
+already fixes the account, upstream model, speed tier, and optional context
+variant.
+
+```zsh
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+export ANTHROPIC_BASE_URL='http://127.0.0.1:10001/anthropic'
+export ANTHROPIC_API_KEY="$CODEX_PROXY_CLIENT_KEY"
+unset ANTHROPIC_DEFAULT_MODEL ANTHROPIC_MODEL
+claude --dangerously-skip-permissions
+```
+
+Claude Code discovers IDs containing `claude` from `GET /v1/models?limit=1000`.
+The legacy IDs remain callable but are intentionally not discovery IDs. The
+live catalog is authoritative: models appear only while that account reports
+them with `visibility: list`, a positive input window, and eligibility under
+the configured allowlist/denylist. The bare route lists both accounts; a pinned
+route lists only its account.
+
+Generated `normal` models send upstream `service_tier: default`; generated
+`fast` models send `service_tier: priority`. A client-supplied `service_tier`
+cannot override that selection. Explicit Claude effort is preserved exactly
+and rejected before forwarding when the live model publishes a nonempty effort
+allowlist that does not contain it.
+
 Load the plaintext-once client key into a non-exported shell variable using a
 hidden prompt. The key itself is not written into shell history:
 
@@ -461,10 +493,11 @@ unset CODEX_PROXY_CLIENT_KEY
 - `tool_use` maps to a Responses function call and `tool_result` maps back to a
   `function_call_output` with the original call ID. Tool results do not cross
   subscription boundaries through hidden continuity.
-- Current catalogs top out below one million context tokens, so the proxy does
-  **not** advertise `gpt[1m]`, `gpt-pro[1m]`, or `gpt-ent[1m]`. If Claude cached
-  an older `[1m]` entry, remove `~/.claude/cache/gateway-models.json` and restart
-  Claude Code. Do not manually request a `[1m]` alias that is not listed.
+- The model list reports the real input window for each account/model. A
+  generated or legacy `[1m]` variant appears only when its live target reports
+  `MaxContextTokens >= 1_000_000`; direct requests for an unadvertised `[1m]`
+  ID return 404 before upstream. If Claude cached a withdrawn `[1m]` entry,
+  remove `~/.claude/cache/gateway-models.json` and restart Claude Code.
 - `/count_tokens` uses the last provider input total for that isolated session
   when available; otherwise it returns the unscaled local `o200k_base` count.
 

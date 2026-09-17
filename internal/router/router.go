@@ -34,10 +34,17 @@ type Request struct {
 	Alias            string
 	Surface          Surface
 	PathSubscription *credentials.Subscription
-	SessionID        string
-	LocalEligible    LocalEligibility
-	Attempts         []AttemptOutcome
-	ExcludedTargets  map[TargetID]UnavailableReason
+	// OverrideTargets supplies request-scoped targets for generated aliases.
+	// A nil slice uses the immutable configured alias graph; a non-nil slice
+	// never mutates or extends that graph.
+	OverrideTargets []config.AliasTarget
+	// AllowedTargets narrows either configured or override targets before auth,
+	// breaker, affinity, and local-limit evaluation. Nil means no narrowing.
+	AllowedTargets  map[TargetID]struct{}
+	SessionID       string
+	LocalEligible   LocalEligibility
+	Attempts        []AttemptOutcome
+	ExcludedTargets map[TargetID]UnavailableReason
 	// CatalogSnapshot freezes model eligibility for one downstream request. It
 	// is optional so existing router callers retain the live catalog behavior.
 	CatalogSnapshot map[credentials.Subscription][]codex.Model
@@ -183,7 +190,23 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 	if r == nil {
 		return Resolution{}, &ResolveError{Code: ErrorNotFound}
 	}
-	alias, ok := r.cfg.Aliases[request.Alias]
+	alias, configured := r.cfg.Aliases[request.Alias]
+	ok := configured
+	if request.OverrideTargets != nil {
+		if configured || len(request.OverrideTargets) == 0 {
+			return Resolution{}, &ResolveError{Code: ErrorNotFound}
+		}
+		for _, target := range request.OverrideTargets {
+			if target.Weight < 0 {
+				return Resolution{}, &ResolveError{Code: ErrorNotFound}
+			}
+			if _, err := ParseTarget(target.Target, r.cfg.ModelNamespaceSeparator); err != nil {
+				return Resolution{}, &ResolveError{Code: ErrorNotFound}
+			}
+		}
+		alias = config.Alias{Targets: append([]config.AliasTarget(nil), request.OverrideTargets...), Surfaces: []string{string(SurfaceAnthropic)}}
+		ok = true
+	}
 	if !ok || !surfaceAllowed(alias.Surfaces, request.Surface) {
 		return Resolution{}, &ResolveError{Code: ErrorNotFound}
 	}
@@ -232,6 +255,11 @@ func (r *Router) Resolve(request Request) (Resolution, error) {
 			continue
 		}
 		id := target.ID(r.cfg.ModelNamespaceSeparator)
+		if request.AllowedTargets != nil {
+			if _, allowed := request.AllowedTargets[id]; !allowed {
+				continue
+			}
+		}
 		if _, denied := denylist[target.Model]; denied {
 			continue
 		}

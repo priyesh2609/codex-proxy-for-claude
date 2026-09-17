@@ -227,7 +227,7 @@ func TestSessionHeaderCanonicalizesUUIDBeforeAffinityCacheLogAndUpstream(t *test
 	}
 }
 
-func TestDirectOneMillionAliasScalesUsageWhenNotAdvertised(t *testing.T) {
+func TestDirectOneMillionAliasIsRejectedWhenNotAdvertised(t *testing.T) {
 	clients := map[credentials.Subscription]surface.StreamResponses{
 		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
 			return &sliceStream{frames: textFrames("scaled", 272000, 1)}, nil
@@ -239,19 +239,8 @@ func TestDirectOneMillionAliasScalesUsageWhenNotAdvertised(t *testing.T) {
 		t.Fatalf("ineligible one-million alias was advertised: %s", listed.Body.String())
 	}
 	response := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"gpt-pro[1m]","messages":[{"role":"user","content":"hi"}]}`))
-	if response.Code != http.StatusOK {
+	if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), `"type":"not_found_error"`) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	var message struct {
-		Usage struct {
-			InputTokens int64 `json:"input_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &message); err != nil {
-		t.Fatal(err)
-	}
-	if message.Usage.InputTokens != 1_000_000 {
-		t.Fatalf("scaled input=%d, want 1000000", message.Usage.InputTokens)
 	}
 }
 

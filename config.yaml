@@ -17,7 +17,7 @@ subscriptions:
 aliases:
   gpt-pro:
     display_name: "GPT (Pro)"
-    targets: ["pro:gpt-5.5"]     # illustrative until Phase 0 freezes live model ids
+    targets: ["pro:gpt-5.5"]     # legacy stable alias; live Claude-discoverable variants are generated automatically
     surfaces: [anthropic]
   gpt-ent:
     display_name: "GPT (Enterprise)"
@@ -32,6 +32,10 @@ aliases:
         weight: 0                # standby until Pro circuit opens
     surfaces: [anthropic]
     # no teams key
+
+# In addition to these legacy aliases, the Anthropic model endpoint derives
+# account-bound claude-gpt-*-normal/fast variants from each live catalog. Fast
+# requires an upstream Fast/priority capability; [1m] requires live context >=1M.
 
 denylist: []
 

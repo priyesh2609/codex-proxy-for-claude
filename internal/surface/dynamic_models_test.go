@@ -1,0 +1,509 @@
+package surface_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"codex-proxy-for-claude/internal/codex"
+	"codex-proxy-for-claude/internal/config"
+	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/router"
+	"codex-proxy-for-claude/internal/surface"
+)
+
+func dynamicCatalogs() map[credentials.Subscription][]codex.Model {
+	visible := []codex.Model{
+		{ID: "gpt-5.6-sol", Description: "Most capable daily model.", Visibility: "list", MaxInputTokens: 272000, MaxOutputTokens: 128000, MaxContextTokens: 872000, SupportsImage: true, SupportedReasoningEfforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}, HasFastSpeedTier: true},
+		{ID: "gpt-5.6-terra", Description: "Balanced model.", Visibility: "list", MaxInputTokens: 272000, MaxOutputTokens: 128000, MaxContextTokens: 872000, SupportsImage: true, SupportedReasoningEfforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}, HasFastSpeedTier: true},
+		{ID: "gpt-5.6-luna", Description: "Fast efficient model.", Visibility: "list", MaxInputTokens: 272000, MaxOutputTokens: 128000, MaxContextTokens: 872000, SupportsImage: true, SupportedReasoningEfforts: []string{"low", "medium", "high", "xhigh", "max"}, HasPriorityServiceTier: true},
+		{ID: "gpt-5.5", Description: "Previous generation model.", Visibility: "list", MaxInputTokens: 272000, MaxOutputTokens: 128000, MaxContextTokens: 272000, SupportsImage: true, SupportedReasoningEfforts: []string{"low", "medium", "high", "xhigh"}, HasFastSpeedTier: true},
+		{ID: "gpt-reserve", Description: "Internal reserve.", Visibility: "hide", MaxInputTokens: 272000, MaxContextTokens: 872000, HasFastSpeedTier: true},
+		{ID: "codex-auto-review", Description: "Internal review.", Visibility: "hide", MaxInputTokens: 272000, MaxContextTokens: 872000, HasFastSpeedTier: true},
+	}
+	clone := func() []codex.Model {
+		result := make([]codex.Model, len(visible))
+		copy(result, visible)
+		return result
+	}
+	return map[credentials.Subscription][]codex.Model{
+		credentials.Pro:        clone(),
+		credentials.Enterprise: clone(),
+	}
+}
+
+type dynamicModelPayload struct {
+	Data []struct {
+		ID             string `json:"id"`
+		DisplayName    string `json:"display_name"`
+		Description    string `json:"description"`
+		MaxInputTokens int    `json:"max_input_tokens"`
+		MaxTokens      int    `json:"max_tokens"`
+	} `json:"data"`
+}
+
+func decodeDynamicModels(t *testing.T, responseBody []byte) dynamicModelPayload {
+	t.Helper()
+	var payload dynamicModelPayload
+	if err := json.Unmarshal(responseBody, &payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func claudeModels(payload dynamicModelPayload) map[string]struct {
+	DisplayName    string
+	Description    string
+	MaxInputTokens int
+	MaxTokens      int
+} {
+	result := make(map[string]struct {
+		DisplayName    string
+		Description    string
+		MaxInputTokens int
+		MaxTokens      int
+	})
+	for _, model := range payload.Data {
+		if !strings.Contains(strings.ToLower(model.ID), "claude") {
+			continue
+		}
+		result[model.ID] = struct {
+			DisplayName    string
+			Description    string
+			MaxInputTokens int
+			MaxTokens      int
+		}{model.DisplayName, model.Description, model.MaxInputTokens, model.MaxTokens}
+	}
+	return result
+}
+
+func TestDynamicModelsExposeAccountCatalogPermutationsToClaudeDiscovery(t *testing.T) {
+	h := newHarness(t, testConfig(), dynamicCatalogs())
+
+	bareResponse := h.request(http.MethodGet, "/anthropic/v1/models?limit=1000", nil)
+	if bareResponse.Code != http.StatusOK {
+		t.Fatalf("bare status=%d body=%s", bareResponse.Code, bareResponse.Body.String())
+	}
+	bare := claudeModels(decodeDynamicModels(t, bareResponse.Body.Bytes()))
+	if len(bare) != 16 {
+		t.Fatalf("Claude-discoverable models=%d (%#v), want 16", len(bare), bare)
+	}
+	for _, id := range []string{
+		"claude-gpt-pro-5-6-sol-normal",
+		"claude-gpt-pro-5-6-sol-fast",
+		"claude-gpt-ent-5-5-normal",
+		"claude-gpt-ent-5-5-fast",
+	} {
+		if _, exists := bare[id]; !exists {
+			t.Fatalf("missing generated model %q in %#v", id, bare)
+		}
+	}
+	for id := range bare {
+		if strings.Contains(id, "reserve") || strings.Contains(id, "auto-review") {
+			t.Fatalf("hidden model was listed: %q", id)
+		}
+	}
+
+	pro := claudeModels(decodeDynamicModels(t, h.request(http.MethodGet, "/s/pro/anthropic/v1/models?limit=1000", nil).Body.Bytes()))
+	enterprise := claudeModels(decodeDynamicModels(t, h.request(http.MethodGet, "/s/enterprise/anthropic/v1/models?limit=1000", nil).Body.Bytes()))
+	if len(pro) != 8 || len(enterprise) != 8 {
+		t.Fatalf("pinned model counts: pro=%d enterprise=%d", len(pro), len(enterprise))
+	}
+	for id := range pro {
+		if !strings.Contains(id, "-pro-") {
+			t.Fatalf("Pro list contains cross-account model %q", id)
+		}
+	}
+	for id := range enterprise {
+		if !strings.Contains(id, "-ent-") {
+			t.Fatalf("Enterprise list contains cross-account model %q", id)
+		}
+	}
+
+	model := bare["claude-gpt-pro-5-6-sol-normal"]
+	if model.DisplayName != "GPT Pro 5.6 Sol · Normal · 272K" || model.MaxInputTokens != 272000 || model.MaxTokens != 128000 {
+		t.Fatalf("generated display/limits=%#v", model)
+	}
+	if !strings.Contains(model.Description, "Most capable daily model.") || !strings.Contains(model.Description, "Pro") || !strings.Contains(model.Description, "Normal") || !strings.Contains(model.Description, "272K") || strings.Contains(model.Description, "\n") {
+		t.Fatalf("generated description=%q", model.Description)
+	}
+
+	detail := h.request(http.MethodGet, "/anthropic/v1/models/claude-gpt-pro-5-6-sol-normal", nil)
+	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), `"max_input_tokens":272000`) {
+		t.Fatalf("detail=%d %s", detail.Code, detail.Body.String())
+	}
+}
+
+func TestDynamicFastAndNormalModelsRouteExactTierModelAndEffort(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		id         string
+		tier       string
+		clientTier string
+	}{
+		{name: "normal", id: "claude-gpt-pro-5-6-sol-normal", tier: "default", clientTier: "priority"},
+		{name: "fast", id: "claude-gpt-pro-5-6-sol-fast", tier: "priority", clientTier: "default"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var posted []byte
+			clients := map[credentials.Subscription]surface.StreamResponses{
+				credentials.Pro: func(_ context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+					posted = append([]byte(nil), request.Body...)
+					return &sliceStream{frames: textFrames("ok", 2, 1)}, nil
+				},
+				credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+					t.Fatal("Pro generated alias crossed into Enterprise")
+					return nil, nil
+				},
+			}
+			h := newHarnessWith(t, testConfig(), dynamicCatalogs(), clients)
+			response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"`+test.id+`","service_tier":"`+test.clientTier+`","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			var wire struct {
+				Model       string `json:"model"`
+				ServiceTier string `json:"service_tier"`
+				Reasoning   struct {
+					Effort string `json:"effort"`
+				} `json:"reasoning"`
+			}
+			if err := json.Unmarshal(posted, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if wire.Model != "gpt-5.6-sol" || wire.ServiceTier != test.tier || wire.Reasoning.Effort != "max" {
+				t.Fatalf("upstream request=%#v body=%s", wire, posted)
+			}
+			if got := response.Header().Get("X-Codex-Proxy-Subscription"); got != "pro" {
+				t.Fatalf("resolved subscription=%q", got)
+			}
+		})
+	}
+}
+
+func TestDynamicEnterpriseAliasIsHardBoundAndSupportsStreamingAndCount(t *testing.T) {
+	var proCalls, enterpriseCalls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls.Add(1)
+			return &sliceStream{frames: textFrames("wrong", 1, 1)}, nil
+		},
+		credentials.Enterprise: func(_ context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls.Add(1)
+			var wire struct {
+				Model       string `json:"model"`
+				ServiceTier string `json:"service_tier"`
+			}
+			if err := json.Unmarshal(request.Body, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if wire.Model != "gpt-5.6-terra" || wire.ServiceTier != "priority" {
+				t.Fatalf("enterprise wire=%#v", wire)
+			}
+			return &sliceStream{frames: textFrames("enterprise", 3, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), dynamicCatalogs(), clients)
+	id := "claude-gpt-ent-5-6-terra-fast"
+	count := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+id+`","messages":[{"role":"user","content":"hi"}]}`))
+	if count.Code != http.StatusOK || !strings.Contains(count.Body.String(), `"input_tokens":`) {
+		t.Fatalf("count=%d %s", count.Code, count.Body.String())
+	}
+	stream := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"`+id+`","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if stream.Code != http.StatusOK || !strings.Contains(stream.Body.String(), "event: message_stop") {
+		t.Fatalf("stream=%d %s", stream.Code, stream.Body.String())
+	}
+	if proCalls.Load() != 0 || enterpriseCalls.Load() != 1 {
+		t.Fatalf("calls pro=%d enterprise=%d", proCalls.Load(), enterpriseCalls.Load())
+	}
+	wrongPin := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+id+`","messages":[{"role":"user","content":"hi"}]}`))
+	if wrongPin.Code != http.StatusNotFound {
+		t.Fatalf("cross-pin count=%d %s", wrongPin.Code, wrongPin.Body.String())
+	}
+}
+
+func TestDynamicModelEffortCapabilitiesAreAuthoritative(t *testing.T) {
+	var calls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			calls.Add(1)
+			return &sliceStream{frames: textFrames("ok", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), dynamicCatalogs(), clients)
+	id := "claude-gpt-pro-5-5-normal"
+	rejected := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"`+id+`","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+	if rejected.Code != http.StatusBadRequest || !strings.Contains(rejected.Body.String(), `"type":"invalid_request_error"`) {
+		t.Fatalf("unsupported effort=%d %s", rejected.Code, rejected.Body.String())
+	}
+	if calls.Load() != 0 || h.breaker.StrikeCount() != 0 {
+		t.Fatalf("unsupported effort reached upstream/breaker: calls=%d strikes=%d", calls.Load(), h.breaker.StrikeCount())
+	}
+	var usageRows int
+	if err := h.db.QueryRow(`SELECT COUNT(*) FROM usage_records`).Scan(&usageRows); err != nil {
+		t.Fatal(err)
+	}
+	if usageRows != 0 {
+		t.Fatalf("unsupported effort created %d usage rows", usageRows)
+	}
+
+	accepted := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"`+id+`","output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`))
+	if accepted.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("supported effort=%d calls=%d body=%s", accepted.Code, calls.Load(), accepted.Body.String())
+	}
+}
+
+func TestEffortPrevalidationFiltersLegacyTargetsBeforeRoutingSideEffects(t *testing.T) {
+	catalogs := testCatalogs()
+	catalogs[credentials.Pro][0].SupportedReasoningEfforts = []string{"xhigh"}
+	catalogs[credentials.Enterprise][0].SupportedReasoningEfforts = []string{"max"}
+	var proCalls, enterpriseCalls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls.Add(1)
+			return &sliceStream{frames: textFrames("wrong", 1, 1)}, nil
+		},
+		credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls.Add(1)
+			return &sliceStream{frames: textFrames("supported", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), catalogs, clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusOK || proCalls.Load() != 0 || enterpriseCalls.Load() != 1 {
+		t.Fatalf("mixed-effort routing status=%d pro=%d enterprise=%d body=%s", response.Code, proCalls.Load(), enterpriseCalls.Load(), response.Body.String())
+	}
+
+	count := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", []byte(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+	if count.Code != http.StatusOK {
+		t.Fatalf("mixed-effort count=%d body=%s", count.Code, count.Body.String())
+	}
+	events := h.logs.snapshot()
+	if len(events) < 2 || events[len(events)-1].Subscription != "enterprise" {
+		t.Fatalf("count did not select effort-compatible Enterprise target: %#v", events)
+	}
+}
+
+func TestEffortFilterNeverRetriesIntoUnsupportedOverflowTarget(t *testing.T) {
+	catalogs := testCatalogs()
+	catalogs[credentials.Pro][0].SupportedReasoningEfforts = []string{"max"}
+	catalogs[credentials.Enterprise][0].SupportedReasoningEfforts = []string{"xhigh"}
+	var proCalls, enterpriseCalls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			proCalls.Add(1)
+			return nil, &codex.ProviderError{StatusCode: http.StatusTooManyRequests, Kind: codex.ErrorRateLimit, RetryAfter: time.Second}
+		},
+		credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			enterpriseCalls.Add(1)
+			return &sliceStream{frames: textFrames("wrong", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), catalogs, clients)
+	response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+	if response.Code != http.StatusTooManyRequests || proCalls.Load() != 1 || enterpriseCalls.Load() != 0 {
+		t.Fatalf("retry crossed effort boundary: status=%d pro=%d enterprise=%d body=%s", response.Code, proCalls.Load(), enterpriseCalls.Load(), response.Body.String())
+	}
+}
+
+func TestAllUnsupportedEffortReturnsBeforeAffinityOrBreakerAdmission(t *testing.T) {
+	catalogs := testCatalogs()
+	for subscription := range catalogs {
+		catalogs[subscription][0].SupportedReasoningEfforts = []string{"xhigh"}
+	}
+	var calls atomic.Int64
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			calls.Add(1)
+			return &sliceStream{frames: textFrames("wrong", 1, 1)}, nil
+		},
+		credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			calls.Add(1)
+			return &sliceStream{frames: textFrames("wrong", 1, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), catalogs, clients)
+	sessionID := "00000000-0000-4000-8000-000000000099"
+	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("x-api-key", h.token)
+	request.Header.Set("content-type", "application/json")
+	request.Header.Set("x-claude-code-session-id", sessionID)
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"type":"invalid_request_error"`) {
+		t.Fatalf("unsupported effort=%d %s", response.Code, response.Body.String())
+	}
+	if calls.Load() != 0 || h.breaker.StrikeCount() != 0 || len(h.breaker.Snapshot()) != 0 {
+		t.Fatalf("unsupported effort caused routing side effects: calls=%d strikes=%d breaker=%#v", calls.Load(), h.breaker.StrikeCount(), h.breaker.Snapshot())
+	}
+	if _, exists := h.affinity.Peek(sessionID); exists {
+		t.Fatal("unsupported effort mutated affinity")
+	}
+	var usageRows int
+	if err := h.db.QueryRow(`SELECT COUNT(*) FROM usage_records`).Scan(&usageRows); err != nil || usageRows != 0 {
+		t.Fatalf("unsupported effort usage rows=%d err=%v", usageRows, err)
+	}
+
+	count := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", []byte(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+	if count.Code != http.StatusBadRequest || !strings.Contains(count.Body.String(), `"type":"invalid_request_error"`) {
+		t.Fatalf("unsupported count=%d %s", count.Code, count.Body.String())
+	}
+}
+
+func TestUnsupportedEffortPrecedesUnavailableAuthAndOpenBreakers(t *testing.T) {
+	catalogs := testCatalogs()
+	for subscription := range catalogs {
+		catalogs[subscription][0].SupportedReasoningEfforts = []string{"xhigh"}
+	}
+	lookup := func(subscription credentials.Subscription) []codex.Model {
+		return append([]codex.Model(nil), catalogs[subscription]...)
+	}
+
+	t.Run("unavailable auth", func(t *testing.T) {
+		h := newHarnessWithCatalogLookupAndStatuses(t, testConfig(), lookup, nil, nil, map[credentials.Subscription]string{
+			credentials.Pro:        credentials.StatusNeedsReauth,
+			credentials.Enterprise: credentials.StatusNeedsReauth,
+		})
+		response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+		if response.Code != http.StatusBadRequest || len(h.breaker.Snapshot()) != 0 {
+			t.Fatalf("auth won over effort: status=%d breaker=%#v body=%s", response.Code, h.breaker.Snapshot(), response.Body.String())
+		}
+	})
+
+	t.Run("open breakers", func(t *testing.T) {
+		h := newHarness(t, testConfig(), catalogs)
+		for _, target := range []router.TargetID{"pro:gpt-5.5", "enterprise:gpt-5.5"} {
+			permit, ok := h.breaker.Attempt(target)
+			if !ok {
+				t.Fatalf("admit %s", target)
+			}
+			if _, ok := h.breaker.Strike(permit, router.FailureRateLimit, time.Minute); !ok {
+				t.Fatalf("open %s", target)
+			}
+		}
+		before := h.breaker.StrikeCount()
+		response := h.request(http.MethodPost, "/anthropic/v1/messages", []byte(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
+		if response.Code != http.StatusBadRequest || h.breaker.StrikeCount() != before {
+			t.Fatalf("breaker won over effort: status=%d strikes=%d/%d body=%s", response.Code, before, h.breaker.StrikeCount(), response.Body.String())
+		}
+	})
+}
+
+func TestDynamicModelsRejectHiddenDeniedUnsafeCollidingAndAbsentIDs(t *testing.T) {
+	catalogs := map[credentials.Subscription][]codex.Model{
+		credentials.Pro: {
+			{ID: "gpt-safe", Visibility: "list", MaxInputTokens: 1000, MaxContextTokens: 1000, HasFastSpeedTier: true},
+			{ID: "gpt-denied", Visibility: "list", MaxInputTokens: 1000, MaxContextTokens: 1000, HasFastSpeedTier: true},
+			{ID: "gpt-hidden", Visibility: "hide", MaxInputTokens: 1000, MaxContextTokens: 1000, HasFastSpeedTier: true},
+			{ID: "gpt.foo", Visibility: "list", MaxInputTokens: 1000, MaxContextTokens: 1000, HasFastSpeedTier: true},
+			{ID: "gpt-foo", Visibility: "list", MaxInputTokens: 1000, MaxContextTokens: 1000, HasFastSpeedTier: true},
+			{ID: "gpt/bad", Visibility: "list", MaxInputTokens: 1000, MaxContextTokens: 1000, HasFastSpeedTier: true},
+			{ID: "gpt-not-allowed", Visibility: "list", MaxInputTokens: 1000, MaxContextTokens: 1000, HasFastSpeedTier: true},
+		},
+	}
+	cfg := testConfig()
+	cfg.Denylist = []string{"gpt-denied"}
+	cfg.Subscriptions[0].Models = config.Models{IDs: []string{"gpt-safe", "gpt-denied", "gpt-hidden", "gpt.foo", "gpt-foo", "gpt/bad"}}
+	h := newHarness(t, cfg, catalogs)
+	payload := claudeModels(decodeDynamicModels(t, h.request(http.MethodGet, "/anthropic/v1/models", nil).Body.Bytes()))
+	if len(payload) != 2 {
+		t.Fatalf("generated models=%#v, want only safe normal+fast", payload)
+	}
+	for _, id := range []string{"claude-gpt-pro-safe-normal", "claude-gpt-pro-safe-fast"} {
+		if _, exists := payload[id]; !exists {
+			t.Fatalf("missing safe variant %q: %#v", id, payload)
+		}
+	}
+	for _, id := range []string{
+		"claude-gpt-pro-denied-normal",
+		"claude-gpt-pro-hidden-normal",
+		"claude-gpt-pro-foo-normal",
+		"claude-gpt-pro-bad-normal",
+		"claude-gpt-pro-not-allowed-normal",
+		"claude-gpt-pro-absent-normal",
+	} {
+		response := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+id+`","messages":[{"role":"user","content":"hi"}]}`))
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("ineligible %q status=%d body=%s", id, response.Code, response.Body.String())
+		}
+	}
+}
+
+func TestDynamicModelsDoNotCollideWithConfiguredAliases(t *testing.T) {
+	cfg := testConfig()
+	collisionID := "claude-gpt-pro-5-6-sol-normal"
+	cfg.Aliases[collisionID] = config.Alias{
+		DisplayName: "Configured collision",
+		Surfaces:    []string{"anthropic"},
+		Targets:     []config.AliasTarget{{Target: "pro:configured-model-not-in-catalog", Weight: 1}},
+	}
+	catalogs := map[credentials.Subscription][]codex.Model{
+		credentials.Pro: {{
+			ID: "gpt-5.6-sol", Visibility: "list", MaxInputTokens: 272000,
+			MaxContextTokens: 872000, HasFastSpeedTier: true,
+		}},
+	}
+	h := newHarness(t, cfg, catalogs)
+	response := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
+	payload := decodeDynamicModels(t, response.Body.Bytes())
+	for _, model := range payload.Data {
+		if model.ID == collisionID {
+			t.Fatalf("generated ID collided with configured alias: %#v", payload.Data)
+		}
+	}
+	if _, exists := claudeModels(payload)["claude-gpt-pro-5-6-sol-fast"]; !exists {
+		t.Fatalf("non-colliding tier was lost: %#v", payload.Data)
+	}
+	request := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+collisionID+`","messages":[{"role":"user","content":"hi"}]}`))
+	if request.Code != http.StatusNotFound {
+		t.Fatalf("colliding ID routed ambiguously: status=%d body=%s", request.Code, request.Body.String())
+	}
+}
+
+func TestDynamicOneMillionVariantsRequireLiveMillionContext(t *testing.T) {
+	catalogs := dynamicCatalogs()
+	h := newHarness(t, testConfig(), catalogs)
+	baseID := "claude-gpt-pro-5-6-sol-normal"
+	listed := h.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
+	if strings.Contains(listed.Body.String(), baseID+"[1m]") {
+		t.Fatalf("872K model advertised 1M variant: %s", listed.Body.String())
+	}
+	rejected := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+baseID+`[1m]","messages":[{"role":"user","content":"hi"}]}`))
+	if rejected.Code != http.StatusNotFound {
+		t.Fatalf("unadvertised 1M status=%d body=%s", rejected.Code, rejected.Body.String())
+	}
+
+	catalogs[credentials.Pro][0].MaxContextTokens = 1_050_000
+	hMillion := newHarness(t, testConfig(), catalogs)
+	millionList := claudeModels(decodeDynamicModels(t, hMillion.request(http.MethodGet, "/s/pro/anthropic/v1/models", nil).Body.Bytes()))
+	million, exists := millionList[baseID+"[1m]"]
+	if !exists || million.MaxInputTokens != 1_000_000 || !strings.Contains(million.DisplayName, "1M") {
+		t.Fatalf("million variant=%#v present=%v", million, exists)
+	}
+	count := hMillion.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(`{"model":"`+baseID+`[1m]","messages":[{"role":"user","content":"hi"}]}`))
+	if count.Code != http.StatusOK {
+		t.Fatalf("eligible 1M count=%d body=%s", count.Code, count.Body.String())
+	}
+}
+
+func TestLegacyAliasesRemainCallableWhileUnadvertisedMillionIsRejected(t *testing.T) {
+	clients := map[credentials.Subscription]surface.StreamResponses{
+		credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+			return &sliceStream{frames: textFrames("legacy", 2, 1)}, nil
+		},
+	}
+	h := newHarnessWith(t, testConfig(), dynamicCatalogs(), clients)
+	legacy := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"gpt-pro","messages":[{"role":"user","content":"hi"}]}`))
+	if legacy.Code != http.StatusOK {
+		t.Fatalf("legacy status=%d body=%s", legacy.Code, legacy.Body.String())
+	}
+	unadvertised := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"gpt-pro[1m]","messages":[{"role":"user","content":"hi"}]}`))
+	if unadvertised.Code != http.StatusNotFound {
+		t.Fatalf("unadvertised legacy 1M status=%d body=%s", unadvertised.Code, unadvertised.Body.String())
+	}
+}
