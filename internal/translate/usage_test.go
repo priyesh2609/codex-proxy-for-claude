@@ -32,13 +32,13 @@ func TestMapUsageClampsNegativeAndUnderflow(t *testing.T) {
 
 func TestMapUsageScalesEachInputComponentWithIntegerCeiling(t *testing.T) {
 	result := translate.MapUsage(canonical.ProviderUsage{InputTokens: 272000, CacheReadTokens: 1, CacheWriteTokens: 1}, translate.ScaleOptions{
-		RequestedModel: "gpt[1m]", Eligible: true, MaxInputTokens: 272000,
+		OneMillion: true, MaxInputTokens: 272000,
 	})
 	if result.Client.InputTokens != 999993 || result.Client.CacheReadTokens != 4 || result.Client.CacheWriteTokens != 4 {
 		t.Fatalf("incorrect scaled components: %#v", result.Client)
 	}
 	overflow := translate.MapUsage(canonical.ProviderUsage{InputTokens: math.MaxInt64}, translate.ScaleOptions{
-		RequestedModel: "gpt[1m]", Eligible: true, MaxInputTokens: 1,
+		OneMillion: true, MaxInputTokens: 1,
 	})
 	if overflow.Client.InputTokens != math.MaxInt64 {
 		t.Fatalf("overflow was not saturated: %d", overflow.Client.InputTokens)
@@ -49,15 +49,14 @@ func TestMapUsageSkipsIneligibleOrUnknownScaling(t *testing.T) {
 	var diagnostics atomic.Int64
 	notice := translate.NewScaleDiagnostics(func() { diagnostics.Add(1) })
 	for _, options := range []translate.ScaleOptions{
-		{RequestedModel: "gpt", Eligible: true, MaxInputTokens: 272000, Diagnostics: notice},
-		{RequestedModel: "gpt[1m]", Eligible: false, MaxInputTokens: 272000, Diagnostics: notice},
-		{RequestedModel: "gpt[1m]", Eligible: true, MaxInputTokens: 0, Diagnostics: notice},
+		{OneMillion: false, MaxInputTokens: 272000, Diagnostics: notice},
+		{OneMillion: true, MaxInputTokens: 0, Diagnostics: notice},
 	} {
 		result := translate.MapUsage(canonical.ProviderUsage{InputTokens: 5}, options)
 		if result.Client.InputTokens != 5 {
 			t.Fatalf("unexpected scale: %#v", result)
 		}
-		if options.RequestedModel == "gpt[1m]" && options.Eligible && options.MaxInputTokens == 0 {
+		if options.OneMillion && options.MaxInputTokens == 0 {
 			_ = translate.MapUsage(canonical.ProviderUsage{InputTokens: 5}, options)
 		}
 	}
@@ -70,7 +69,7 @@ func TestScaleDiagnosticsAreIsolatedPerRuntime(t *testing.T) {
 	for runtime := 0; runtime < 2; runtime++ {
 		var calls atomic.Int64
 		notice := translate.NewScaleDiagnostics(func() { calls.Add(1) })
-		options := translate.ScaleOptions{RequestedModel: "gpt[1m]", Eligible: true, Diagnostics: notice}
+		options := translate.ScaleOptions{OneMillion: true, Diagnostics: notice}
 		_ = translate.MapUsage(canonical.ProviderUsage{InputTokens: 1}, options)
 		_ = translate.MapUsage(canonical.ProviderUsage{InputTokens: 1}, options)
 		if calls.Load() != 1 {
@@ -193,7 +192,7 @@ func TestProviderTotalCacheScalesSelectedEstimateAndIsConcurrent(t *testing.T) {
 	}
 	context := canonical.PipelineContext{Subscription: "pro", SessionID: "s", KeyID: "key"}
 	cache.Remember(context, 272000)
-	if got := cache.Estimate(context, 1, translate.ScaleOptions{RequestedModel: "gpt[1m]", Eligible: true, MaxInputTokens: 272000}); got != 1_000_000 {
+	if got := cache.Estimate(context, 1, translate.ScaleOptions{OneMillion: true, MaxInputTokens: 272000}); got != 1_000_000 {
 		t.Fatalf("scaled estimate=%d", got)
 	}
 	var group sync.WaitGroup

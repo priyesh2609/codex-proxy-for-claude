@@ -3,15 +3,13 @@ package translate
 import (
 	"math"
 	"math/big"
-	"strings"
 	"sync"
 
 	"codex-proxy-for-claude/internal/canonical"
 )
 
 type ScaleOptions struct {
-	RequestedModel string
-	Eligible       bool
+	OneMillion     bool
 	MaxInputTokens int64
 	Diagnostics    *ScaleDiagnostics
 }
@@ -45,7 +43,7 @@ func MapUsage(raw canonical.ProviderUsage, options ScaleOptions) UsageResult {
 		CacheReadTokens: raw.CacheReadTokens, CacheWriteTokens: raw.CacheWriteTokens,
 		ReasoningTokens: raw.ReasoningTokens,
 	}
-	if strings.HasSuffix(options.RequestedModel, "[1m]") && options.Eligible {
+	if options.OneMillion {
 		if options.MaxInputTokens > 0 {
 			client.InputTokens = scaleMillion(client.InputTokens, options.MaxInputTokens)
 			client.CacheReadTokens = scaleMillion(client.CacheReadTokens, options.MaxInputTokens)

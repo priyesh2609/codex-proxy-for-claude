@@ -135,7 +135,7 @@ func (cache *ProviderTotalCache) Estimate(context canonical.PipelineContext, loc
 		}
 		cache.mu.Unlock()
 	}
-	if strings.HasSuffix(options.RequestedModel, "[1m]") && options.Eligible {
+	if options.OneMillion {
 		if options.MaxInputTokens > 0 {
 			local = scaleMillion(local, options.MaxInputTokens)
 		} else {

@@ -35,10 +35,12 @@ aliases:
 
 # In addition to these legacy aliases, the Anthropic model endpoint derives
 # account-bound gpt-claude-*-normal/fast variants from each live catalog. A
-# [1m] companion uses the exact live maximum between the standard window and
-# 1M, and caps its client-facing profile at 1M when the live maximum is larger.
-# The suffix is a Claude Code client hint; fast requires the live Fast/priority
-# capability.
+# -extended[1m] companion uses the exact live maximum between the standard
+# window and 1M, and caps its client-facing profile at 1M when the live maximum
+# is larger. The suffix is a Claude Code client hint and is stripped on the
+# Messages wire; the extended marker keeps Claude's picker from folding it into
+# the standard row and lets the proxy recover the selected variant. Fast
+# requires the live Fast/priority capability.
 
 denylist: []
 

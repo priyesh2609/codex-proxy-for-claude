@@ -796,8 +796,7 @@ func (translator *EventTranslator) completeResponse(data []byte, incomplete, req
 		return nil, streamError("usage")
 	}
 	mapped := MapUsage(raw, ScaleOptions{
-		RequestedModel: translator.model,
-		Eligible:       translator.context.OneMillionEligible,
+		OneMillion:     translator.context.OneMillionEligible,
 		MaxInputTokens: translator.context.Model.MaxInputTokens,
 		Diagnostics:    translator.options.ScaleDiagnostics,
 	})

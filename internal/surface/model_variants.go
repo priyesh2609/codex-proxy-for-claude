@@ -89,8 +89,9 @@ func (h *Handler) generatedModelVariants(pin *credentials.Subscription, catalogs
 			variants = append(variants, base)
 			if item.model.MaxContextTokens > item.model.MaxInputTokens || item.model.MaxContextTokens >= 1_000_000 {
 				extended := base
-				extended.view.ID += "[1m]"
-				if generatedIDBlocked(extended.view.ID, h.deps.Config.Aliases, denied) {
+				extended.view.ID += "-extended[1m]"
+				wireID := strings.TrimSuffix(extended.view.ID, "[1m]")
+				if generatedIDBlocked(extended.view.ID, h.deps.Config.Aliases, denied) || generatedIDBlocked(wireID, h.deps.Config.Aliases, denied) {
 					continue
 				}
 				if item.model.MaxContextTokens >= 1_000_000 {
@@ -201,7 +202,9 @@ func reservedGeneratedModelID(id string) bool {
 
 // canonicalGeneratedModelID keeps the former claude-gpt-* request IDs callable
 // without advertising them. Discoverable IDs deliberately contain "claude"
-// without its built-in prefix, and former -long IDs map to the [1m] client hint.
+// without its built-in prefix. Former -long and directly suffixed [1m] IDs map
+// to the non-folding extended discovery identity. Claude strips [1m] before a
+// Messages request, so the suffixless -extended wire ID maps there as well.
 func canonicalGeneratedModelID(id string) string {
 	canonical := id
 	for _, account := range []string{"pro", "ent"} {
@@ -211,8 +214,15 @@ func canonicalGeneratedModelID(id string) string {
 			break
 		}
 	}
+	if !reservedGeneratedModelID(canonical) {
+		return canonical
+	}
 	if strings.HasSuffix(canonical, "-long") {
-		canonical = strings.TrimSuffix(canonical, "-long") + "[1m]"
+		canonical = strings.TrimSuffix(canonical, "-long") + "-extended[1m]"
+	} else if strings.HasSuffix(canonical, "[1m]") && !strings.HasSuffix(canonical, "-extended[1m]") {
+		canonical = strings.TrimSuffix(canonical, "[1m]") + "-extended[1m]"
+	} else if strings.HasSuffix(canonical, "-extended") {
+		canonical += "[1m]"
 	}
 	return canonical
 }

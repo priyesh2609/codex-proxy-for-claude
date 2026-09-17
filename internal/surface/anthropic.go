@@ -1041,7 +1041,7 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	if continuityMiss {
 		httpserver.AddRequestDiagnostic(r.Context(), meter.DiagnosticThinkingContinuityMiss)
 	}
-	count := h.deps.ProviderTotals.Estimate(context, local, translate.ScaleOptions{RequestedModel: requestedModel, Eligible: selection.oneMillion, MaxInputTokens: metadata.MaxInputTokens, Diagnostics: h.deps.Scale})
+	count := h.deps.ProviderTotals.Estimate(context, local, translate.ScaleOptions{OneMillion: selection.oneMillion, MaxInputTokens: metadata.MaxInputTokens, Diagnostics: h.deps.Scale})
 	writeJSON(w, http.StatusOK, struct {
 		InputTokens int64 `json:"input_tokens"`
 	}{InputTokens: count})

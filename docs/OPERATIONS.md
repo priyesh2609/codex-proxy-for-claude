@@ -166,14 +166,20 @@ For the current 872K Pro long-context Sol model, select and configure the 15%
 reserve explicitly inside Claude Code:
 
 ```text
-/model gpt-claude-pro-5-6-sol-normal[1m]
+/model gpt-claude-pro-5-6-sol-normal-extended[1m]
 /autocompact 761200
 ```
 
-The `[1m]` suffix selects Claude Code's extended-context profile; the proxy
-still advertises and enforces the live 872K ceiling rather than pretending the
-provider has a full 1M window. Hidden `-long` IDs remain callable only for
-compatibility. Claude also reserves 20K tokens for the compaction summary:
+The `[1m]` suffix selects Claude Code's extended-context profile. Claude strips
+that suffix before the Messages request, so the `-extended` marker both keeps
+this entry separate from the standard picker row and gives the proxy an
+unambiguous wire identity. The proxy enforces the live 872K upstream ceiling;
+the Claude client profile itself remains the documented 1M mode. Hidden
+directly suffixed `[1m]` and `-long` IDs remain callable only for compatibility.
+A persisted old directly suffixed selection cannot be distinguished from a
+standard selection after Claude strips it: refresh model discovery and reselect
+the new `-extended[1m]` entry. Claude also reserves 20K tokens for the
+compaction summary:
 `761200` yields an effective 741,200-token trigger, leaving 15% of 872K. Use
 `/autocompact 251200` after switching back to a standard 272K model; that yields
 an effective 231,200-token trigger. The slash-command value does not change

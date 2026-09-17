@@ -358,21 +358,27 @@ and rejected before forwarding when the live model publishes a nonempty effort
 allowlist that does not contain it.
 
 When a live model reports `MaxContextTokens` greater than its standard
-`MaxInputTokens`, discovery also exposes `[1m]` companions for every supported
-speed tier. `[1m]` is deliberately a Claude Code client hint. Between the base
-window and 1M, metadata and enforcement retain the exact live ceiling; at or
-above 1M, the client-facing profile is capped at 1M and usage is scaled only
-when required. For example, the current Pro Sol catalog produces:
+`MaxInputTokens`, discovery also exposes `-extended[1m]` companions for every
+supported speed tier. `[1m]` is deliberately a Claude Code client hint, while
+the `-extended` marker prevents Claude from folding the entry into the standard
+model's picker row. Between the base window and 1M, metadata and enforcement
+retain the exact live ceiling; at or above 1M, the client-facing profile is
+capped at 1M and usage is scaled only when required. For example, the current
+Pro Sol catalog produces:
 
 ```text
-/model gpt-claude-pro-5-6-sol-normal[1m]
+/model gpt-claude-pro-5-6-sol-normal-extended[1m]
 /autocompact 761200
 ```
 
-That model advertises and enforces the exact live 872K ceiling while the suffix
-makes Claude Code use its extended-context profile without a process-scoped
-context environment variable. Older `-long` and `claude-gpt-...-long` generated
-IDs remain callable for compatibility but are hidden from discovery.
+Claude treats `[1m]` as its extended-context profile and removes the suffix
+before sending the Messages request. The proxy therefore maps the hidden
+suffixless `...-extended` wire ID back to the advertised variant and enforces
+the live 872K upstream ceiling. Older directly suffixed `[1m]`, `-long`, and
+`claude-gpt-...` generated IDs remain callable for compatibility but are hidden
+from discovery. A previously selected directly suffixed ID is ambiguous after
+Claude removes its suffix, so refresh discovery and reselect the new
+`-extended[1m]` entry.
 
 Claude Code subtracts a 20K compaction-summary buffer from the configured
 window. Therefore `/autocompact 761200` produces an effective 741,200-token
@@ -522,7 +528,7 @@ unset CODEX_PROXY_CLIENT_KEY
   `function_call_output` with the original call ID. Tool results do not cross
   subscription boundaries through hidden continuity.
 - The model list reports the real input window for each account/model. A
-  generated `[1m]` extended variant appears when the same live target reports a
+  generated `-extended[1m]` variant appears when the same live target reports a
   larger `MaxContextTokens` value. It advertises that exact value below 1M and
   caps the client-facing profile at 1M when the live maximum reaches or exceeds
   1M. Client-facing 1M usage scaling activates only in the latter case;
@@ -602,7 +608,7 @@ tail -n 20 "$DATA_DIR/diagnostics/errors.jsonl"
 | Anthropic 400 with a request ID | Find that exact ID in `$DATA_DIR/diagnostics/errors.jsonl`; compare `provider.param` with `request_shape.missing_required`. Share the one sanitized line, not the Claude transcript or auth files. |
 | Repeated cache misses | Keep the same Claude session, alias, effort, tools, and model-visible prefix. A hit is not guaranteed by ChatGPT. |
 | Thinking has no signature | `signature.key` was unavailable/invalid. Restore secure key handling; continuity is intentionally disabled rather than guessed. |
-| A stale `-long` or `[1m]` alias appears | Remove Claude's gateway-model cache file and restart Claude Code; `-long` is now compatibility-only and context variants follow the current per-account catalog. |
+| A stale `-long` or directly suffixed `[1m]` alias appears | Remove Claude's gateway-model cache file and restart Claude Code; both are now compatibility-only and advertised context variants use `-extended[1m]`. |
 
 ## Verification and live-cost warning
 
