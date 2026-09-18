@@ -1,14 +1,10 @@
 package translate
 
 import (
-	"container/list"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
-	"time"
 
 	"codex-proxy-for-claude/internal/canonical"
 	"github.com/tiktoken-go/tokenizer"
@@ -70,111 +66,4 @@ func CountLocalTokensWithDiagnostics(request canonical.Request, context canonica
 		count = 1
 	}
 	return int64(count), continuityMiss, nil
-}
-
-type providerTotalRecord struct {
-	key     string
-	total   int64
-	expires time.Time
-}
-
-type ProviderTotalCache struct {
-	mu         sync.Mutex
-	ttl        time.Duration
-	maxEntries int
-	now        func() time.Time
-	entries    map[string]*list.Element
-	lru        *list.List
-}
-
-func NewProviderTotalCache(ttl time.Duration, maxEntries int, now func() time.Time) (*ProviderTotalCache, error) {
-	if ttl <= 0 || maxEntries < 1 {
-		return nil, errors.New("invalid provider-total cache bounds")
-	}
-	if now == nil {
-		now = time.Now
-	}
-	return &ProviderTotalCache{ttl: ttl, maxEntries: maxEntries, now: now, entries: make(map[string]*list.Element), lru: list.New()}, nil
-}
-
-func (cache *ProviderTotalCache) Remember(context canonical.PipelineContext, total int64) {
-	key := providerTotalKey(context)
-	if cache == nil || key == "" || total <= 0 {
-		return
-	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	now := cache.now()
-	cache.evictExpired(now)
-	if existing := cache.entries[key]; existing != nil {
-		record := existing.Value.(*providerTotalRecord)
-		record.total = total
-		record.expires = now.Add(cache.ttl)
-		cache.lru.MoveToFront(existing)
-	} else {
-		element := cache.lru.PushFront(&providerTotalRecord{key: key, total: total, expires: now.Add(cache.ttl)})
-		cache.entries[key] = element
-	}
-	for len(cache.entries) > cache.maxEntries {
-		cache.remove(cache.lru.Back())
-	}
-}
-
-func (cache *ProviderTotalCache) Estimate(context canonical.PipelineContext, local int64, options ScaleOptions) int64 {
-	if local < 1 {
-		local = 1
-	}
-	key := providerTotalKey(context)
-	if cache != nil && key != "" {
-		cache.mu.Lock()
-		now := cache.now()
-		cache.evictExpired(now)
-		if element := cache.entries[key]; element != nil {
-			local = element.Value.(*providerTotalRecord).total
-			cache.lru.MoveToFront(element)
-		}
-		cache.mu.Unlock()
-	}
-	if options.OneMillion {
-		if options.MaxInputTokens > 0 {
-			local = scaleMillion(local, options.MaxInputTokens)
-		} else {
-			notifyScaleSkipped(options)
-		}
-	}
-	if local < 1 {
-		return 1
-	}
-	return local
-}
-
-func providerTotalKey(context canonical.PipelineContext) string {
-	if !validSubscription(context.Subscription) || context.KeyID == "" {
-		return ""
-	}
-	digest := sha256.Sum256([]byte(context.KeyID))
-	key := context.Subscription + ":key:" + hex.EncodeToString(digest[:])
-	if context.SessionID != "" {
-		return key + ":session:" + context.SessionID
-	}
-	return key
-}
-
-func (cache *ProviderTotalCache) evictExpired(now time.Time) {
-	for element := cache.lru.Back(); element != nil; {
-		previous := element.Prev()
-		if !now.Before(element.Value.(*providerTotalRecord).expires) {
-			cache.remove(element)
-		}
-		element = previous
-	}
-}
-
-func (cache *ProviderTotalCache) remove(element *list.Element) {
-	if element == nil {
-		return
-	}
-	record := element.Value.(*providerTotalRecord)
-	delete(cache.entries, record.key)
-	cache.lru.Remove(element)
 }

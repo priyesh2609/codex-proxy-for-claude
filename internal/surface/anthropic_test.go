@@ -129,10 +129,6 @@ func newHarnessWithCatalogLookupAndStatuses(t *testing.T, cfg config.Config, loo
 	if err != nil {
 		t.Fatal(err)
 	}
-	providerTotals, err := translate.NewProviderTotalCache(time.Minute, 100, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	limits, err := meter.LimitsFromConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +154,7 @@ func newHarnessWithCatalogLookupAndStatuses(t *testing.T, cfg config.Config, loo
 		Config: cfg, Catalog: lookup,
 		Router: routerInstance, Clients: wrappedClients, Limiter: limiter, Limits: limits,
 		Recorder: recorder, SigStore: sigStore,
-		SignatureKey: sigKey, ProviderTotals: providerTotals,
+		SignatureKey: sigKey,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -625,30 +621,17 @@ func TestCountTokensDoesNotCreateOrRefreshSessionAffinity(t *testing.T) {
 	}
 }
 
-func TestProviderTotalFallbackIsIsolatedByAuthenticatedKeyForSameSession(t *testing.T) {
-	var upstreamCalls atomic.Int64
+func TestCountTokensUsesExactPayloadAfterProviderUsageForSameSession(t *testing.T) {
 	clients := map[credentials.Subscription]surface.StreamResponses{
 		credentials.Pro: func(_ context.Context, _ codex.ResponsesRequest) (surface.FrameStream, error) {
-			total := int64(123)
-			if upstreamCalls.Add(1) == 2 {
-				total = 222
-			}
-			return &sliceStream{frames: textFrames("ok", total, 1)}, nil
+			return &sliceStream{frames: textFrames("ok", 123, 1)}, nil
 		},
 	}
 	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
-	second, err := clientkeys.New(h.db).Issue(context.Background(), clientkeys.Attributes{
-		User: "operator", Device: "second-laptop", Application: "claude-code",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	const sessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	messageBody := []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`)
-
-	request := func(token, path string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(messageBody))
-		req.Header.Set("x-api-key", token)
+	request := func(path string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set("x-api-key", h.token)
 		req.Header.Set("anthropic-version", "2023-06-01")
 		req.Header.Set("content-type", "application/json")
 		req.Header.Set("x-claude-code-session-id", sessionID)
@@ -659,8 +642,8 @@ func TestProviderTotalFallbackIsIsolatedByAuthenticatedKeyForSameSession(t *test
 		}
 		return response
 	}
-	count := func(token string) int64 {
-		response := request(token, "/anthropic/v1/messages/count_tokens")
+	count := func(body []byte) int64 {
+		response := request("/anthropic/v1/messages/count_tokens", body)
 		var payload struct {
 			InputTokens int64 `json:"input_tokens"`
 		}
@@ -669,20 +652,17 @@ func TestProviderTotalFallbackIsIsolatedByAuthenticatedKeyForSameSession(t *test
 		}
 		return payload.InputTokens
 	}
-
-	request(h.token, "/anthropic/v1/messages")
-	if got := count(h.token); got != 123 {
-		t.Fatalf("first key fallback=%d, want 123", got)
+	short := []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`)
+	long := []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi — this payload is intentionally much longer so its exact token count differs from the short probe"}]}`)
+	shortBefore := count(short)
+	request("/anthropic/v1/messages", short)
+	shortAfter := count(short)
+	longAfter := count(long)
+	if shortAfter != shortBefore {
+		t.Fatalf("provider usage changed exact payload count: before=%d after=%d", shortBefore, shortAfter)
 	}
-	if got := count(second.Plaintext); got == 123 {
-		t.Fatalf("second key observed first key fallback=%d", got)
-	}
-	request(second.Plaintext, "/anthropic/v1/messages")
-	if got := count(h.token); got != 123 {
-		t.Fatalf("second key corrupted first key fallback=%d", got)
-	}
-	if got := count(second.Plaintext); got != 222 {
-		t.Fatalf("second key fallback=%d, want 222", got)
+	if longAfter <= shortAfter {
+		t.Fatalf("payload-specific counts collapsed: short=%d long=%d", shortAfter, longAfter)
 	}
 }
 
@@ -706,10 +686,6 @@ func TestSurfaceStartsWithoutSignatureKeyAndDropsContinuitySafely(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	totals, err := translate.NewProviderTotalCache(time.Minute, 10, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	limits, err := meter.LimitsFromConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -719,7 +695,7 @@ func TestSurfaceStartsWithoutSignatureKeyAndDropsContinuitySafely(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer database.Close()
-	if _, err := surface.New(surface.Dependencies{Config: cfg, Catalog: func(subscription credentials.Subscription) []codex.Model { return testCatalogs()[subscription] }, Router: routes, Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits, Recorder: meter.NewRecorder(database, meter.RecorderOptions{}), SigStore: sigStore, ProviderTotals: totals}); err != nil {
+	if _, err := surface.New(surface.Dependencies{Config: cfg, Catalog: func(subscription credentials.Subscription) []codex.Model { return testCatalogs()[subscription] }, Router: routes, Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits, Recorder: meter.NewRecorder(database, meter.RecorderOptions{}), SigStore: sigStore}); err != nil {
 		t.Fatalf("missing optional signature key failed startup: %v", err)
 	}
 }

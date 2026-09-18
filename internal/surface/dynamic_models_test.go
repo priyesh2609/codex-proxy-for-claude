@@ -998,6 +998,19 @@ func TestDynamicExtendedStreamScalesMessageStartEstimateLikeCountTokens(t *testi
 	if start.Message.Usage.InputTokens != count.InputTokens || start.Message.Usage.InputTokens <= 0 {
 		t.Fatalf("message_start input_tokens=%d, count_tokens=%d", start.Message.Usage.InputTokens, count.InputTokens)
 	}
+	countAfterStreamResponse := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages/count_tokens", []byte(prompt))
+	if countAfterStreamResponse.Code != http.StatusOK {
+		t.Fatalf("count after stream=%d body=%s", countAfterStreamResponse.Code, countAfterStreamResponse.Body.String())
+	}
+	var countAfterStream struct {
+		InputTokens int64 `json:"input_tokens"`
+	}
+	if err := json.Unmarshal(countAfterStreamResponse.Body.Bytes(), &countAfterStream); err != nil {
+		t.Fatal(err)
+	}
+	if countAfterStream.InputTokens != count.InputTokens {
+		t.Fatalf("provider usage changed extended payload count: before=%d after=%d", count.InputTokens, countAfterStream.InputTokens)
+	}
 }
 
 func TestLegacyAliasesRemainCallableWhileUnadvertisedMillionIsRejected(t *testing.T) {

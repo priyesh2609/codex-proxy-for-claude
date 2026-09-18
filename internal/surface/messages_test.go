@@ -418,7 +418,7 @@ FROM request_log l JOIN usage_records u ON u.request_id=l.request_id`).Scan(
 	var count struct {
 		InputTokens int64 `json:"input_tokens"`
 	}
-	if countResponse.Code != http.StatusOK || json.Unmarshal(countResponse.Body.Bytes(), &count) != nil || count.InputTokens != 777 {
+	if countResponse.Code != http.StatusOK || json.Unmarshal(countResponse.Body.Bytes(), &count) != nil || count.InputTokens != 27 {
 		t.Fatalf("post-overflow count status=%d body=%s count=%d", countResponse.Code, countResponse.Body.String(), count.InputTokens)
 	}
 	if h.affinity.Len() != affinitySize {

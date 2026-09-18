@@ -49,17 +49,16 @@ type LocalLimiter interface {
 }
 
 type Dependencies struct {
-	Config         config.Config
-	Catalog        CatalogLookup
-	Router         *router.Router
-	Clients        map[credentials.Subscription]StreamResponses
-	Limiter        LocalLimiter
-	Limits         meter.Limits
-	Recorder       *meter.Recorder
-	SigStore       *translate.SigStore
-	SignatureKey   []byte
-	ProviderTotals *translate.ProviderTotalCache
-	Scale          *translate.ScaleDiagnostics
+	Config       config.Config
+	Catalog      CatalogLookup
+	Router       *router.Router
+	Clients      map[credentials.Subscription]StreamResponses
+	Limiter      LocalLimiter
+	Limits       meter.Limits
+	Recorder     *meter.Recorder
+	SigStore     *translate.SigStore
+	SignatureKey []byte
+	Scale        *translate.ScaleDiagnostics
 }
 
 type Handler struct {
@@ -67,7 +66,7 @@ type Handler struct {
 }
 
 func New(dependencies Dependencies) (*Handler, error) {
-	if dependencies.Catalog == nil || dependencies.Router == nil || dependencies.Limiter == nil || dependencies.Recorder == nil || dependencies.SigStore == nil || dependencies.ProviderTotals == nil {
+	if dependencies.Catalog == nil || dependencies.Router == nil || dependencies.Limiter == nil || dependencies.Recorder == nil || dependencies.SigStore == nil {
 		return nil, errors.New("anthropic surface dependencies unavailable")
 	}
 	return &Handler{deps: dependencies}, nil
@@ -398,7 +397,6 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request, key *clientke
 		state.status, state.origin, state.errorType = http.StatusOK, meter.OriginProvider, ""
 		state.cacheRead, state.cacheWrite = result.raw.CacheReadTokens, result.raw.CacheWriteTokens
 		if result.usagePresent {
-			h.deps.ProviderTotals.Remember(pipeline, result.raw.InputTokens)
 			if h.recordProviderUsage(r.Context(), requestID(r), key, resolution.Subscription, requestedModel, resolution.Model, result.raw, result.ttft, http.StatusOK) {
 				state.usageRecorded = true
 			}
@@ -1096,7 +1094,9 @@ func (h *Handler) countTokens(w http.ResponseWriter, r *http.Request, key *clien
 	if continuityMiss {
 		httpserver.AddRequestDiagnostic(r.Context(), meter.DiagnosticThinkingContinuityMiss)
 	}
-	count := h.deps.ProviderTotals.Estimate(context, local, translate.ScaleOptions{OneMillion: selection.oneMillion, MaxInputTokens: metadata.MaxInputTokens, Diagnostics: h.deps.Scale})
+	count := translate.MapUsage(canonical.ProviderUsage{InputTokens: local}, translate.ScaleOptions{
+		OneMillion: selection.oneMillion, MaxInputTokens: metadata.MaxInputTokens, Diagnostics: h.deps.Scale,
+	}).Client.InputTokens
 	writeJSON(w, http.StatusOK, struct {
 		InputTokens int64 `json:"input_tokens"`
 	}{InputTokens: count})

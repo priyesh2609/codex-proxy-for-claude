@@ -263,12 +263,6 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 		<-lifecycleDone
 		return err
 	}
-	providerTotals, err := translate.NewProviderTotalCache(affinityTTL, router.DefaultAffinityCapacity, nil)
-	if err != nil {
-		stopRuntime()
-		<-lifecycleDone
-		return err
-	}
 	signature := translate.LoadSignatureKey(dataDir, os.Getenv("SIGNATURE_KEY"))
 	if signature.Warning != "" {
 		warn("signature_key_missing")
@@ -293,7 +287,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) error {
 	anthropicSurface, err := surface.New(surface.Dependencies{
 		Config: cfg, Catalog: catalog.Models, Router: routes, Clients: streamers,
 		Limiter: limiter, Limits: limits, Recorder: recorder,
-		SigStore: sigStore, SignatureKey: signature.Key, ProviderTotals: providerTotals,
+		SigStore: sigStore, SignatureKey: signature.Key,
 		Scale: translate.NewScaleDiagnostics(func() { warn("one_million_usage_scaling_skipped") }),
 	})
 	if err != nil {

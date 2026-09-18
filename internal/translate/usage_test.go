@@ -2,10 +2,8 @@ package translate_test
 
 import (
 	"math"
-	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/translate"
@@ -139,76 +137,4 @@ func TestCountLocalTokensWithDiagnosticsReportsContinuityMiss(t *testing.T) {
 	if count < 1 || !continuityMiss {
 		t.Fatalf("count=%d continuityMiss=%t", count, continuityMiss)
 	}
-}
-
-func TestProviderTotalCacheExactSessionSubscriptionFallbackAndExpiry(t *testing.T) {
-	now := time.Unix(1, 0)
-	cache, err := translate.NewProviderTotalCache(time.Minute, 2, func() time.Time { return now })
-	if err != nil {
-		t.Fatal(err)
-	}
-	proSession := canonical.PipelineContext{Subscription: "pro", SessionID: "s", KeyID: "k"}
-	enterpriseSession := canonical.PipelineContext{Subscription: "enterprise", SessionID: "s", KeyID: "k"}
-	cache.Remember(proSession, 123)
-	if got := cache.Estimate(proSession, 9, translate.ScaleOptions{}); got != 123 {
-		t.Fatalf("same-session total=%d", got)
-	}
-	if got := cache.Estimate(enterpriseSession, 9, translate.ScaleOptions{}); got != 9 {
-		t.Fatalf("cross-account total leaked: %d", got)
-	}
-	otherKeySameSession := canonical.PipelineContext{Subscription: "pro", SessionID: "s", KeyID: "other-key"}
-	if got := cache.Estimate(otherKeySameSession, 10, translate.ScaleOptions{}); got != 10 {
-		t.Fatalf("cross-key total leaked: %d", got)
-	}
-	cache.Remember(otherKeySameSession, 222)
-	if got := cache.Estimate(proSession, 11, translate.ScaleOptions{}); got != 123 {
-		t.Fatalf("cross-key total corrupted original key: %d", got)
-	}
-	if got := cache.Estimate(otherKeySameSession, 12, translate.ScaleOptions{}); got != 222 {
-		t.Fatalf("other-key total=%d", got)
-	}
-	if got := cache.Estimate(canonical.PipelineContext{Subscription: "pro", SessionID: "other", KeyID: "k"}, 8, translate.ScaleOptions{}); got != 8 {
-		t.Fatalf("cross-session total leaked: %d", got)
-	}
-	proFallback := canonical.PipelineContext{Subscription: "pro", KeyID: "key-a"}
-	cache.Remember(proFallback, 77)
-	if got := cache.Estimate(proFallback, 4, translate.ScaleOptions{}); got != 77 {
-		t.Fatalf("key fallback total=%d", got)
-	}
-	cache.Remember(canonical.PipelineContext{Subscription: "pro", SessionID: "third", KeyID: "key-a"}, 88)
-	if got := cache.Estimate(proSession, 7, translate.ScaleOptions{}); got != 7 {
-		t.Fatalf("LRU bound was not enforced: %d", got)
-	}
-	now = now.Add(time.Minute)
-	if got := cache.Estimate(proFallback, 6, translate.ScaleOptions{}); got != 6 {
-		t.Fatalf("expired total survived: %d", got)
-	}
-}
-
-func TestProviderTotalCacheScalesSelectedEstimateAndIsConcurrent(t *testing.T) {
-	cache, err := translate.NewProviderTotalCache(time.Minute, 1024, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	context := canonical.PipelineContext{Subscription: "pro", SessionID: "s", KeyID: "key"}
-	cache.Remember(context, 272000)
-	if got := cache.Estimate(context, 1, translate.ScaleOptions{OneMillion: true, MaxInputTokens: 272000}); got != 1_000_000 {
-		t.Fatalf("scaled estimate=%d", got)
-	}
-	var group sync.WaitGroup
-	for worker := 0; worker < 32; worker++ {
-		group.Add(1)
-		go func(worker int) {
-			defer group.Done()
-			ctx := canonical.PipelineContext{Subscription: "pro", SessionID: string(rune('a' + worker)), KeyID: "key"}
-			for iteration := 0; iteration < 100; iteration++ {
-				cache.Remember(ctx, int64(iteration+1))
-				if cache.Estimate(ctx, 1, translate.ScaleOptions{}) <= 0 {
-					t.Error("zero concurrent estimate")
-					return
-				}
-			}
-		}(worker)
-	}
-	group.Wait()
 }
