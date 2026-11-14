@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -34,10 +35,25 @@ type Model struct {
 	SupportsExperimentalContext bool
 }
 
+// CatalogPublication is one consistent, caller-owned view of both
+// subscriptions' catalogues together with its monotonically increasing
+// publication version.
+type CatalogPublication struct {
+	Version uint64
+	Models  map[credentials.Subscription][]Model
+}
+
 type Catalog struct {
 	database *store.Store
 	mu       sync.RWMutex
 	models   map[credentials.Subscription][]Model
+	version  uint64
+
+	// publishMu orders publications: each committed Replace swaps the models
+	// and notifies subscribers before the next Replace can publish.
+	publishMu   sync.Mutex
+	subscribers map[uint64]func(CatalogPublication)
+	nextID      uint64
 }
 
 func NewCatalog(ctx context.Context, database *store.Store) (*Catalog, error) {
@@ -124,9 +140,13 @@ INSERT INTO subscription_model_catalog(
 	if err := tx.Commit(); err != nil {
 		return errors.New("commit model catalog")
 	}
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
 	c.mu.Lock()
 	c.models[subscription] = cloneModels(copyModels)
+	c.version++
 	c.mu.Unlock()
+	c.notifyLocked()
 	return nil
 }
 
@@ -302,4 +322,58 @@ func (r *boundedReader) Read(p []byte) (int, error) {
 	n, err := r.reader.Read(p)
 	r.remaining -= n
 	return n, err
+}
+
+// Publication returns one consistent caller-owned view of both
+// subscriptions' catalogues and the version that produced it. Consumers such
+// as the model registry validate and rebuild from the pair as a whole.
+func (c *Catalog) Publication() CatalogPublication {
+	if c == nil {
+		return CatalogPublication{Models: map[credentials.Subscription][]Model{}}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	models := make(map[credentials.Subscription][]Model, 2)
+	for _, subscription := range []credentials.Subscription{credentials.Pro, credentials.Enterprise} {
+		if current := c.models[subscription]; current != nil {
+			models[subscription] = cloneModels(current)
+		}
+	}
+	return CatalogPublication{Version: c.version, Models: models}
+}
+
+// Subscribe registers fn to receive every later publication, in version
+// order, after its Replace commits. fn must not call Replace. The returned
+// function unsubscribes.
+func (c *Catalog) Subscribe(fn func(CatalogPublication)) func() {
+	if c == nil || fn == nil {
+		return func() {}
+	}
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	if c.subscribers == nil {
+		c.subscribers = make(map[uint64]func(CatalogPublication))
+	}
+	c.nextID++
+	id := c.nextID
+	c.subscribers[id] = fn
+	return func() {
+		c.publishMu.Lock()
+		defer c.publishMu.Unlock()
+		delete(c.subscribers, id)
+	}
+}
+
+func (c *Catalog) notifyLocked() {
+	if len(c.subscribers) == 0 {
+		return
+	}
+	ids := make([]uint64, 0, len(c.subscribers))
+	for id := range c.subscribers {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		c.subscribers[id](c.Publication())
+	}
 }

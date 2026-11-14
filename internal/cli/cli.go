@@ -21,9 +21,11 @@ import (
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/oauth"
+	"codex-proxy-for-claude/internal/phase0"
 	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/store"
 	"codex-proxy-for-claude/internal/surface"
+	"codex-proxy-for-claude/internal/transition"
 	"codex-proxy-for-claude/internal/translate"
 )
 
@@ -43,10 +45,11 @@ var futureCommands = map[string]bool{
 }
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return RunWithOptions(ctx, args, stdout, stderr, Options{})
+	return dispatch(ctx, args, stdout, stderr, Options{}, true)
 }
 
 type Options struct {
+	ProbeCapability *phase0.ProbeCapability
 	DataDir         string
 	ConfigPath      string
 	HTTPClient      *http.Client
@@ -64,15 +67,73 @@ type Options struct {
 }
 
 func RunWithOptions(ctx context.Context, args []string, stdout, stderr io.Writer, options Options) int {
+	return dispatch(ctx, args, stdout, stderr, options, false)
+}
+
+func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer, options Options, enforce bool) int {
 	if len(args) == 0 {
 		fmt.Fprintf(stderr, "usage: %s <serve|version|auth|keys|subscriptions|usage>\n", binaryName)
 		return 2
+	}
+	if enforce && args[0] != "version" {
+		policy, err := transition.EmbeddedPolicy()
+		if err != nil {
+			fmt.Fprintln(stderr, "legacy_compatibility_artifact_invalid")
+			return 1
+		}
+		if policy.State() == transition.LegacyStatePending {
+			f, flagErr := parseServeFlags(args[1:])
+			if args[0] != "serve" || flagErr != nil || !f.probe {
+				fmt.Fprintln(stderr, "legacy_compatibility_pending")
+				return 1
+			}
+		}
 	}
 	switch args[0] {
 	case "version":
 		fmt.Fprintf(stdout, "%s dev\n", binaryName)
 		return 0
 	case "serve":
+		f, err := parseServeFlags(args[1:])
+		if err != nil {
+			fmt.Fprintln(stderr, "probe_flags_rejected")
+			return 1
+		}
+		if f.probe {
+			if options.ProbeCapability == nil {
+				fmt.Fprintln(stderr, "phase0_probe_rejected")
+				return 1
+			}
+			configPath := options.ConfigPath
+			if configPath == "" {
+				configPath = envOrDefault("CONFIG_PATH", "./config.yaml")
+			}
+			cfg, e := config.Load(configPath)
+			if e != nil {
+				fmt.Fprintln(stderr, "phase0_probe_rejected")
+				return 1
+			}
+			listen := ""
+			if options.Listener != nil {
+				listen = options.Listener.Addr().String()
+			} else {
+				listen, e = loopbackAddress(os.LookupEnv)
+			}
+			if e != nil {
+				fmt.Fprintln(stderr, "phase0_probe_rejected")
+				return 1
+			}
+			dataDir := options.DataDir
+			if dataDir == "" {
+				dataDir = os.Getenv("DATA_DIR")
+			}
+			err = phase0.ServeProbe(ctx, phase0.ProbeServeOptions{Capability: options.ProbeCapability, Listen: listen, DataDir: dataDir, StartupIDFile: f.startupIDFile, ControllerID: os.Getenv("CODEX_PROXY_PHASE0_CONTROLLER"), Mode: os.Getenv("CODEX_PROXY_PHASE0_MODE"), Origin: cfg.Anthropic.BaseURL, NoRefresh: f.noRefresh, Config: cfg})
+			if err != nil {
+				fmt.Fprintln(stderr, "phase0_probe_rejected")
+				return 1
+			}
+			return 0
+		}
 		if err := serve(ctx, options, stderr); err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
 			return 1

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,6 +79,11 @@ func newHarnessWithCatalogLookup(t *testing.T, cfg config.Config, lookup surface
 }
 
 func newHarnessWithCatalogLookupAndStatuses(t *testing.T, cfg config.Config, lookup surface.CatalogLookup, clients map[credentials.Subscription]surface.StreamResponses, injected surface.LocalLimiter, configuredStatuses map[credentials.Subscription]string) harness {
+	t.Helper()
+	return newHarnessWithDependencies(t, cfg, lookup, clients, injected, configuredStatuses, nil)
+}
+
+func newHarnessWithDependencies(t *testing.T, cfg config.Config, lookup surface.CatalogLookup, clients map[credentials.Subscription]surface.StreamResponses, injected surface.LocalLimiter, configuredStatuses map[credentials.Subscription]string, mutate func(*surface.Dependencies)) harness {
 	t.Helper()
 	database, err := store.Open(t.TempDir())
 	if err != nil {
@@ -150,12 +156,16 @@ func newHarnessWithCatalogLookupAndStatuses(t *testing.T, cfg config.Config, loo
 			return clients[subscription](ctx, request)
 		}
 	}
-	anthropic, err := surface.New(surface.Dependencies{
+	dependencies := surface.Dependencies{
 		Config: cfg, Catalog: lookup,
 		Router: routerInstance, Clients: wrappedClients, Limiter: limiter, Limits: limits,
 		Recorder: recorder, SigStore: sigStore,
 		SignatureKey: sigKey,
-	})
+	}
+	if mutate != nil {
+		mutate(&dependencies)
+	}
+	anthropic, err := surface.New(dependencies)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +247,7 @@ func testCatalogs() map[credentials.Subscription][]codex.Model {
 func (h harness) request(method, path string, body []byte) *httptest.ResponseRecorder {
 	h.t.Helper()
 	request := httptest.NewRequest(method, path, bytes.NewReader(body))
-	request.Header.Set("x-api-key", h.token)
+	setTestAuth(request, path, h.token)
 	request.Header.Set("anthropic-version", "2023-06-01")
 	if body != nil {
 		request.Header.Set("content-type", "application/json")
@@ -245,6 +255,17 @@ func (h harness) request(method, path string, body []byte) *httptest.ResponseRec
 	response := httptest.NewRecorder()
 	h.handler.ServeHTTP(response, request)
 	return response
+}
+
+// setTestAuth presents the client key the way each route family accepts it:
+// the unpinned /anthropic route takes only the local proxy key header, while
+// pinned /s/{subscription} routes keep x-api-key.
+func setTestAuth(request *http.Request, path, token string) {
+	if strings.HasPrefix(path, "/anthropic/") {
+		request.Header.Set(httpserver.LocalKeyHeader, token)
+		return
+	}
+	request.Header.Set("x-api-key", token)
 }
 
 func TestModelsAreAliasOnlyPinnedAndUseFrozenOutputFallback(t *testing.T) {
@@ -381,6 +402,12 @@ func TestEachRequestUsesOneCatalogSnapshotPerSubscription(t *testing.T) {
 				return append([]codex.Model(nil), catalogs[subscription]...)
 			}
 			h := newHarnessWithCatalogLookup(t, testConfig(), lookup, test.clients, nil)
+			// Construction reads each catalogue once to build the startup
+			// registry snapshot; count only the request's lookups.
+			if calls[credentials.Pro] != 1 || calls[credentials.Enterprise] != 1 {
+				t.Fatalf("startup catalog calls=%#v, want one per subscription", calls)
+			}
+			clear(calls)
 			response := h.request(test.method, test.path, test.body)
 			if response.Code != http.StatusOK {
 				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
@@ -602,7 +629,7 @@ func TestCountTokensDoesNotCreateOrRefreshSessionAffinity(t *testing.T) {
 	h := newHarness(t, testConfig(), testCatalogs())
 	h.affinity.Set("existing", "enterprise:gpt-5.5")
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages/count_tokens", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
-	request.Header.Set("x-api-key", h.token)
+	request.Header.Set(httpserver.LocalKeyHeader, h.token)
 	request.Header.Set("content-type", "application/json")
 	request.Header.Set("x-claude-code-session-id", "00000000-0000-4000-8000-000000000020")
 	response := httptest.NewRecorder()
@@ -631,7 +658,7 @@ func TestCountTokensUsesExactPayloadAfterProviderUsageForSameSession(t *testing.
 	const sessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	request := func(path string, body []byte) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
-		req.Header.Set("x-api-key", h.token)
+		setTestAuth(req, path, h.token)
 		req.Header.Set("anthropic-version", "2023-06-01")
 		req.Header.Set("content-type", "application/json")
 		req.Header.Set("x-claude-code-session-id", sessionID)
@@ -697,5 +724,87 @@ func TestSurfaceStartsWithoutSignatureKeyAndDropsContinuitySafely(t *testing.T) 
 	defer database.Close()
 	if _, err := surface.New(surface.Dependencies{Config: cfg, Catalog: func(subscription credentials.Subscription) []codex.Model { return testCatalogs()[subscription] }, Router: routes, Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits, Recorder: meter.NewRecorder(database, meter.RecorderOptions{}), SigStore: sigStore}); err != nil {
 		t.Fatalf("missing optional signature key failed startup: %v", err)
+	}
+}
+
+// The registry enforces the configured anthropic.local_catalogue_max_* limits,
+// the L term the config validator charges against the retained-buffer
+// envelope. It used to ignore them and always apply 4096 IDs / 5 MiB, so a
+// configured 1 KiB bound still served several KiB of records.
+func TestNewAppliesConfiguredLocalCatalogueLimits(t *testing.T) {
+	catalogs := testCatalogs()
+	start := func(mutate func(*config.Config)) error {
+		cfg := testConfig()
+		mutate(&cfg)
+		_, err := surface.New(surface.Dependencies{
+			Config:  cfg,
+			Catalog: func(subscription credentials.Subscription) []codex.Model { return catalogs[subscription] },
+			Router:  &router.Router{}, Limiter: meter.NewLimiter(meter.LimiterOptions{}), Recorder: &meter.Recorder{}, SigStore: &translate.SigStore{},
+		})
+		return err
+	}
+	if err := start(func(*config.Config) {}); err != nil {
+		t.Fatalf("default limits: %v", err)
+	}
+	if err := start(func(cfg *config.Config) { cfg.Anthropic.LocalCatalogueMaxBytes = 64 }); err == nil || !strings.Contains(err.Error(), "byte limit") {
+		t.Fatalf("configured 64-byte catalogue limit: err=%v, want the registry byte-limit rejection", err)
+	}
+	if err := start(func(cfg *config.Config) { cfg.Anthropic.LocalCatalogueMaxAliases = 1 }); err == nil || !strings.Contains(err.Error(), "alias limit") {
+		t.Fatalf("configured 1-alias limit: err=%v, want the registry alias-limit rejection", err)
+	}
+}
+
+// countingResponse discards a response body and counts its bytes.
+type countingResponse struct {
+	header  http.Header
+	written int64
+}
+
+func (c *countingResponse) Header() http.Header { return c.header }
+func (c *countingResponse) WriteHeader(int)     {}
+func (c *countingResponse) Write(p []byte) (int, error) {
+	c.written += int64(len(p))
+	return len(p), nil
+}
+
+// A model listing streams the registry's shared pre-encoded records, so one
+// GET allocates far less than the listing itself. It used to copy the whole
+// listing into a per-request buffer; GETs take no protected slot, so that
+// copy multiplied with concurrent listings (plan Task 9: never clone the
+// catalogue per request).
+func TestListModelsStreamsWithoutPerRequestCopy(t *testing.T) {
+	description := strings.Repeat("word ", 480)
+	catalogs := map[credentials.Subscription][]codex.Model{}
+	for _, subscription := range []credentials.Subscription{credentials.Pro, credentials.Enterprise} {
+		for i := range 200 {
+			catalogs[subscription] = append(catalogs[subscription], codex.Model{
+				ID: fmt.Sprintf("gpt-list-%03d", i), Description: description, Visibility: "list",
+				MaxInputTokens: 272000, MaxOutputTokens: 128000, MaxContextTokens: 272000,
+			})
+		}
+	}
+	h := newHarness(t, testConfig(), catalogs)
+	get := func(w http.ResponseWriter) {
+		request := httptest.NewRequest(http.MethodGet, "/anthropic/v1/models", nil)
+		setTestAuth(request, "/anthropic/v1/models", h.token)
+		request.Header.Set("anthropic-version", "2023-06-01")
+		h.handler.ServeHTTP(w, request)
+	}
+	reference := httptest.NewRecorder()
+	get(reference) // also builds the snapshot once
+	if reference.Code != http.StatusOK || !json.Valid(reference.Body.Bytes()) || reference.Body.Len() < 512<<10 {
+		t.Fatalf("listing status=%d size=%d valid=%v", reference.Code, reference.Body.Len(), json.Valid(reference.Body.Bytes()))
+	}
+	sink := &countingResponse{header: http.Header{}}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	get(sink)
+	runtime.ReadMemStats(&after)
+	if sink.written != int64(reference.Body.Len()) {
+		t.Fatalf("streamed %d bytes, want the %d-byte listing", sink.written, reference.Body.Len())
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(reference.Body.Len())/4 {
+		t.Fatalf("one listing allocated %d bytes for a %d-byte response: a per-request copy exists", allocated, reference.Body.Len())
 	}
 }

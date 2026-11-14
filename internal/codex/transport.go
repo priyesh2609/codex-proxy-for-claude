@@ -42,6 +42,13 @@ const (
 	MaxFrameBytes = 16 << 20
 	MaxBodyBytes  = 32 << 20
 
+	// MaxResponseMetadataBytes is both the per-block response header limit
+	// handed to net/http (HTTP/1.1 and HTTP/2) and the external aggregate
+	// response-metadata budget (spec §7).
+	MaxResponseMetadataBytes = 1 << 20
+
+	errorCodeMetadata = "response_metadata_too_large"
+
 	ErrorAuth              = "auth"
 	ErrorRateLimit         = "rate_limit"
 	ErrorUpstream4xx       = "upstream_4xx"
@@ -116,7 +123,7 @@ type ClientOptions struct {
 
 type Client struct {
 	subscription credentials.Subscription
-	refresher    *oauth.Refresher
+	refresher    oauth.Executor
 	httpClient   *http.Client
 	catalog      *Catalog
 	health       *health.Registry
@@ -124,7 +131,7 @@ type Client struct {
 	now          func() time.Time
 }
 
-func NewClient(subscription credentials.Subscription, refresher *oauth.Refresher, options ClientOptions) (*Client, error) {
+func NewClient(subscription credentials.Subscription, refresher oauth.Executor, options ClientOptions) (*Client, error) {
 	if !validSubscription(subscription) {
 		return nil, errors.New("unsupported client subscription")
 	}
@@ -185,14 +192,15 @@ func isolatedHTTPClient(source *http.Client) (*http.Client, error) {
 func defaultUpstreamTransport() *http.Transport {
 	dialer := &net.Dialer{Timeout: upstreamDialTimeout, KeepAlive: upstreamKeepAlive}
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       upstreamIdleConnTimeout,
-		TLSHandshakeTimeout:   upstreamTLSHandshakeTimeout,
-		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
-		ExpectContinueTimeout: upstreamExpectContinueTimeout,
+		Proxy:                  http.ProxyFromEnvironment,
+		DialContext:            dialer.DialContext,
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           100,
+		IdleConnTimeout:        upstreamIdleConnTimeout,
+		TLSHandshakeTimeout:    upstreamTLSHandshakeTimeout,
+		ResponseHeaderTimeout:  upstreamResponseHeaderTimeout,
+		ExpectContinueTimeout:  upstreamExpectContinueTimeout,
+		MaxResponseHeaderBytes: MaxResponseMetadataBytes,
 	}
 }
 
@@ -205,6 +213,9 @@ func applyUpstreamTransportBounds(transport *http.Transport) {
 	transport.ResponseHeaderTimeout = boundedUpstreamDuration(transport.ResponseHeaderTimeout, upstreamResponseHeaderTimeout)
 	transport.ExpectContinueTimeout = boundedUpstreamDuration(transport.ExpectContinueTimeout, upstreamExpectContinueTimeout)
 	transport.IdleConnTimeout = boundedUpstreamDuration(transport.IdleConnTimeout, upstreamIdleConnTimeout)
+	if transport.MaxResponseHeaderBytes <= 0 || transport.MaxResponseHeaderBytes > MaxResponseMetadataBytes {
+		transport.MaxResponseHeaderBytes = MaxResponseMetadataBytes
+	}
 }
 
 func boundedUpstreamDuration(value, maximum time.Duration) time.Duration {
@@ -229,11 +240,23 @@ func (transport cookieStrippingTransport) CloseIdleConnections() {
 	}
 }
 
+// streamBodyCopied is a test-only observer of StreamResponses' internal body
+// copy; it is nil in production.
+var streamBodyCopied func([]byte)
+
 func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// The transport owns this one copy of the request body and zeroes it on
+	// every return path, including errors and panics, so no request-sized
+	// copy of the conversation outlives the call.
 	body := append([]byte(nil), request.Body...)
+	lent := &lentBody{data: body}
+	defer lent.revokeAndZero()
+	if streamBodyCopied != nil {
+		streamBodyCopied(body)
+	}
 	if len(body) == 0 || !json.Valid(body) {
 		return nil, errors.New("responses request body must be valid JSON")
 	}
@@ -242,9 +265,9 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 		sessionID = c.sessionID()
 	}
 	response, err := c.refresher.Do(ctx, c.subscription, func(attemptCtx context.Context, credential *credentials.Credential) (*http.Response, error) {
-		return c.do(attemptCtx, http.MethodPost, ResponsesURL, sessionID, body, credential, true, request.OnAttempt)
+		return c.do(attemptCtx, http.MethodPost, ResponsesURL, sessionID, lent, credential, true, request.OnAttempt)
 	})
-	zero(body)
+	lent.revokeAndZero()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -257,11 +280,19 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 	if response == nil {
 		return nil, &ProviderError{Kind: ErrorTransport}
 	}
+	budget := &metadataBudget{limit: MaxResponseMetadataBytes}
+	if !budget.addInitial(response) {
+		_ = response.Body.Close()
+		return nil, metadataOverflowError()
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if response.StatusCode == http.StatusUnauthorized {
 			c.markRuntimeNeedsReauth()
 		}
 		details := readProviderErrorDetails(response.Body)
+		if !budget.addFields(response.Trailer) {
+			return nil, metadataOverflowError()
+		}
 		errorValue := classifyResponseError(response.StatusCode, response.Header, c.now())
 		var provider *ProviderError
 		if errors.As(errorValue, &provider) {
@@ -274,7 +305,13 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 		}
 		return nil, errorValue
 	}
-	return newStream(ctx, response.Body)
+	stream, err := newStream(ctx, response.Body)
+	if err != nil {
+		return nil, err
+	}
+	stream.budget = budget
+	stream.trailer = func() http.Header { return response.Trailer }
+	return stream, nil
 }
 
 func (c *Client) RefreshCatalog(ctx context.Context) ([]Model, error) {
@@ -294,6 +331,11 @@ func (c *Client) RefreshCatalog(ctx context.Context) ([]Model, error) {
 	if response == nil {
 		return nil, &ProviderError{Kind: ErrorTransport}
 	}
+	budget := &metadataBudget{limit: MaxResponseMetadataBytes}
+	if !budget.addInitial(response) {
+		_ = response.Body.Close()
+		return nil, metadataOverflowError()
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if response.StatusCode == http.StatusUnauthorized {
 			c.markRuntimeNeedsReauth()
@@ -303,6 +345,9 @@ func (c *Client) RefreshCatalog(ctx context.Context) ([]Model, error) {
 	}
 	defer response.Body.Close()
 	models, err := ParseCatalog(response.Body)
+	if !budget.addFields(response.Trailer) {
+		return nil, metadataOverflowError()
+	}
 	if err != nil {
 		return nil, &ProviderError{Kind: ErrorMalformedStream}
 	}
@@ -343,14 +388,14 @@ func durableAuthFailure(err error) bool {
 	return errors.Is(err, oauth.ErrPermanentRefresh) && !errors.Is(err, oauth.ErrAuthStatePersistence)
 }
 
-func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, body []byte, credential *credentials.Credential, contentType bool, onAttempt func()) (*http.Response, error) {
-	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
-	}
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, body *lentBody, credential *credentials.Credential, contentType bool, onAttempt func()) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
 	if err != nil {
 		return nil, errors.New("build upstream request")
+	}
+	if body != nil {
+		request.Body, request.ContentLength = body.reader(), int64(len(body.data))
+		request.GetBody = func() (io.ReadCloser, error) { return body.reader(), nil }
 	}
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("Authorization", "Bearer "+string(credential.AccessToken))
@@ -693,6 +738,12 @@ type Stream struct {
 	event      string
 	data       []string
 	seenItems  map[string]struct{}
+	// budget and trailer charge the upstream trailer block, once, when the
+	// body reports EOF (the point net/http has parsed it) and before the
+	// final frame is dispatched.
+	budget         *metadataBudget
+	trailer        func() http.Header
+	trailerCharged bool
 }
 
 func newStream(ctx context.Context, body io.ReadCloser) (*Stream, error) {
@@ -818,6 +869,9 @@ func (s *Stream) readLine() ([]byte, bool, error) {
 			continue
 		}
 		if errors.Is(err, io.EOF) {
+			if !s.chargeTrailer() {
+				return nil, false, metadataOverflowError()
+			}
 			return line, true, nil
 		}
 		if err != nil {
@@ -1020,8 +1074,95 @@ func (s *Stream) Close() error {
 	return closeErr
 }
 
+// lentBody lends StreamResponses' body copy to every transport attempt and
+// net/http GetBody replay. Each Read holds mu, so revokeAndZero never overlaps
+// a transport Read (net/http may keep reading after RoundTrip returns), and a
+// Read after revocation fails instead of transmitting zeros. A reader that
+// already delivered every byte still reports io.EOF.
+type lentBody struct {
+	mu      sync.Mutex
+	data    []byte
+	revoked bool
+}
+
+type lentReader struct {
+	body   *lentBody
+	offset int
+}
+
+func (b *lentBody) reader() io.ReadCloser { return &lentReader{body: b} }
+
+func (b *lentBody) revokeAndZero() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.revoked = true
+	zero(b.data)
+}
+
+func (r *lentReader) Read(p []byte) (int, error) {
+	r.body.mu.Lock()
+	defer r.body.mu.Unlock()
+	if r.offset >= len(r.body.data) {
+		return 0, io.EOF
+	}
+	if r.body.revoked {
+		return 0, io.ErrClosedPipe
+	}
+	n := copy(p, r.body.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func (r *lentReader) Close() error { return nil }
+
 func zero(value []byte) {
 	for index := range value {
 		value[index] = 0
 	}
+}
+
+func (s *Stream) chargeTrailer() bool {
+	if s.trailerCharged || s.budget == nil || s.trailer == nil {
+		return true
+	}
+	s.trailerCharged = true
+	return s.budget.addFields(s.trailer())
+}
+
+// metadataOverflowError is the value-free local failure for an upstream
+// response whose aggregate metadata exceeds MaxResponseMetadataBytes.
+func metadataOverflowError() error {
+	return &ProviderError{Kind: ErrorTransport, Code: errorCodeMetadata}
+}
+
+// metadataBudget is the aggregate response-metadata accountant (spec §7):
+// every field occurrence costs len(name)+len(value)+4 across initial
+// headers, declared trailer names, and trailer values. It iterates the maps
+// net/http already retains, never copies them, and is never reset between
+// blocks.
+type metadataBudget struct{ limit, used int64 }
+
+func (b *metadataBudget) add(cost int64) bool {
+	b.used += cost
+	return b.used <= b.limit
+}
+
+// addInitial charges the initial header block plus each declared trailer
+// name as one Trailer field.
+func (b *metadataBudget) addInitial(response *http.Response) bool {
+	var n int64
+	for name := range response.Trailer {
+		n += int64(len("Trailer") + len(name) + 4)
+	}
+	return b.addFields(response.Header) && b.add(n)
+}
+
+func (b *metadataBudget) addFields(h http.Header) bool {
+	var n int64
+	for name, values := range h {
+		for _, value := range values {
+			n += int64(len(name) + len(value) + 4)
+		}
+	}
+	return b.add(n)
 }

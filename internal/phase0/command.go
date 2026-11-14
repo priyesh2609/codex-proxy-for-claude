@@ -1,6 +1,8 @@
 package phase0
 
 import (
+	"bytes"
+	"codex-proxy-for-claude/internal/security"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,9 +10,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -43,6 +47,26 @@ func (h *headerFlags) String() string     { return "[headers omitted]" }
 func (h *headerFlags) Set(v string) error { *h = append(*h, v); return nil }
 
 func RunCLI(ctx context.Context, args []string, out, diagnostic io.Writer) int {
+	if len(args) == 0 && os.Args[0] == "phase0-session-guardian" {
+		if runProbeGuardian(ctx) != nil {
+			return 1
+		}
+		return 0
+	}
+	if len(args) > 0 && (args[0] == "probe-run" || args[0] == "probe-scanner-bind") {
+		return runProbeCLI(ctx, args, out, diagnostic)
+	}
+	if len(args) > 0 && args[0] == "probe-secret-launch" {
+		_ = launchClaude(args[1:])
+		fmt.Fprintln(diagnostic, "phase0_probe_rejected")
+		return 1
+	}
+	if len(args) > 0 && isLegacyCompatVerb(args[0]) {
+		if args[0] == "legacy-compat-stage-discard" || args[0] == "legacy-compat-stage-finalize" {
+			return runProbeLifecycle(ctx, args, out, diagnostic)
+		}
+		return runLegacyCompat(ctx, args, out, diagnostic)
+	}
 	flags := flag.NewFlagSet("phase0-capture", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	o := Options{Limits: DefaultLimits(), Headers: make(http.Header)}
@@ -123,6 +147,250 @@ func RunCLI(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 		return fail(err)
 	}
 	fmt.Fprintln(out, "Captured model catalog and two turns; four redacted fixtures written. Refresh not attempted (source auth immutable).")
+	return 0
+}
+
+// The lifecycle engine remains the sole mutation authority. This composition
+// layer adds the retained scanner's last-use/identity contract without changing
+// Task 1's unbound historical/test callers.
+func runProbeLifecycle(ctx context.Context, args []string, out, diagnostic io.Writer) int {
+	reject := func() int { fmt.Fprintln(diagnostic, "legacy compatibility operation rejected"); return 1 }
+	r, err := lcParse(args)
+	if err != nil || !lcStagePath.MatchString(r.stage) {
+		return reject()
+	}
+	suffix := r.stage[len(r.stage)-6:]
+	scannerPath := "/private/tmp/codex-proxy-phase0-scanner." + suffix
+	if _, err = os.Lstat(scannerPath); os.IsNotExist(err) {
+		// A present R24 journal or tombstone for this exact suffix is never
+		// papered over as a historical unbound Task 1 stage, even though the
+		// scanner directory itself is gone (the normal shape once
+		// TombstoneScanner has renamed it away).
+		binary := filepath.Join(scannerPath, "secret-scan")
+		repo, rerr := os.Getwd()
+		if rerr != nil {
+			return reject()
+		}
+		journal := "/private/tmp/codex-proxy-phase0-lifecycle." + suffix
+		tombstone := "/private/tmp/codex-proxy-phase0-scanner-tombstone." + suffix
+		_, journalErr := os.Lstat(journal)
+		_, tombstoneErr := os.Lstat(tombstone)
+		if os.IsNotExist(journalErr) && os.IsNotExist(tombstoneErr) {
+			return runLegacyCompat(ctx, args, out, diagnostic)
+		}
+		if journalErr != nil {
+			return reject()
+		}
+		if _, e := os.Lstat(r.stage); !os.IsNotExist(e) {
+			return reject()
+		}
+		if state, serr := security.ReadScannerLifecycle(repo, r.stage, binary); serr != nil || state != security.ScannerTombstoned {
+			return reject()
+		}
+		if security.FinalizeScannerLifecycle(repo, r.stage, binary) != nil {
+			return reject()
+		}
+		fmt.Fprintln(out, "Legacy compatibility operation verified.")
+		return 0
+	} else if err != nil {
+		return reject()
+	}
+	dir, err := lcOpenDir(scannerPath)
+	if err != nil {
+		return reject()
+	}
+	defer dir.close()
+	file, err := dir.read("binding.json", 0600, 1)
+	if err != nil {
+		return reject()
+	}
+	defer clear(file.data)
+	binary := filepath.Join(scannerPath, "secret-scan")
+	repo, err := os.Getwd()
+	if err != nil {
+		return reject()
+	}
+	if _, e := os.Lstat(binary); os.IsNotExist(e) {
+		if _, e = os.Lstat(r.stage); !os.IsNotExist(e) {
+			return reject()
+		}
+		if security.ValidateScannerTeardownRecord(repo, r.stage, binary) != nil || (&legacyCompatEngine{repo: repo}).run(ctx, args) != nil || security.ValidateScannerTeardownRecord(repo, r.stage, binary) != nil || dir.check() != nil || removeProbeScannerDirectory(dir, []string{"binding.json"}) != nil {
+			return reject()
+		}
+		fmt.Fprintln(out, "Legacy compatibility operation verified.")
+		return 0
+	}
+	fd, err := unix.Openat(dir.fd(), "secret-scan", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return reject()
+	}
+	held := os.NewFile(uintptr(fd), "bound-scanner")
+	defer held.Close()
+	info, err := held.Stat()
+	if err != nil {
+		return reject()
+	}
+	stagePresent := true
+	if _, err = os.Lstat(r.stage); os.IsNotExist(err) {
+		stagePresent = false
+	} else if err != nil {
+		return reject()
+	}
+	validate := func(present bool) error {
+		if dir.check() != nil {
+			return ErrProbeRejected
+		}
+		current, e := dir.read("binding.json", 0600, 1)
+		if e != nil {
+			return ErrProbeRejected
+		}
+		defer clear(current.data)
+		if !os.SameFile(file.info, current.info) || !bytes.Equal(file.data, current.data) {
+			return ErrProbeRejected
+		}
+		currentInfo, e := os.Lstat(binary)
+		if e != nil || !os.SameFile(info, currentInfo) || info.Mode() != currentInfo.Mode() || info.Size() != currentInfo.Size() || !info.ModTime().Equal(currentInfo.ModTime()) {
+			return ErrProbeRejected
+		}
+		if present {
+			return security.ValidateScannerBinding(repo, r.stage, binary)
+		}
+		return security.ValidateRemovedStageScannerBinding(repo, r.stage, binary)
+	}
+	if validate(stagePresent) != nil {
+		return reject()
+	}
+	scanArgs := []string{"scan", "--repo", repo, "--compat", filepath.Join(repo, lcCompat)}
+	if stagePresent {
+		scanArgs = append(scanArgs, "--stage", r.stage)
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	command := exec.CommandContext(scanCtx, binary, scanArgs...)
+	command.Env = []string{"GOTRACEBACK=none"}
+	command.Stderr = io.Discard
+	output := &ownedOutput{limit: 64}
+	defer output.Destroy()
+	command.Stdout = output
+	command.WaitDelay = time.Second
+	if command.Run() != nil || !bytes.Equal(output.bytes, []byte("clean\n")) || validate(stagePresent) != nil {
+		return reject()
+	}
+	// R24 step 1: record scan_passed before any destructive Task 1 mutation.
+	if security.MarkScannerScanPassed(repo, r.stage, binary) != nil {
+		return reject()
+	}
+	if (&legacyCompatEngine{repo: repo}).run(ctx, args) != nil || validate(false) != nil {
+		return reject()
+	}
+	// R24 steps 2-7: record stage_removed (MarkScannerStageRemoved itself
+	// requires the stage to already be gone), atomically tombstone the whole
+	// still-bound scanner directory, then delete the tombstone and journal.
+	// This replaces the old two-name Unlinkat teardown entirely.
+	if security.MarkScannerStageRemoved(repo, r.stage, binary) != nil {
+		return reject()
+	}
+	if security.TombstoneScanner(repo, r.stage, binary) != nil {
+		return reject()
+	}
+	if security.FinalizeScannerLifecycle(repo, r.stage, binary) != nil {
+		return reject()
+	}
+	fmt.Fprintln(out, "Legacy compatibility operation verified.")
+	return 0
+}
+
+func removeProbeScannerDirectory(dir *lcDir, names []string) error {
+	if dir.check() != nil {
+		return ErrProbeRejected
+	}
+	for _, name := range names {
+		if name != "secret-scan" && name != "binding.json" {
+			return ErrProbeRejected
+		}
+		if unix.Unlinkat(dir.fd(), name, 0) != nil {
+			return ErrProbeRejected
+		}
+	}
+	if unix.Fsync(dir.fd()) != nil || dir.check() != nil {
+		return ErrProbeRejected
+	}
+	parent, err := lcOpenDir(filepath.Dir(dir.path))
+	if err != nil {
+		return ErrProbeRejected
+	}
+	defer parent.close()
+	if unix.Unlinkat(parent.fd(), filepath.Base(dir.path), unix.AT_REMOVEDIR) != nil || unix.Fsync(parent.fd()) != nil {
+		return ErrProbeRejected
+	}
+	return nil
+}
+
+func runProbeCLI(ctx context.Context, args []string, out, diagnostic io.Writer) (code int) {
+	code = 1
+	defer func() {
+		if recover() != nil {
+			fmt.Fprintln(diagnostic, "phase0_probe_rejected")
+			code = 1
+		}
+	}()
+	reject := func() int { fmt.Fprintln(diagnostic, "phase0_probe_rejected"); return 1 }
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	if args[0] == "probe-scanner-bind" {
+		var repo, stage, binary string
+		flags.StringVar(&repo, "repo", "", "")
+		flags.StringVar(&stage, "stage", "", "")
+		flags.StringVar(&binary, "binary", "", "")
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || repo == "" || stage == "" || binary == "" || ctx.Err() != nil {
+			return reject()
+		}
+		// The R24 durable lifecycle journal must exist and be held in
+		// "preparing" before BindScanner may publish binding.json.
+		// PrepareScannerLifecycle refuses to run twice for the same suffix,
+		// so a retried call (whether the prior attempt only got as far as
+		// preparing, or already completed binding) is unaffected by this
+		// failing here; BindScanner's own idempotent replay handles the
+		// already-bound case below.
+		if security.PrepareScannerLifecycle(repo, stage, binary) != nil {
+			state, serr := security.ReadScannerLifecycle(repo, stage, binary)
+			if serr != nil || (state != security.ScannerPreparing && state != security.ScannerBound) {
+				return reject()
+			}
+		}
+		if security.BindScanner(repo, stage, binary) != nil {
+			return reject()
+		}
+		fmt.Fprintln(out, "bound")
+		return 0
+	}
+	var o ProbeOptions
+	flags.StringVar(&o.Listen, "listen", "", "")
+	flags.StringVar(&o.Stage, "stage", "", "")
+	flags.StringVar(&o.ProAuthFile, "pro-auth-file", "", "")
+	flags.DurationVar(&o.Timeout, "timeout", 30*time.Minute, "")
+	seen := map[string]bool{}
+	for i := 1; i < len(args) && args[i] != "--"; i += 2 {
+		if i+1 >= len(args) || seen[args[i]] || strings.Contains(args[i], "=") {
+			return reject()
+		}
+		seen[args[i]] = true
+	}
+	if flags.Parse(args[1:]) != nil {
+		return reject()
+	}
+	o.Command = flags.Args()
+	if len(o.Command) != 1 || o.Command[0] != "claude" || o.Listen == "" || !lcStagePath.MatchString(o.Stage) || !filepath.IsAbs(o.ProAuthFile) || filepath.Clean(o.ProAuthFile) != o.ProAuthFile || o.Timeout <= 0 || o.Timeout > 30*time.Minute {
+		return reject()
+	}
+	if err := RunProbe(ctx, o); err != nil {
+		if errors.Is(err, errProbeSourceChanged) {
+			fmt.Fprintln(out, "changed")
+			return 1
+		}
+		return reject()
+	}
+	fmt.Fprintln(out, "unchanged")
 	return 0
 }
 

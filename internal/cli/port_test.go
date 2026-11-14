@@ -71,3 +71,15 @@ func TestSubscriptionsHealthRejectsSameInvalidPorts(t *testing.T) {
 		})
 	}
 }
+
+func TestPhase0ProbeExternalMarkerDoesNotAuthorizePort(t *testing.T) {
+	for _, port := range []string{"10001", "11001"} {
+		t.Setenv("PORT", port)
+		t.Setenv("CODEX_PROXY_PHASE0_CONTROLLER", "0123456789abcdef0123456789abcdef")
+		t.Setenv("CODEX_PROXY_PHASE0_MODE", "native")
+		var out, diagnostic bytes.Buffer
+		if code := Run(context.Background(), []string{"serve", "--phase0-probe", "--acceptance-no-refresh", "--startup-id-file", "/must-not-open/startup"}, &out, &diagnostic); code != 1 || diagnostic.String() != "phase0_probe_rejected\n" || out.Len() != 0 {
+			t.Fatal("external environment marker granted capability")
+		}
+	}
+}

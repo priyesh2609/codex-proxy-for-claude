@@ -1,0 +1,42 @@
+{
+  "status": 429,
+  "body": "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"upstream text\"}}",
+  "headers": [
+    ["Content-Type", "application/json"],
+    ["Request-Id", "req_01ABC"],
+    ["Retry-After", "7"],
+    ["Anthropic-Ratelimit-Requests-Limit", "50"],
+    ["X-Multi", "first"],
+    ["X-Multi", "second"],
+    ["X-Multi", "third"],
+    ["Cache-Control", "no-cache"],
+    ["Connection", "X-Nominated"],
+    ["X-Nominated", "hop"],
+    ["Keep-Alive", "timeout=5"],
+    ["Proxy-Authenticate", "Basic"],
+    ["Proxy-Authorization", "Basic x"],
+    ["Te", "trailers"],
+    ["Upgrade", "h2c"],
+    ["Set-Cookie", "a=1"],
+    ["Set-Cookie", "b=2"],
+    ["Set-Cookie2", "c=3"],
+    ["Forwarded", "for=1"],
+    ["X-Forwarded-For", "1.2.3.4"],
+    ["X-Forwarded-Proto", "https"],
+    ["X-Real-Ip", "1.2.3.4"],
+    ["Via", "1.1 cdn"],
+    ["Location", "https://attacker.invalid/"],
+    ["Refresh", "0; url=https://attacker.invalid/"],
+    ["Alt-Svc", "h2=\"attacker.invalid:443\""]
+  ],
+  "want": [
+    ["Content-Type", "application/json"],
+    ["Request-Id", "req_01ABC"],
+    ["Retry-After", "7"],
+    ["Anthropic-Ratelimit-Requests-Limit", "50"],
+    ["X-Multi", "first"],
+    ["X-Multi", "second"],
+    ["X-Multi", "third"],
+    ["Cache-Control", "no-cache"]
+  ]
+}

@@ -13,8 +13,10 @@ import (
 	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/surface"
+	"codex-proxy-for-claude/internal/translate"
 )
 
 func dynamicCatalogs() map[credentials.Subscription][]codex.Model {
@@ -268,7 +270,7 @@ func TestDynamicLongModelRoutesExactAccountTierModelAndEffort(t *testing.T) {
 	sessionID := "00000000-0000-4000-8000-000000000872"
 	requestWithSession := func(method, path string, body []byte) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(method, path, strings.NewReader(string(body)))
-		request.Header.Set("x-api-key", h.token)
+		setTestAuth(request, path, h.token)
 		request.Header.Set("anthropic-version", "2023-06-01")
 		request.Header.Set("content-type", "application/json")
 		request.Header.Set("x-claude-code-session-id", sessionID)
@@ -562,7 +564,7 @@ func TestAllUnsupportedEffortReturnsBeforeAffinityOrBreakerAdmission(t *testing.
 	h := newHarnessWith(t, testConfig(), catalogs, clients)
 	sessionID := "00000000-0000-4000-8000-000000000099"
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"gpt","output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}`))
-	request.Header.Set("x-api-key", h.token)
+	setTestAuth(request, "/anthropic/v1/messages", h.token)
 	request.Header.Set("content-type", "application/json")
 	request.Header.Set("x-claude-code-session-id", sessionID)
 	response := httptest.NewRecorder()
@@ -1027,5 +1029,58 @@ func TestLegacyAliasesRemainCallableWhileUnadvertisedMillionIsRejected(t *testin
 	unadvertised := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"gpt-pro[1m]","messages":[{"role":"user","content":"hi"}]}`))
 	if unadvertised.Code != http.StatusNotFound {
 		t.Fatalf("unadvertised legacy 1M status=%d body=%s", unadvertised.Code, unadvertised.Body.String())
+	}
+}
+
+// collidingOneMillionConfig adds a configured alias literally named
+// "gpt-pro[1m]"; once gpt-pro's only target is 1M-eligible the registry would
+// advertise "gpt-pro[1m]" twice, which rejects the whole snapshot.
+func collidingOneMillionConfig() config.Config {
+	cfg := testConfig()
+	cfg.Aliases["gpt-pro[1m]"] = config.Alias{DisplayName: "Literal", Targets: []config.AliasTarget{{Target: "pro:gpt-5.5", Weight: 1}}}
+	return cfg
+}
+
+func TestModelRegistryStartupRejectsDuplicateAdvertisedID(t *testing.T) {
+	catalogs := testCatalogs()
+	catalogs[credentials.Pro][0].MaxContextTokens = 1_000_000
+	_, err := surface.New(surface.Dependencies{
+		Config:  collidingOneMillionConfig(),
+		Catalog: func(subscription credentials.Subscription) []codex.Model { return catalogs[subscription] },
+		Router:  &router.Router{}, Limiter: meter.NewLimiter(meter.LimiterOptions{}), Recorder: &meter.Recorder{}, SigStore: &translate.SigStore{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "build model registry") || !strings.Contains(err.Error(), "duplicate model id") {
+		t.Fatalf("startup with duplicate advertised id err=%v", err)
+	}
+}
+
+func TestModelRegistryRejectedRefreshKeepsLastValidSnapshotAndReports(t *testing.T) {
+	var current atomic.Pointer[map[credentials.Subscription][]codex.Model]
+	valid := testCatalogs()
+	current.Store(&valid)
+	lookup := func(subscription credentials.Subscription) []codex.Model {
+		return append([]codex.Model(nil), (*current.Load())[subscription]...)
+	}
+	var codes []string
+	h := newHarnessWithDependencies(t, collidingOneMillionConfig(), lookup, nil, nil, nil, func(dependencies *surface.Dependencies) {
+		dependencies.RegistryRejected = func(code string) { codes = append(codes, code) }
+	})
+	before := h.request(http.MethodGet, "/anthropic/v1/models", nil)
+	if before.Code != http.StatusOK || !strings.Contains(before.Body.String(), `"id":"gpt-pro[1m]"`) {
+		t.Fatalf("initial models status=%d body=%s", before.Code, before.Body.String())
+	}
+	invalid := testCatalogs()
+	invalid[credentials.Pro][0].MaxContextTokens = 1_000_000
+	current.Store(&invalid)
+	after := h.request(http.MethodGet, "/anthropic/v1/models", nil)
+	if after.Code != http.StatusOK || after.Body.String() != before.Body.String() {
+		t.Fatalf("rejected refresh changed the served catalogue:\nbefore=%s\nafter=%s", before.Body.String(), after.Body.String())
+	}
+	count := h.request(http.MethodPost, "/anthropic/v1/messages/count_tokens", []byte(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
+	if count.Code != http.StatusOK {
+		t.Fatalf("routing stopped after rejected refresh: status=%d body=%s", count.Code, count.Body.String())
+	}
+	if len(codes) != 1 || codes[0] != "duplicate_model_id" {
+		t.Fatalf("rejection codes=%q, want one value-free duplicate_model_id report", codes)
 	}
 }

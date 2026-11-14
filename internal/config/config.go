@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,8 @@ type Config struct {
 	Aliases                 map[string]Alias `yaml:"aliases"`
 	Denylist                []string         `yaml:"denylist"`
 	Settings                Settings         `yaml:"settings"`
+	Anthropic               Anthropic        `yaml:"anthropic"`
+	Handoff                 Handoff          `yaml:"handoff"`
 }
 
 type Subscription struct {
@@ -116,6 +119,8 @@ type Settings struct {
 	DebugCaptureBodies        bool       `yaml:"debug_capture_bodies"`
 	DebugBodyMaxBytes         int64      `yaml:"debug_body_max_bytes"`
 	MaxRequestBody            int64      `yaml:"max_request_body"`
+	ProtectedRequestSlots     int        `yaml:"protected_request_slots"`
+	MaxInboundConnections     int        `yaml:"max_inbound_connections"`
 	BreakerStrikeThreshold    int        `yaml:"breaker_strike_threshold"`
 	CircuitOpenMS             int64      `yaml:"circuit_open_ms"`
 	CircuitHalfOpenProbes     int        `yaml:"circuit_half_open_probes"`
@@ -151,6 +156,8 @@ func defaultConfig() Config {
 		ModelNamespaceSeparator: ":",
 		Aliases:                 make(map[string]Alias),
 		Denylist:                []string{},
+		Anthropic:               defaultAnthropic(),
+		Handoff:                 defaultHandoff(),
 		Settings: Settings{
 			KeepaliveInterval:         "10m",
 			ModelsRefresh:             "1h",
@@ -158,6 +165,8 @@ func defaultConfig() Config {
 			DebugMaxWindow:            "1h",
 			DebugBodyMaxBytes:         4096,
 			MaxRequestBody:            10_485_760,
+			ProtectedRequestSlots:     12,
+			MaxInboundConnections:     128,
 			BreakerStrikeThreshold:    5,
 			CircuitOpenMS:             5000,
 			CircuitHalfOpenProbes:     1,
@@ -183,8 +192,15 @@ func Load(path string) (Config, error) {
 	}
 	defer file.Close()
 
+	data, err := io.ReadAll(io.LimitReader(file, MaxConfigurationBytes+1))
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	if int64(len(data)) > MaxConfigurationBytes {
+		return Config{}, errors.New("configuration exceeds 8 MiB")
+	}
 	cfg := defaultConfig()
-	decoder := yaml.NewDecoder(file)
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
@@ -202,7 +218,10 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-func (cfg Config) validate() error {
+func (cfg Config) validate() error { return cfg.Validate() }
+
+// Validate enforces legacy and provider settings together, including the memory ceiling.
+func (cfg Config) Validate() error {
 	if cfg.ModelNamespaceSeparator != ":" {
 		return fmt.Errorf("model_namespace_separator must be %q", ":")
 	}
@@ -312,7 +331,7 @@ func (cfg Config) validate() error {
 	if cfg.Settings.ErrorDiagnosticsMaxBytes <= 0 {
 		return errors.New("settings.error_diagnostics_max_bytes must be positive")
 	}
-	return nil
+	return cfg.validateMultiProvider()
 }
 
 func ParseDuration(value string) (time.Duration, error) {
@@ -331,13 +350,15 @@ func ParseDuration(value string) (time.Duration, error) {
 
 func ApplyEnvironment(cfg Config, lookup func(string) (string, bool)) (Config, error) {
 	value, ok := lookup("MAX_REQUEST_BODY")
-	if !ok || value == "" {
-		return cfg, nil
+	if ok && value != "" {
+		maxRequestBody, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || maxRequestBody <= 0 {
+			return Config{}, fmt.Errorf("MAX_REQUEST_BODY must be a positive integer")
+		}
+		cfg.Settings.MaxRequestBody = maxRequestBody
 	}
-	maxRequestBody, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || maxRequestBody <= 0 {
-		return Config{}, fmt.Errorf("MAX_REQUEST_BODY must be a positive integer")
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
 	}
-	cfg.Settings.MaxRequestBody = maxRequestBody
 	return cfg, nil
 }

@@ -71,3 +71,51 @@ func TestReporterSendsOnlySanitizedErrorsToOptionalSentry(t *testing.T) {
 		}
 	}
 }
+
+func TestReporterSentryCarriesSection13FieldsAndNoRemovedFields(t *testing.T) {
+	transport := &captureSentryTransport{}
+	reporter, err := diagnostics.NewReporter(diagnostics.ReporterOptions{
+		DataDir: t.TempDir(), Enabled: true, Retention: 7 * 24 * time.Hour, MaxBytes: 1 << 20,
+		SentryDSN: "https://public@example.invalid/1", SentryTransport: transport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reporter.Capture(diagnostics.Event{
+		RequestID: "request-2", Status: 504, ProviderKind: diagnostics.ProviderAnthropic,
+		AccountRoute: diagnostics.RouteActiveOAuth, TransitionDirection: diagnostics.TransitionOpenAIToAnthropic,
+		HandoffOutcome: diagnostics.HandoffFailedOpen, HandoffFailure: diagnostics.HandoffFailureTimeout,
+		UpstreamRequestID: "req_011CX", CommitState: diagnostics.CommitPrecommit,
+		TransportOutcome: diagnostics.TransportHeaderTimeout, ObserverOutcome: diagnostics.ObserverNotApplicable,
+		Provider: diagnostics.ProviderError{Type: "overloaded_error", Message: "PROVIDER_MESSAGE_SECRET"},
+		Shape:    diagnostics.RequestShape{BodySHA256: strings.Repeat("b", 64), ToolNames: []string{"TOOL_NAME_SECRET"}},
+	})
+	if err := reporter.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	if len(transport.events) != 1 {
+		t.Fatalf("Sentry events=%d, want 1", len(transport.events))
+	}
+	event := transport.events[0]
+	if event.Tags["provider_kind"] != "anthropic" || event.Tags["account_route"] != "active-oauth" || event.Tags["transport"] != "header_timeout" {
+		t.Fatalf("Sentry tags = %v", event.Tags)
+	}
+	encoded, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(encoded)
+	for _, wanted := range []string{`"transition_direction":"openai_to_anthropic"`, `"handoff_outcome":"failed_open"`,
+		`"handoff_failure":"timeout"`, `"upstream_request_id":"req_011CX"`, `"commit_state":"precommit"`, `"observer_outcome":"not_applicable"`} {
+		if !strings.Contains(text, wanted) {
+			t.Errorf("Sentry event missing %s: %s", wanted, text)
+		}
+	}
+	for _, forbidden := range []string{"PROVIDER_MESSAGE_SECRET", "TOOL_NAME_SECRET", strings.Repeat("b", 64), "body_sha256", "tool_names"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("Sentry event carried removed field %q: %s", forbidden, text)
+		}
+	}
+}

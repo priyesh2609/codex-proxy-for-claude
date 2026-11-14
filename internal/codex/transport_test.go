@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -1021,6 +1023,30 @@ func TestProviderErrorTypeIsValueSafe(t *testing.T) {
 	}
 }
 
+func TestAcceptanceNoRefreshTransport401NeverRetries(t *testing.T) {
+	_, manager, _ := testManager(t, credentials.Pro)
+	calls := 0
+	client, err := NewClient(credentials.Pro, oauth.NewNoRefresh(manager), ClientOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.String() != ResponsesURL {
+			t.Fatal("no-refresh requested unexpected endpoint")
+		}
+		return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"unauthorized"}}`))}, nil
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "fixture", Body: []byte(`{"model":"fixture","input":[]}`)})
+	if stream != nil {
+		stream.Close()
+		t.Fatal("401 produced stream")
+	}
+	provider, ok := err.(*ProviderError)
+	if !ok || provider.StatusCode != 401 || calls != 1 {
+		t.Fatal("401 refreshed, retried, or lost classification")
+	}
+}
+
 func headerText(headers http.Header) string {
 	var values []string
 	for name, items := range headers {
@@ -1035,5 +1061,395 @@ func assertRegistryAuthState(t *testing.T, registry *health.Registry, wantPro, w
 	statuses := registry.All()
 	if statuses[0].Status != wantPro || statuses[0].Plan != "pro" || statuses[1].Status != wantEnterprise || statuses[1].Plan != "business" {
 		t.Fatalf("runtime auth statuses = %#v", statuses)
+	}
+}
+
+// ---- aggregate response metadata (spec §7 Codex amendment) ----
+
+const (
+	testMetadataCap   = int64(1 << 20)
+	metadataNamesPad  = 300
+	metadataFinalLine = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n"
+)
+
+// testMetadataCost is an independent oracle for the frozen accountant:
+// len(name)+len(value)+4 per occurrence, plus one Trailer field per declared
+// trailer name.
+func testMetadataCost(fields, declared http.Header) int64 {
+	var n int64
+	for k, vv := range fields {
+		for _, v := range vv {
+			n += int64(len(k) + len(v) + 4)
+		}
+	}
+	for k := range declared {
+		n += int64(len("Trailer") + len(k) + 4)
+	}
+	return n
+}
+
+// metadataServer pads one initial header and, after the body, one trailer
+// value. It always declares X-Tpad plus metadataNamesPad declared-but-unsent
+// names: each declared name costs the accountant more than its raw bytes, so
+// HTTP/1.1 reaches the exact aggregate boundary below net/http's raw
+// per-block limit. The final frame has no trailing blank line, so the stream
+// dispatches it only at body EOF, after the trailer block is parsed.
+type metadataServer struct {
+	server   *httptest.Server
+	hp, tp   atomic.Int64
+	hold     atomic.Bool
+	canceled chan struct{}
+}
+
+func startMetadataServer(t *testing.T, h2 bool) *metadataServer {
+	t.Helper()
+	m := &metadataServer{canceled: make(chan struct{}, 16)}
+	declared := "X-Tpad"
+	for i := 0; i < metadataNamesPad; i++ {
+		declared += fmt.Sprintf(", X-D%03d", i)
+	}
+	m.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header()["Date"] = nil
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Pad", strings.Repeat("h", int(m.hp.Load())))
+		w.Header().Set("Trailer", declared)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		if m.hold.Load() {
+			select {
+			case <-r.Context().Done():
+				m.canceled <- struct{}{}
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
+		_, _ = io.WriteString(w, metadataFinalLine)
+		if tp := m.tp.Load(); tp >= 0 {
+			w.(http.Flusher).Flush()
+			w.Header().Set("X-Tpad", strings.Repeat("t", int(tp)))
+		}
+	}))
+	m.server.EnableHTTP2 = h2
+	m.server.StartTLS()
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+// client routes the frozen Codex endpoints to the local TLS server through a
+// standard transport, so NewClient clones it and applies its own bounds.
+func (m *metadataServer) client(t *testing.T) *Client {
+	t.Helper()
+	_, manager, _ := testManager(t, credentials.Pro)
+	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("refresh not expected")
+	})}, "https://oauth.test/token")
+	base := m.server.Client().Transport.(*http.Transport).Clone()
+	addr := m.server.Listener.Addr().String()
+	base.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, addr)
+	}
+	base.TLSClientConfig.ServerName = "example.com"
+	client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: &http.Client{Transport: base}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
+// probeBase measures, through the client's real transport, the aggregate
+// cost of everything except the X-Pad and X-Tpad values.
+func (m *metadataServer) probeBase(t *testing.T, c *Client, h2 bool) int64 {
+	t.Helper()
+	m.hp.Store(10)
+	m.tp.Store(10)
+	req, _ := http.NewRequest(http.MethodPost, ResponsesURL, strings.NewReader("{}"))
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (resp.ProtoMajor == 2) != h2 {
+		t.Fatalf("negotiated %s, want h2=%v", resp.Proto, h2)
+	}
+	cost := testMetadataCost(resp.Header, resp.Trailer)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return cost + testMetadataCost(resp.Trailer, nil) - 20
+}
+
+func streamMetadataRequest(c *Client) (*Stream, error) {
+	return c.StreamResponses(context.Background(), ResponsesRequest{SessionID: "s", Body: []byte(`{"model":"m"}`)})
+}
+
+func assertMetadataOverflow(t *testing.T, err error, label string) {
+	t.Helper()
+	var provider *ProviderError
+	if !errors.As(err, &provider) || provider.Code != "response_metadata_too_large" ||
+		provider.StatusCode != 0 || provider.Kind != ErrorTransport {
+		t.Fatalf("%s: err=%#v, want local 502 metadata failure", label, err)
+	}
+}
+
+func TestCodexMetadataCapTransportPerBlockLimit(t *testing.T) {
+	client, err := isolatedHTTPClient(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := client.Transport.(cookieStrippingTransport).next.(*http.Transport).MaxResponseHeaderBytes; got != testMetadataCap {
+		t.Fatalf("default MaxResponseHeaderBytes = %d", got)
+	}
+	for _, injected := range []int64{0, 10 << 20, 4096} {
+		client, err := isolatedHTTPClient(&http.Client{Transport: &http.Transport{MaxResponseHeaderBytes: injected}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := testMetadataCap
+		if injected == 4096 {
+			want = 4096
+		}
+		if got := client.Transport.(cookieStrippingTransport).next.(*http.Transport).MaxResponseHeaderBytes; got != want {
+			t.Fatalf("injected %d: MaxResponseHeaderBytes = %d, want %d", injected, got, want)
+		}
+	}
+}
+
+// TestCodexMetadataCapInitialBlock covers the pre-commitment accountant:
+// initial headers plus declared trailer names. Overflow is a local 502-class
+// failure that releases the upstream stream (the handler observes cancel).
+func TestCodexMetadataCapInitialBlock(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		m := startMetadataServer(t, h2)
+		c := m.client(t)
+		base := m.probeBase(t, c, h2) - int64(len("X-Tpad")+4)
+		m.tp.Store(-1)
+		for _, delta := range []int64{-1, 0, 1} {
+			label := fmt.Sprintf("h2=%v delta=%d", h2, delta)
+			m.hp.Store(testMetadataCap - base + delta)
+			m.hold.Store(delta > 0)
+			stream, err := streamMetadataRequest(c)
+			if delta <= 0 {
+				if err != nil {
+					t.Fatalf("%s: %v", label, err)
+				}
+				frame, err := stream.Next()
+				if err != nil || frame.Event != "response.completed" {
+					t.Fatalf("%s: frame=%+v err=%v", label, frame, err)
+				}
+				continue
+			}
+			if stream != nil {
+				_ = stream.Close()
+				t.Fatalf("%s: overflowing initial block produced a stream", label)
+			}
+			assertMetadataOverflow(t, err, label)
+			select {
+			case <-m.canceled:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s: upstream was not canceled/released", label)
+			}
+		}
+	}
+}
+
+func TestCodexMetadataCapHTTP1RawBlockLimit(t *testing.T) {
+	m := startMetadataServer(t, false)
+	c := m.client(t)
+	m.tp.Store(-1)
+	m.hp.Store(testMetadataCap + 64)
+	stream, err := streamMetadataRequest(c)
+	if stream != nil {
+		_ = stream.Close()
+	}
+	var provider *ProviderError
+	if !errors.As(err, &provider) || provider.Kind != ErrorTransport {
+		t.Fatalf("over-limit HTTP/1.1 header block: err=%#v", err)
+	}
+}
+
+// TestCodexMetadataCapTrailerBlock covers the post-commitment accountant.
+// The initial block carries the padding (Go's HTTP/1.1 trailer reader works
+// through the transport's small read buffer) and the one-byte delta lands in
+// the trailer value, which is charged without resetting the budget.
+func TestCodexMetadataCapTrailerBlock(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		m := startMetadataServer(t, h2)
+		c := m.client(t)
+		base := m.probeBase(t, c, h2)
+		header := testMetadataCap - base - 100
+		for _, delta := range []int64{-1, 0, 1} {
+			label := fmt.Sprintf("h2=%v delta=%d", h2, delta)
+			m.hp.Store(header)
+			m.tp.Store(testMetadataCap - base - header + delta)
+			stream, err := streamMetadataRequest(c)
+			if err != nil {
+				t.Fatalf("%s: pre-commit rejected: %v", label, err)
+			}
+			frame, err := stream.Next()
+			if delta <= 0 {
+				if err != nil || frame.Event != "response.completed" {
+					t.Fatalf("%s: frame=%+v err=%v", label, frame, err)
+				}
+				continue
+			}
+			if frame.Event != "" || frame.Data != nil {
+				t.Fatalf("%s: fabricated frame %+v after trailer overflow", label, frame)
+			}
+			assertMetadataOverflow(t, err, label)
+			if !stream.closed.Load() {
+				t.Fatalf("%s: stream body not released", label)
+			}
+			if again, err := stream.Next(); err == nil || again.Data != nil {
+				t.Fatalf("%s: stream resumed after overflow", label)
+			}
+		}
+	}
+}
+
+// TestCodexHTTP2MetadataRetainedAllocation presents a near-cap initial block
+// and a near-cap trailer block. Each is individually accepted by the 1 MiB
+// per-block transport limit, so net/http retains both (the frozen 2 MiB
+// retained-allocation term); the aggregate accountant then rejects without
+// building a third aggregate copy.
+func TestCodexHTTP2MetadataRetainedAllocation(t *testing.T) {
+	m := startMetadataServer(t, true)
+	c := m.client(t)
+	m.hp.Store(900_000)
+	m.tp.Store(900_000)
+	stream, err := streamMetadataRequest(c)
+	if err != nil {
+		t.Fatalf("near-cap initial block rejected: %v", err)
+	}
+	frame, err := stream.Next()
+	if frame.Data != nil {
+		t.Fatalf("frame delivered past aggregate overflow: %+v", frame)
+	}
+	assertMetadataOverflow(t, err, "retained")
+	if !stream.closed.Load() {
+		t.Fatal("stream body not released")
+	}
+	// No third aggregate copy: the accountant walks the retained maps in
+	// place, so charging both near-cap blocks allocates nothing.
+	initial := http.Header{"X-Pad": {strings.Repeat("h", 900_000)}}
+	trailer := http.Header{"X-Tpad": {strings.Repeat("t", 900_000)}}
+	allocs := testing.AllocsPerRun(20, func() {
+		budget := metadataBudget{limit: MaxResponseMetadataBytes}
+		if !budget.addFields(initial) || budget.addFields(trailer) {
+			t.Fatal("aggregate accountant boundary")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("aggregate accountant allocated %.0f times", allocs)
+	}
+}
+
+type panicExecutor struct{}
+
+func (panicExecutor) Do(context.Context, credentials.Subscription, oauth.SendFunc) (*http.Response, error) {
+	panic("executor exploded")
+}
+
+func TestStreamResponsesZeroesItsBodyCopyOnEveryPath(t *testing.T) {
+	var copies [][]byte
+	streamBodyCopied = func(body []byte) { copies = append(copies, body) }
+	t.Cleanup(func() { streamBodyCopied = nil })
+	assertZeroed := func(name string) {
+		t.Helper()
+		if len(copies) != 1 {
+			t.Fatalf("%s: copies = %d", name, len(copies))
+		}
+		if body := copies[0]; len(body) == 0 || !bytes.Equal(body, make([]byte, len(body))) {
+			t.Fatalf("%s: transport body copy not zeroed: %q", name, body)
+		}
+		copies = nil
+	}
+	_, manager, _ := testManager(t, credentials.Pro)
+	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("refresh not expected")
+	})}, "https://oauth.test/token")
+	fail := false
+	client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: &http.Client{
+		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			_, _ = io.ReadAll(request.Body)
+			if fail {
+				return nil, errors.New("transport down")
+			}
+			return response(http.StatusOK, http.Header{}, io.NopCloser(strings.NewReader(completedFrame))), nil
+		}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"input":["private conversation projection"]}`)
+	stream, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "s", Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.Close()
+	assertZeroed("success")
+	fail = true
+	if _, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "s", Body: body}); err == nil {
+		t.Fatal("transport failure accepted")
+	}
+	assertZeroed("transport error")
+	if _, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "s", Body: []byte(`{"input":`)}); err == nil {
+		t.Fatal("invalid JSON accepted")
+	}
+	assertZeroed("invalid json")
+	panicking, err := NewClient(credentials.Pro, panicExecutor{}, ClientOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("unused")
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = panicking.StreamResponses(context.Background(), ResponsesRequest{SessionID: "s", Body: body})
+	}()
+	assertZeroed("panic")
+	if string(body) != `{"input":["private conversation projection"]}` {
+		t.Fatal("caller-owned body was modified")
+	}
+}
+
+// net/http may keep reading a request body after RoundTrip returns (an early
+// edge 401/403/429, or a 2xx flushed before the upload finished), while
+// StreamResponses zeroes its body copy as soon as Do returns. The copy is
+// lent through a revocable reader: a late read fails instead of copying
+// bytes that are being cleared (it used to return the zeroed copy, a data
+// race that shipped NULs upstream), and a finished upload still sees EOF.
+func TestStreamResponsesRevokesItsBodyBeforeZeroing(t *testing.T) {
+	_, manager, _ := testManager(t, credentials.Pro)
+	refresher := oauth.New(manager, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("refresh not expected")
+	})}, "https://oauth.test/token")
+	for _, drained := range []bool{false, true} {
+		var retained io.ReadCloser
+		client, err := NewClient(credentials.Pro, refresher, ClientOptions{HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				retained = request.Body
+				if drained {
+					_, _ = io.ReadAll(request.Body)
+				}
+				return response(http.StatusForbidden, http.Header{}, io.NopCloser(strings.NewReader(`{"error":{"type":"forbidden","code":"challenge"}}`))), nil
+			}),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := []byte(`{"input":["private conversation projection"]}`)
+		if _, err := client.StreamResponses(context.Background(), ResponsesRequest{SessionID: "s", Body: body}); err == nil || retained == nil {
+			t.Fatalf("drained=%v: early 403 err=%v body captured=%v", drained, err, retained != nil)
+		}
+		n, rerr := retained.Read(make([]byte, 64))
+		switch {
+		case n != 0:
+			t.Fatalf("drained=%v: late transport read returned %d bytes after StreamResponses returned", drained, n)
+		case drained && rerr != io.EOF:
+			t.Fatalf("finished upload: late read err=%v, want io.EOF", rerr)
+		case !drained && (rerr == nil || rerr == io.EOF):
+			t.Fatalf("early reply: late read err=%v, want a revoked-body error", rerr)
+		}
 	}
 }

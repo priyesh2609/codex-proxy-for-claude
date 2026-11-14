@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/codex"
+	"codex-proxy-for-claude/internal/transition"
 	"codex-proxy-for-claude/internal/translate"
 )
 
@@ -720,5 +722,170 @@ func TestUnknownEventDiagnosticIsConstantAndOncePerTranslator(t *testing.T) {
 	}
 	if !reflect.DeepEqual(values, []string{translate.UnknownEventDiagnostic}) {
 		t.Fatalf("unsafe/amplified diagnostics: %#v", values)
+	}
+}
+
+func markerSignatures(t *testing.T, translator *translate.EventTranslator, frames []codex.Frame) []string {
+	t.Helper()
+	var signatures []string
+	for _, input := range frames {
+		out, err := translator.Consume(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range out {
+			if event.BlockType == "signature_delta" {
+				signatures = append(signatures, event.Signature)
+			}
+		}
+	}
+	return signatures
+}
+
+func TestThinkingMarkersUseCdxp1WithAndWithoutContinuity(t *testing.T) {
+	store, key := newContinuity(t)
+	markers, err := translate.NewThinkingMarkers(key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, subscription, encrypted string
+	}{
+		{"pro with continuity", "pro", `"encrypted_content":"ciphertext",`},
+		{"enterprise with continuity", "enterprise", `"encrypted_content":"ciphertext-e",`},
+		{"pro without continuity", "pro", ""},
+	} {
+		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: tc.subscription}, "gpt",
+			translate.NewToolNameMap(nil), store, key, translate.EventOptions{Markers: markers})
+		signatures := markerSignatures(t, translator, []codex.Frame{
+			frame("response.output_item.done", `"output_index":0,"item":{"id":"r","type":"reasoning",`+tc.encrypted+`"summary":[{"type":"summary_text","text":"think"}]}`),
+			frame("response.completed", `"response":{"status":"completed","output":[]}`),
+		})
+		if len(signatures) != 1 {
+			t.Fatalf("%s: signatures = %q", tc.name, signatures)
+		}
+		marker := transition.VerifyMarker(key, signatures[0])
+		wantRoute := transition.MarkerRoutePro
+		if tc.subscription == "enterprise" {
+			wantRoute = transition.MarkerRouteEnterprise
+		}
+		if !marker.Valid() || marker.Route() != wantRoute || !strings.HasPrefix(signatures[0], "cdxp1.") {
+			t.Fatalf("%s: signature %q is not a verified cdxp1 marker", tc.name, signatures[0])
+		}
+		resolved := markers.Resolve(signatures[0], tc.subscription)
+		if tc.encrypted == "" {
+			if resolved != "" {
+				t.Fatalf("%s: marker without continuity resolved to %q", tc.name, resolved)
+			}
+			continue
+		}
+		blob, ok := store.Lookup(resolved, tc.subscription, key, false)
+		if !ok || !strings.HasPrefix(string(blob), "ciphertext") {
+			t.Fatalf("%s: marker did not key continuity: %q %v", tc.name, resolved, ok)
+		}
+		other := "enterprise"
+		if tc.subscription == "enterprise" {
+			other = "pro"
+		}
+		if markers.Resolve(signatures[0], other) != "" {
+			t.Fatalf("%s: marker resolved across subscriptions", tc.name)
+		}
+	}
+}
+
+func TestThinkingMarkersLegacyHexIsCompatibilityInputOnly(t *testing.T) {
+	store, key := newContinuity(t)
+	markers, err := translate.NewThinkingMarkers(key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, ok := store.Store("pro", []byte("cipher"), key)
+	if !ok {
+		t.Fatal("store")
+	}
+	if got := markers.Resolve(legacy, "pro"); got != legacy {
+		t.Fatalf("legacy hex was not accepted unchanged: %q", got)
+	}
+	// A forged or foreign-key marker never resolves.
+	otherKey := bytes.Repeat([]byte{9}, 32)
+	foreign, err := transition.MintMarker(otherKey, transition.MarkerRoutePro, strings.NewReader(strings.Repeat("n", 16)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := markers.Resolve(foreign.String(), "pro"); got != "" {
+		t.Fatalf("foreign marker resolved: %q", got)
+	}
+	if got := markers.Resolve("cdxp1.p.garbage", "pro"); got != "" {
+		t.Fatalf("malformed marker resolved: %q", got)
+	}
+	// Legacy translators without markers keep emitting the 64-hex form.
+	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt",
+		translate.NewToolNameMap(nil), store, key, translate.EventOptions{})
+	signatures := markerSignatures(t, translator, []codex.Frame{
+		frame("response.output_item.done", `"output_index":0,"item":{"id":"r","type":"reasoning","encrypted_content":"c2","summary":[]}`),
+		frame("response.completed", `"response":{"status":"completed","output":[]}`),
+	})
+	if len(signatures) != 1 || len(signatures[0]) != 64 {
+		t.Fatalf("pinned signatures = %q", signatures)
+	}
+}
+
+type failingEntropy struct{}
+
+func (failingEntropy) Read([]byte) (int, error) { return 0, errors.New("no entropy") }
+
+func TestThinkingMarkerCreationFailureAbortsBeforeThinkingBegins(t *testing.T) {
+	store, key := newContinuity(t)
+	if _, err := translate.NewThinkingMarkers(key[:16], nil); err == nil {
+		t.Fatal("short marker key accepted")
+	}
+	markers, err := translate.NewThinkingMarkers(key, failingEntropy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: "pro"}, "gpt",
+		translate.NewToolNameMap(nil), store, key, translate.EventOptions{Markers: markers})
+	out, err := translator.Consume(frame("response.output_item.added", `"output_index":0,"item":{"id":"r","type":"reasoning"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = translator.Consume(frame("response.reasoning_summary_part.added", `"output_index":0,"summary_index":0,"item_id":"r","part":{"type":"summary_text","text":""}`))
+	var streamErr *translate.StreamError
+	if !errors.As(err, &streamErr) || streamErr.Code() != "translator_marker" {
+		t.Fatalf("marker failure = %v", err)
+	}
+	for _, event := range out {
+		if event.BlockType == "thinking" {
+			t.Fatalf("thinking began without a marker: %#v", out)
+		}
+	}
+}
+
+func TestThinkingMarkersKeepOneBoundedIndexPerSubscription(t *testing.T) {
+	store, key := newContinuity(t)
+	markers, err := translate.NewThinkingMarkers(key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markers.SetMaxPerSubscription(2)
+	mint := func(subscription, encrypted string) string {
+		translator := translate.NewEventTranslator(canonical.PipelineContext{Subscription: subscription}, "gpt",
+			translate.NewToolNameMap(nil), store, key, translate.EventOptions{Markers: markers})
+		signatures := markerSignatures(t, translator, []codex.Frame{
+			frame("response.output_item.done", `"output_index":0,"item":{"id":"r","type":"reasoning","encrypted_content":"`+encrypted+`","summary":[]}`),
+			frame("response.completed", `"response":{"status":"completed","output":[]}`),
+		})
+		return signatures[0]
+	}
+	enterprise := mint("enterprise", "e-cipher")
+	var pro []string
+	for i := 0; i < 5; i++ { // fills and overflows only the Pro index
+		pro = append(pro, mint("pro", fmt.Sprintf("p-cipher-%d", i)))
+	}
+	if markers.Resolve(enterprise, "enterprise") == "" {
+		t.Fatal("Pro traffic evicted an Enterprise marker")
+	}
+	if markers.Resolve(pro[0], "pro") != "" || markers.Resolve(pro[4], "pro") == "" {
+		t.Fatal("Pro index is not bounded FIFO")
 	}
 }

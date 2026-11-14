@@ -17,4 +17,19 @@ func TestRuntimeServerBoundsRequestReadsWithoutBoundingStreamingWrites(t *testin
 	if server.WriteTimeout != 0 {
 		t.Fatalf("streaming response writes are bounded: %s", server.WriteTimeout)
 	}
+	if server.ReadHeaderTimeout != 10*time.Second || server.ReadTimeout != 30*time.Second || server.IdleTimeout != 2*time.Minute {
+		t.Fatalf("timeouts = %s/%s/%s", server.ReadHeaderTimeout, server.ReadTimeout, server.IdleTimeout)
+	}
+	if server.MaxHeaderBytes != 1<<20 {
+		t.Fatalf("MaxHeaderBytes = %d", server.MaxHeaderBytes)
+	}
+	if server.Protocols == nil || !server.Protocols.HTTP1() || server.Protocols.HTTP2() || server.Protocols.UnencryptedHTTP2() {
+		t.Fatalf("protocols = %v, want HTTP/1.1 only", server.Protocols)
+	}
+	if server.TLSNextProto == nil || len(server.TLSNextProto) != 0 {
+		t.Fatal("TLS ALPN HTTP/2 upgrade is not disabled")
+	}
+	if server.ErrorLog == nil {
+		t.Fatal("server uses the unbounded default error log")
+	}
 }

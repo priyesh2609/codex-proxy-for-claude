@@ -50,6 +50,37 @@ func TestDefaultRefreshClientOwnsBoundedTransport(t *testing.T) {
 	}
 }
 
+func TestAcceptanceNoRefreshOne401OneAttempt(t *testing.T) {
+	manager, _, before := credentialManager(t, credentials.Pro)
+	defer before.Destroy()
+	calls := 0
+	var held *credentials.Credential
+	response, err := NewNoRefresh(manager).Do(context.Background(), credentials.Pro, func(_ context.Context, c *credentials.Credential) (*http.Response, error) {
+		calls++
+		held = c
+		return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader("synthetic denied"))}, nil
+	})
+	if err != nil || response == nil || response.StatusCode != 401 || calls != 1 {
+		t.Fatalf("no-refresh must return original 401 after one call: calls=%d err=%v", calls, err)
+	}
+	response.Body.Close()
+	if !bytes.Equal(held.AccessToken, make([]byte, len(held.AccessToken))) || !bytes.Equal(held.RefreshToken, make([]byte, len(held.RefreshToken))) {
+		t.Fatal("credential snapshot retained")
+	}
+	after, err := manager.Snapshot(context.Background(), credentials.Pro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer after.Destroy()
+	if after.Generation != before.Generation || after.Status != before.Status || !bytes.Equal(after.AccessToken, before.AccessToken) {
+		t.Fatal("no-refresh mutated source credential")
+	}
+	calls = 0
+	if _, err := NewNoRefresh(manager).Do(context.Background(), credentials.Enterprise, func(context.Context, *credentials.Credential) (*http.Response, error) { calls++; return nil, nil }); err == nil || calls != 0 {
+		t.Fatal("Enterprise accepted")
+	}
+}
+
 func TestRefreshCopiesProvidedClientAndOverridesOnlyOwnedRedirectPolicy(t *testing.T) {
 	sourceTransport := &http.Transport{ResponseHeaderTimeout: 4 * time.Second, MaxIdleConnsPerHost: 7}
 	allowRedirect := func(*http.Request, []*http.Request) error { return nil }

@@ -1,0 +1,28 @@
+{
+  "status": 200,
+  "body": "{\"a\":42}",
+  "headers": [
+    ["Content-Type", "application/json"],
+    ["Content-Encoding", "identity"],
+    ["X-Multi", "one"],
+    ["X-Multi", "two"]
+  ],
+  "declared_trailers": ["X-Checksum", "Set-Cookie", "Alt-Svc"],
+  "trailers": [
+    ["X-Checksum", "c1"],
+    ["X-Checksum", "c2"],
+    ["Set-Cookie", "t=1"],
+    ["Alt-Svc", "h2=\":1\""]
+  ],
+  "want_headers": [
+    ["Content-Type", "application/json"],
+    ["Content-Encoding", "identity"],
+    ["X-Multi", "one"],
+    ["X-Multi", "two"]
+  ],
+  "want_declared": ["X-Checksum"],
+  "want_trailers": [
+    ["X-Checksum", "c1"],
+    ["X-Checksum", "c2"]
+  ]
+}

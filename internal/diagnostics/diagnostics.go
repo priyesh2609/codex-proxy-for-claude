@@ -3,8 +3,6 @@ package diagnostics
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,13 +21,14 @@ import (
 
 const (
 	maxMissingFields = 64
-	maxToolNames     = 128
 	maxEventBytes    = 64 << 10
 )
 
 type RequestShape struct {
-	BodyBytes                int            `json:"body_bytes"`
-	BodySHA256               string         `json:"body_sha256"`
+	BodyBytes int `json:"body_bytes"`
+	// Deprecated: always empty and never serialized; removed with its last
+	// caller in Tasks 11/15 (spec section 13).
+	BodySHA256               string         `json:"-"`
 	TopLevelKeys             []string       `json:"top_level_keys,omitempty"`
 	Model                    string         `json:"model,omitempty"`
 	Stream                   bool           `json:"stream"`
@@ -50,16 +49,19 @@ type RequestShape struct {
 	ToolOutputBytes          int            `json:"tool_output_bytes"`
 	ReasoningItems           int            `json:"reasoning_items"`
 	ToolDefinitions          int            `json:"tool_definitions"`
-	ToolNames                []string       `json:"tool_names,omitempty"`
-	MissingRequired          []string       `json:"missing_required,omitempty"`
+	// Deprecated: always empty and never serialized; see BodySHA256.
+	ToolNames       []string `json:"-"`
+	MissingRequired []string `json:"missing_required,omitempty"`
 }
 
 type ProviderError struct {
-	Kind    string `json:"kind,omitempty"`
-	Type    string `json:"type,omitempty"`
-	Code    string `json:"code,omitempty"`
-	Param   string `json:"param,omitempty"`
-	Message string `json:"message,omitempty"`
+	Kind  string `json:"kind,omitempty"`
+	Type  string `json:"type,omitempty"`
+	Code  string `json:"code,omitempty"`
+	Param string `json:"param,omitempty"`
+	// Deprecated: arbitrary provider text is never persisted or sent to
+	// Sentry; the field is always cleared and never serialized.
+	Message string `json:"-"`
 }
 
 type StreamFailure struct {
@@ -71,23 +73,115 @@ type StreamFailure struct {
 }
 
 type Event struct {
-	Timestamp    time.Time     `json:"timestamp"`
-	RequestID    string        `json:"request_id"`
-	Subscription string        `json:"subscription,omitempty"`
-	Alias        string        `json:"alias,omitempty"`
-	ActualModel  string        `json:"actual_model,omitempty"`
-	Status       int           `json:"status"`
-	ErrorType    string        `json:"error_type,omitempty"`
-	Diagnostics  []string      `json:"diagnostics,omitempty"`
-	Provider     ProviderError `json:"provider,omitempty"`
-	Stream       StreamFailure `json:"stream,omitempty"`
-	Shape        RequestShape  `json:"request_shape,omitempty"`
+	Timestamp           time.Time           `json:"timestamp"`
+	RequestID           string              `json:"request_id"`
+	Subscription        string              `json:"subscription,omitempty"`
+	Alias               string              `json:"alias,omitempty"`
+	ActualModel         string              `json:"actual_model,omitempty"`
+	Status              int                 `json:"status"`
+	ErrorType           string              `json:"error_type,omitempty"`
+	Diagnostics         []string            `json:"diagnostics,omitempty"`
+	ProviderKind        ProviderKind        `json:"provider_kind,omitempty"`
+	AccountRoute        AccountRoute        `json:"account_route,omitempty"`
+	TransitionDirection TransitionDirection `json:"transition_direction,omitempty"`
+	HandoffOutcome      HandoffOutcome      `json:"handoff_outcome,omitempty"`
+	HandoffFailure      HandoffFailure      `json:"handoff_failure,omitempty"`
+	UpstreamRequestID   string              `json:"upstream_request_id,omitempty"`
+	CommitState         CommitState         `json:"commit_state,omitempty"`
+	TransportOutcome    TransportOutcome    `json:"transport_outcome,omitempty"`
+	ObserverOutcome     ObserverOutcome     `json:"observer_outcome,omitempty"`
+	Provider            ProviderError       `json:"provider,omitempty"`
+	Stream              StreamFailure       `json:"stream,omitempty"`
+	Shape               RequestShape        `json:"request_shape,omitempty"`
 }
+
+// Closed section-13 vocabularies. Each Valid method is the allowlist that
+// sanitizeEvent applies; any other value is dropped, never persisted.
+type ProviderKind string
+
+const (
+	ProviderOpenAI    ProviderKind = "openai"
+	ProviderAnthropic ProviderKind = "anthropic"
+)
+
+type AccountRoute string
+
+const (
+	RoutePro         AccountRoute = "pro"
+	RouteEnterprise  AccountRoute = "enterprise"
+	RouteActiveOAuth AccountRoute = "active-oauth"
+)
+
+type TransitionDirection string
+
+const (
+	TransitionNone              TransitionDirection = "none"
+	TransitionAnthropicToOpenAI TransitionDirection = "anthropic_to_openai"
+	TransitionOpenAIToAnthropic TransitionDirection = "openai_to_anthropic"
+)
+
+type HandoffOutcome string
+
+const (
+	HandoffNotNeeded  HandoffOutcome = "not_needed"
+	HandoffGenerated  HandoffOutcome = "generated"
+	HandoffReused     HandoffOutcome = "reused"
+	HandoffDisabled   HandoffOutcome = "disabled"
+	HandoffFailedOpen HandoffOutcome = "failed_open"
+)
+
+type HandoffFailure string
+
+const (
+	HandoffFailureNone              HandoffFailure = "none"
+	HandoffFailureTimeout           HandoffFailure = "timeout"
+	HandoffFailureCapacity          HandoffFailure = "capacity"
+	HandoffFailureInvalidOutput     HandoffFailure = "invalid_output"
+	HandoffFailureCredentialMissing HandoffFailure = "credential_missing"
+	HandoffFailureProvider          HandoffFailure = "provider"
+	HandoffFailureAnchorMissing     HandoffFailure = "anchor_missing"
+	HandoffFailureAnchorMismatch    HandoffFailure = "anchor_mismatch"
+	HandoffFailureEvicted           HandoffFailure = "evicted"
+	HandoffFailureCanceled          HandoffFailure = "canceled"
+)
+
+type CommitState string
+
+const (
+	CommitPrecommit CommitState = "precommit"
+	CommitCommitted CommitState = "committed"
+)
+
+type TransportOutcome string
+
+const (
+	TransportNotDispatched      TransportOutcome = "not_dispatched"
+	TransportComplete           TransportOutcome = "complete"
+	TransportUpstreamError      TransportOutcome = "upstream_error"
+	TransportConnectError       TransportOutcome = "connect_error"
+	TransportTLSError           TransportOutcome = "tls_error"
+	TransportHeaderTimeout      TransportOutcome = "header_timeout"
+	TransportBodyIdleTimeout    TransportOutcome = "body_idle_timeout"
+	TransportStreamError        TransportOutcome = "stream_error"
+	TransportDownstreamStall    TransportOutcome = "downstream_stall"
+	TransportClientCanceled     TransportOutcome = "client_canceled"
+	TransportAcceptanceConflict TransportOutcome = "acceptance_conflict"
+	TransportCommitInvariant    TransportOutcome = "commit_invariant"
+	TransportInternalPanic      TransportOutcome = "internal_panic"
+)
+
+type ObserverOutcome string
+
+const (
+	ObserverNotApplicable ObserverOutcome = "not_applicable"
+	ObserverRecorded      ObserverOutcome = "recorded"
+	ObserverMissing       ObserverOutcome = "missing"
+	ObserverOverflow      ObserverOutcome = "overflow"
+	ObserverMalformed     ObserverOutcome = "malformed"
+)
 
 func SummarizeResponses(body []byte) (RequestShape, error) {
 	shape := RequestShape{BodyBytes: len(body), InputTypes: make(map[string]int)}
-	digest := sha256.Sum256(body)
-	shape.BodySHA256 = hex.EncodeToString(digest[:])
 	var root map[string]json.RawMessage
 	if json.Unmarshal(body, &root) != nil || root == nil {
 		return RequestShape{}, errors.New("invalid Responses request")
@@ -134,9 +228,6 @@ func SummarizeResponses(body []byte) (RequestShape, error) {
 					if !present(tool, field) {
 						shape.addMissing(fmt.Sprintf("tools[%d].%s", index, field))
 					}
-				}
-				if name := decodedSafeString(tool["name"]); name != "" && len(shape.ToolNames) < maxToolNames {
-					shape.ToolNames = append(shape.ToolNames, name)
 				}
 			}
 		}
@@ -433,6 +524,9 @@ func sentryEvent(event Event) *sentry.Event {
 			"provider_type":  event.Provider.Type,
 			"provider_code":  event.Provider.Code,
 			"provider_param": event.Provider.Param,
+			"provider_kind":  string(event.ProviderKind),
+			"account_route":  string(event.AccountRoute),
+			"transport":      string(event.TransportOutcome),
 		},
 		Contexts: map[string]sentry.Context{"request_diagnostics": contextValue},
 	}
@@ -669,7 +763,7 @@ func sanitizeEvent(event Event, now time.Time) Event {
 	} else {
 		event.Timestamp = event.Timestamp.UTC()
 	}
-	event.RequestID = safeIdentifier(event.RequestID, 128)
+	event.RequestID = safeRequestID(event.RequestID)
 	event.Subscription = safeIdentifier(event.Subscription, 32)
 	event.Alias = safeIdentifier(event.Alias, 128)
 	event.ActualModel = safeIdentifier(event.ActualModel, 128)
@@ -681,15 +775,20 @@ func sanitizeEvent(event Event, now time.Time) Event {
 		}
 	}
 	event.Diagnostics = diagnostics
-	event.Provider.Type = safeIdentifier(event.Provider.Type, 64)
+	event.Provider.Type = safeErrorToken(event.Provider.Type)
 	event.Provider.Kind = safeIdentifier(event.Provider.Kind, 64)
-	event.Provider.Code = safeIdentifier(event.Provider.Code, 64)
+	event.Provider.Code = safeErrorToken(event.Provider.Code)
 	event.Provider.Param = safeParameter(event.Provider.Param)
-	if event.Provider.Code == "missing_required_parameter" && event.Provider.Param != "" {
-		event.Provider.Message = "Missing required parameter: '" + event.Provider.Param + "'."
-	} else {
-		event.Provider.Message = ""
-	}
+	event.Provider.Message = ""
+	event.ProviderKind = keepIf(event.ProviderKind, event.ProviderKind.Valid())
+	event.AccountRoute = keepIf(event.AccountRoute, event.AccountRoute.Valid())
+	event.TransitionDirection = keepIf(event.TransitionDirection, event.TransitionDirection.Valid())
+	event.HandoffOutcome = keepIf(event.HandoffOutcome, event.HandoffOutcome.Valid())
+	event.HandoffFailure = keepIf(event.HandoffFailure, event.HandoffFailure.Valid())
+	event.CommitState = keepIf(event.CommitState, event.CommitState.Valid())
+	event.TransportOutcome = keepIf(event.TransportOutcome, event.TransportOutcome.Valid())
+	event.ObserverOutcome = keepIf(event.ObserverOutcome, event.ObserverOutcome.Valid())
+	event.UpstreamRequestID = safeUpstreamRequestID(event.UpstreamRequestID)
 	event.Stream.LastEvent = safeIdentifier(event.Stream.LastEvent, 128)
 	event.Stream.Frames = nonNegative(event.Stream.Frames)
 	event.Stream.Bytes = nonNegative(event.Stream.Bytes)
@@ -701,24 +800,18 @@ func sanitizeEvent(event Event, now time.Time) Event {
 func sanitizeRequestShape(shape RequestShape) RequestShape {
 	shape.BodyBytes = nonNegative(shape.BodyBytes)
 	shape.RequestedMaxOutputTokens = nonNegativeInt64(shape.RequestedMaxOutputTokens)
-	if len(shape.BodySHA256) != sha256.Size*2 {
-		shape.BodySHA256 = ""
-	} else {
-		for _, character := range shape.BodySHA256 {
-			if !strings.ContainsRune("0123456789abcdef", character) {
-				shape.BodySHA256 = ""
-				break
-			}
-		}
-	}
+	shape.BodySHA256 = ""
+	shape.ToolNames = nil
 	shape.Model = safeIdentifier(shape.Model, 128)
 	shape.ServiceTier = safeIdentifier(shape.ServiceTier, 64)
 	shape.ReasoningEffort = safeIdentifier(shape.ReasoningEffort, 64)
 	shape.TopLevelKeys = sanitizeIdentifiers(shape.TopLevelKeys, 64, maxMissingFields)
-	shape.ToolNames = sanitizeIdentifiers(shape.ToolNames, 128, maxToolNames)
+	// Missing-field markers are our own request-shape paths, including the
+	// non-array markers "input[]" and "tools[]"; the section-13 structural
+	// grammar governs only the upstream error parameter.
 	missing := make([]string, 0, len(shape.MissingRequired))
 	for _, value := range shape.MissingRequired {
-		if safe := safeParameter(value); safe != "" && len(missing) < maxMissingFields {
+		if safe := safeShapePath(value); safe != "" && len(missing) < maxMissingFields {
 			missing = append(missing, safe)
 		}
 	}
@@ -810,7 +903,12 @@ func safeSentryRelease(value string) string {
 	return value
 }
 
+// safeParameter keeps only a structural path: one ASCII identifier followed
+// by at most 16 ".identifier" or "[decimal]" segments, at most 256 bytes.
 func safeParameter(value string) string {
+	if !structuralPath(value) {
+		return ""
+	}
 	safe := safeIdentifier(value, 256)
 	if safe == "" {
 		return ""
@@ -859,3 +957,162 @@ func openAppendRegular(path string) (*os.File, error) {
 	}
 	return file, nil
 }
+
+func (v ProviderKind) Valid() bool { return v == ProviderOpenAI || v == ProviderAnthropic }
+
+func (v AccountRoute) Valid() bool {
+	return v == RoutePro || v == RouteEnterprise || v == RouteActiveOAuth
+}
+
+func (v TransitionDirection) Valid() bool {
+	return v == TransitionNone || v == TransitionAnthropicToOpenAI || v == TransitionOpenAIToAnthropic
+}
+
+func (v HandoffOutcome) Valid() bool {
+	switch v {
+	case HandoffNotNeeded, HandoffGenerated, HandoffReused, HandoffDisabled, HandoffFailedOpen:
+		return true
+	}
+	return false
+}
+
+func (v HandoffFailure) Valid() bool {
+	switch v {
+	case HandoffFailureNone, HandoffFailureTimeout, HandoffFailureCapacity, HandoffFailureInvalidOutput,
+		HandoffFailureCredentialMissing, HandoffFailureProvider, HandoffFailureAnchorMissing,
+		HandoffFailureAnchorMismatch, HandoffFailureEvicted, HandoffFailureCanceled:
+		return true
+	}
+	return false
+}
+
+func (v CommitState) Valid() bool { return v == CommitPrecommit || v == CommitCommitted }
+
+func (v TransportOutcome) Valid() bool {
+	switch v {
+	case TransportNotDispatched, TransportComplete, TransportUpstreamError, TransportConnectError, TransportTLSError,
+		TransportHeaderTimeout, TransportBodyIdleTimeout, TransportStreamError, TransportDownstreamStall,
+		TransportClientCanceled, TransportAcceptanceConflict, TransportCommitInvariant, TransportInternalPanic:
+		return true
+	}
+	return false
+}
+
+func (v ObserverOutcome) Valid() bool {
+	switch v {
+	case ObserverNotApplicable, ObserverRecorded, ObserverMissing, ObserverOverflow, ObserverMalformed:
+		return true
+	}
+	return false
+}
+
+func keepIf[T ~string](value T, valid bool) T {
+	if valid {
+		return value
+	}
+	return ""
+}
+
+// safeErrorToken keeps an upstream error type or code only when it matches
+// [A-Za-z][A-Za-z0-9._:-]* within 64 bytes and carries no credential marker.
+// The marker filter is a deliberate restriction beyond the section-13
+// grammar (pre-existing): it can drop a real code such as invalid_api_key.
+func safeErrorToken(value string) string {
+	if value == "" || len(value) > 64 || !asciiLetter(value[0]) {
+		return ""
+	}
+	for i := 1; i < len(value); i++ {
+		if c := value[i]; !asciiLetter(c) && !asciiDigit(c) && !strings.ContainsRune("._:-", rune(c)) {
+			return ""
+		}
+	}
+	return safeIdentifier(value, 64)
+}
+
+// safeRequestID keeps a local request ID. Local IDs are 26-character
+// Crockford base32 ULIDs, which can contain the "eyj" marker (about one in
+// 1,560), so an exact ULID skips the substring-marker filter; any other value
+// keeps the identifier rules.
+func safeRequestID(value string) string {
+	if len(value) == 26 && strings.Trim(value, "0123456789ABCDEFGHJKMNPQRSTVWXYZ") == "" {
+		return value
+	}
+	return safeIdentifier(value, 128)
+}
+
+// safeUpstreamRequestID keeps exactly the section-13 grammar: 1-128 bytes of
+// [A-Za-z0-9._:-]. The credential-marker filter is deliberately not applied:
+// the charset already excludes "Bearer <token>" forms, and substring markers
+// such as "eyj" would silently drop about one random base62 ID in 1,350.
+func safeUpstreamRequestID(value string) string {
+	if value == "" || len(value) > 128 {
+		return ""
+	}
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; !asciiLetter(c) && !asciiDigit(c) && !strings.ContainsRune("._:-", rune(c)) {
+			return ""
+		}
+	}
+	return value
+}
+
+// safeShapePath keeps a request-shape field path such as "input[2].output"
+// or "tools[]" under the pre-existing identifier and credential-marker rules.
+func safeShapePath(value string) string {
+	safe := safeIdentifier(value, 256)
+	if safe == "" {
+		return ""
+	}
+	lower := strings.ToLower(safe)
+	for _, forbidden := range []string{"authorization", "access_token", "refresh_token", "id_token", "api_key", "apikey"} {
+		if strings.Contains(lower, forbidden) {
+			return ""
+		}
+	}
+	return safe
+}
+
+func structuralPath(value string) bool {
+	if value == "" || len(value) > 256 {
+		return false
+	}
+	i := 0
+	identifier := func() bool {
+		if i >= len(value) || !(asciiLetter(value[i]) || value[i] == '_') {
+			return false
+		}
+		for i++; i < len(value) && (asciiLetter(value[i]) || asciiDigit(value[i]) || value[i] == '_'); i++ {
+		}
+		return true
+	}
+	if !identifier() {
+		return false
+	}
+	for segments := 0; i < len(value); segments++ {
+		if segments == 16 {
+			return false
+		}
+		switch value[i] {
+		case '.':
+			i++
+			if !identifier() {
+				return false
+			}
+		case '[':
+			start := i + 1
+			for i = start; i < len(value) && asciiDigit(value[i]); i++ {
+			}
+			if i == start || i >= len(value) || value[i] != ']' {
+				return false
+			}
+			i++
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLetter(c byte) bool { return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' }
+
+func asciiDigit(c byte) bool { return c >= '0' && c <= '9' }

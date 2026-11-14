@@ -36,6 +36,13 @@ func TestCheckedInConfigIsCompleteAndDualSubscription(t *testing.T) {
 	if got := cfg.Aliases["gpt"].Targets[1].Weight; got != 0 {
 		t.Fatalf("standby weight = %d, want 0", got)
 	}
+	defaults := defaultFixture(t)
+	if !reflect.DeepEqual(cfg.Anthropic, defaults.Anthropic) || !reflect.DeepEqual(cfg.Handoff, defaults.Handoff) || cfg.Settings.ProtectedRequestSlots != 12 || cfg.Settings.MaxInboundConnections != 128 {
+		t.Fatal("checked-in resource defaults drifted")
+	}
+	if n, e := cfg.RetainedBufferBytes(); e != nil || n != 534749184 {
+		t.Fatalf("checked-in envelope %d %v", n, e)
+	}
 }
 
 func TestLoadNormalizesBareAliasTargets(t *testing.T) {
@@ -300,7 +307,7 @@ func TestParseDuration(t *testing.T) {
 }
 
 func TestApplyEnvironmentOverridesMaxRequestBodyStrictly(t *testing.T) {
-	cfg := config.Config{Settings: config.Settings{MaxRequestBody: 10_485_760}}
+	cfg := defaultFixture(t)
 	lookup := func(name string) (string, bool) {
 		if name == "MAX_REQUEST_BODY" {
 			return "2048", true
@@ -318,5 +325,57 @@ func TestApplyEnvironmentOverridesMaxRequestBodyStrictly(t *testing.T) {
 	_, err = config.ApplyEnvironment(cfg, func(string) (string, bool) { return "unlimited", true })
 	if err == nil {
 		t.Fatal("invalid MAX_REQUEST_BODY succeeded")
+	}
+}
+
+func TestConfigurationFileBoundedStrictSingleDocument(t *testing.T) {
+	prefix := "{}\n#"
+	doc := prefix + strings.Repeat("x", int(config.MaxConfigurationBytes)-len(prefix))
+	if _, err := config.Load(writeConfig(t, doc)); err != nil {
+		t.Fatalf("exact limit: %v", err)
+	}
+	if _, err := config.Load(writeConfig(t, doc+"x")); err == nil || !strings.Contains(err.Error(), "8 MiB") {
+		t.Fatalf("over limit: %v", err)
+	}
+	for _, doc := range []string{"{}\n---\n{}\n", "{}\n---\n", "{}\nunknown: 1\n"} {
+		if _, err := config.Load(writeConfig(t, doc)); err == nil {
+			t.Fatalf("accepted %q", doc)
+		}
+	}
+}
+
+func TestEnvironmentRevalidatesWholeConfiguration(t *testing.T) {
+	for _, value := range []string{"0", "-1", "67108865", "11534336", "bad"} {
+		c := defaultFixture(t)
+		if _, err := config.ApplyEnvironment(c, func(string) (string, bool) { return value, true }); err == nil {
+			t.Errorf("accepted %q", value)
+		}
+	}
+	for _, present := range []bool{false, true} {
+		c := defaultFixture(t)
+		c.Handoff.MaxConcurrency = 0
+		if _, err := config.ApplyEnvironment(c, func(string) (string, bool) { return "", present }); err == nil {
+			t.Fatal("empty override bypassed whole config validation")
+		}
+	}
+	c := defaultFixture(t)
+	got, err := config.ApplyEnvironment(c, func(string) (string, bool) { return "", false })
+	if err != nil || !reflect.DeepEqual(got, c) {
+		t.Fatal("absent override changed valid config")
+	}
+}
+
+func TestMultiProviderProgrammaticZerosAreInvalid(t *testing.T) {
+	for _, mutate := range []func(*config.Config){func(c *config.Config) { *c = config.Config{} }, func(c *config.Config) { c.Anthropic = config.Anthropic{} }, func(c *config.Config) { c.Handoff = config.Handoff{} }, func(c *config.Config) { c.Settings.ProtectedRequestSlots = 0 }} {
+		c := defaultFixture(t)
+		mutate(&c)
+		if c.Validate() == nil {
+			t.Fatal("programmatic zeros accepted")
+		}
+	}
+	c := defaultFixture(t)
+	c.Subscriptions = []config.Subscription{{Name: "pro", Type: "chatgpt_codex", ConcurrencyLimit: 0, RPMLimit: 0}}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -78,6 +78,50 @@ func TestIssueStoresOnlyHashAndListsMaskedIdentity(t *testing.T) {
 	}
 }
 
+func TestIssueSecretDestructiveOwnershipAndLegacyParity(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := New(db)
+	attributes := Attributes{User: "operator", Device: "fixture", Application: "phase0", PinSubscription: "pro"}
+	secret, err := svc.IssueSecret(ctx, attributes)
+	if err != nil {
+		t.Fatalf("owned key issuance failed: %v", err)
+	}
+	defer secret.Destroy()
+	if len(secret.Bytes) != 36 || !bytes.HasPrefix(secret.Bytes, []byte("cdx_")) {
+		t.Fatal("invalid secret shape")
+	}
+	if strings.Contains(fmt.Sprintf("%v %#v", secret, secret), string(secret.Bytes)) {
+		t.Fatal("format exposes secret")
+	}
+	encoded, err := json.Marshal(secret)
+	if err != nil || bytes.Contains(encoded, secret.Bytes) {
+		t.Fatal("JSON exposes secret")
+	}
+	r, err := svc.Lookup(ctx, string(secret.Bytes))
+	if err != nil || r == nil || r.ID != secret.ID {
+		t.Fatal("owned key not authenticatable")
+	}
+	alias := secret.Bytes
+	secret.Destroy()
+	secret.Destroy()
+	if len(secret.Bytes) != 0 || !bytes.Equal(alias, make([]byte, len(alias))) {
+		t.Fatal("destroy did not overwrite original allocation")
+	}
+	legacy, err := svc.Issue(ctx, attributes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err = svc.Lookup(ctx, legacy.Plaintext)
+	if err != nil || r == nil || r.ID != legacy.ID {
+		t.Fatal("legacy API changed")
+	}
+}
+
 func TestRevokeMakesLookupFailAndPinIsMetadataOnly(t *testing.T) {
 	ctx := context.Background()
 	database, err := store.Open(t.TempDir())

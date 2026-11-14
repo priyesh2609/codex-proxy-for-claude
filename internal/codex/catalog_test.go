@@ -341,3 +341,65 @@ func TestCatalogClosedDatabaseFailsWithoutChangingMemory(t *testing.T) {
 		t.Fatalf("failed persistence changed in-memory catalog: %#v", got)
 	}
 }
+
+func TestCatalogPublishesConsistentVersionedPairsToSubscribers(t *testing.T) {
+	database, _, _ := testManager(t)
+	catalog, err := NewCatalog(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial := catalog.Publication(); initial.Version != 0 || len(initial.Models) != 0 {
+		t.Fatalf("initial publication=%#v", initial)
+	}
+	var received []CatalogPublication
+	stop := catalog.Subscribe(func(publication CatalogPublication) { received = append(received, publication) })
+	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{{ID: "pro-a", SupportedReasoningEfforts: []string{"low"}}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.Replace(context.Background(), credentials.Enterprise, []Model{{ID: "ent-a"}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{{ID: "pro-a"}, {ID: "pro-a"}}, now); err == nil {
+		t.Fatal("duplicate replacement accepted")
+	}
+	if len(received) != 2 || received[0].Version != 1 || received[1].Version != 2 {
+		t.Fatalf("publications=%#v", received)
+	}
+	if got := received[0].Models; len(got[credentials.Pro]) != 1 || got[credentials.Enterprise] != nil {
+		t.Fatalf("first publication=%#v", got)
+	}
+	if got := received[1].Models; got[credentials.Pro][0].ID != "pro-a" || got[credentials.Enterprise][0].ID != "ent-a" {
+		t.Fatalf("second publication is not the consistent pair: %#v", got)
+	}
+	received[1].Models[credentials.Pro][0].SupportedReasoningEfforts[0] = "ultra"
+	if got := catalog.Publication(); got.Version != 2 || got.Models[credentials.Pro][0].SupportedReasoningEfforts[0] != "low" {
+		t.Fatalf("publication borrowed catalogue storage: %#v", got)
+	}
+	stop()
+	if err := catalog.Replace(context.Background(), credentials.Enterprise, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(received) != 2 || catalog.Publication().Version != 3 {
+		t.Fatalf("unsubscribed callback still invoked or version not advanced: %d", len(received))
+	}
+}
+
+func TestCatalogFailedReplaceDoesNotPublish(t *testing.T) {
+	database, _, _ := testManager(t)
+	catalog, err := NewCatalog(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	catalog.Subscribe(func(CatalogPublication) { calls++ })
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.Replace(context.Background(), credentials.Pro, []Model{{ID: "m"}}, time.Now()); err == nil {
+		t.Fatal("closed database replacement succeeded")
+	}
+	if calls != 0 || catalog.Publication().Version != 0 {
+		t.Fatalf("failed replacement published: calls=%d", calls)
+	}
+}

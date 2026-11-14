@@ -48,3 +48,25 @@ file was copied verbatim from
   controller. Task 1 performs no live network or auth-file access. The
   illustrative `gpt-5.5` config targets remain placeholders until Task 2
   freezes the Pro and Enterprise model IDs.
+
+## Multi-provider gateway execution freeze
+
+The multi-provider gateway design is frozen at SHA-256
+`68a019565ec61e2c609b6a3db592105a8e1e2a781cb956c26972f08b424dde87`.
+Its status header is historical and non-normative; this owner decision and the
+frozen execution plan control implementation. The owner directed amendment
+S109 (migration-12 NULL-safe checks) on 2026-09-27; it superseded the prior
+design digest `ebe50b21bda5d5ac50ddf08f577108085acc33758b6636d0c0cc039f21920f86`
+after a whole-document R1–R14 pass recorded in the review record. Amendment
+S111 (historical hello-preflight endpoints) superseded
+`4e722c8b6af5e202bfd41f35e1ee1522b0e8c3731680fdea7c896ffa720dd79d` the same way,
+and amendment S112 (provider-normalized cache-hit ratio) superseded `e74b68529dbdd029881993b81c81184be79486a6feae7e42f170a1523b9dd314`.
+
+- No Enterprise live inference is authorized.
+- Pro auth is read-only.
+- Isolated ports are required; port 10001 is forbidden for this work.
+- No global settings mutation is authorized.
+- The reviewed execution plan is frozen at SHA-256
+  `3684dac9dda85b288270b223043ee9fdd3b069e1b6185bb934f3ca79f47adbf0` and
+  its review record is frozen at SHA-256
+  `f65c737ea8105838e418ab204f46ca001a32b0438b609b9809966a0c69c5e63a`.

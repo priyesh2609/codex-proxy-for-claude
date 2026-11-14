@@ -17,6 +17,7 @@ import (
 	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/surface"
@@ -126,7 +127,7 @@ func TestSessionHeaderRejectsMalformedValuesBeforeStatefulUse(t *testing.T) {
 			}
 			h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
 			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
-			request.Header.Set("x-api-key", h.token)
+			setTestAuth(request, path, h.token)
 			request.Header.Set("content-type", "application/json")
 			request.Header.Set("x-claude-code-session-id", strings.Repeat("credential-shaped-session", 64))
 			response := httptest.NewRecorder()
@@ -163,7 +164,7 @@ func TestSessionHeaderRejectsMultipleValues(t *testing.T) {
 	}
 	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
-	request.Header.Set("x-api-key", h.token)
+	request.Header.Set(httpserver.LocalKeyHeader, h.token)
 	request.Header.Set("content-type", "application/json")
 	request.Header["X-Claude-Code-Session-Id"] = []string{
 		"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
@@ -190,7 +191,7 @@ func TestSessionHeaderCanonicalizesUUIDBeforeAffinityCacheLogAndUpstream(t *test
 	}
 	h := newHarnessWith(t, testConfig(), testCatalogs(), clients)
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"hi"}]}`))
-	request.Header.Set("x-api-key", h.token)
+	request.Header.Set(httpserver.LocalKeyHeader, h.token)
 	request.Header.Set("content-type", "application/json")
 	request.Header.Set("x-claude-code-session-id", strings.ToUpper(canonicalSession))
 	response := httptest.NewRecorder()
@@ -340,7 +341,7 @@ func TestOverflowRebuildsRequestAndDropsCrossSubscriptionContinuity(t *testing.T
 	}
 	body := []byte(`{"model":"gpt","stream":false,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"summary","signature":"` + signature + `"}]},{"role":"user","content":"again"}]}`)
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(string(body)))
-	request.Header.Set("x-api-key", h.token)
+	request.Header.Set(httpserver.LocalKeyHeader, h.token)
 	request.Header.Set("content-type", "application/json")
 	request.Header.Set("x-claude-code-session-id", "00000000-0000-4000-8000-000000000010")
 	response := httptest.NewRecorder()
@@ -410,7 +411,7 @@ FROM request_log l JOIN usage_records u ON u.request_id=l.request_id`).Scan(
 	}
 	affinitySize := h.affinity.Len()
 	countRequest := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages/count_tokens", strings.NewReader(`{"model":"gpt","messages":[{"role":"user","content":"same session"}]}`))
-	countRequest.Header.Set("x-api-key", h.token)
+	countRequest.Header.Set(httpserver.LocalKeyHeader, h.token)
 	countRequest.Header.Set("content-type", "application/json")
 	countRequest.Header.Set("x-claude-code-session-id", "00000000-0000-4000-8000-000000000010")
 	countResponse := httptest.NewRecorder()
@@ -995,7 +996,7 @@ func TestDownstreamWriteAndFlushFailuresNeverOverflowOrStrike(t *testing.T) {
 			writer := &failingResponseWriter{remaining: test.remaining, writeErr: test.writeErr, flushErr: test.flushErr}
 			body := fmt.Sprintf(`{"model":"gpt","stream":%t,"messages":[{"role":"user","content":"hi"}]}`, test.stream)
 			request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(body))
-			request.Header.Set("x-api-key", h.token)
+			request.Header.Set(httpserver.LocalKeyHeader, h.token)
 			request.Header.Set("content-type", "application/json")
 			h.handler.ServeHTTP(writer, request)
 			if enterpriseCalls != 0 || h.breaker.StrikeCount() != 0 {
@@ -1083,3 +1084,26 @@ func TestMissingRequiredParameterReturnsSafeParamAndCorrelationID(t *testing.T) 
 
 var _ = router.FailureTransport
 var _ = errors.Is
+
+// An empty POST reaches the surface as http.NoBody with no body view; like
+// every other unparseable body it is a 400 invalid_request_error that keeps
+// its X-Request-ID, never a recovered nil-view panic answered as a 500.
+// harness.request cannot express this: bytes.NewReader(nil) is not NoBody.
+func TestEmptyBodyMessagesAndCountAreInvalidRequests(t *testing.T) {
+	h := newHarness(t, testConfig(), testCatalogs())
+	for _, path := range []string{
+		"/s/pro/anthropic/v1/messages", "/s/pro/anthropic/v1/messages/count_tokens",
+		"/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens",
+	} {
+		request := httptest.NewRequest(http.MethodPost, path, nil)
+		request.Body, request.ContentLength = http.NoBody, 0
+		setTestAuth(request, path, h.token)
+		response := httptest.NewRecorder()
+		h.handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"invalid_request_error"`) ||
+			response.Header().Get("X-Request-ID") == "" {
+			t.Fatalf("%s with an empty body: status=%d request-id=%q body=%s", path, response.Code,
+				response.Header().Get("X-Request-ID"), response.Body.String())
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/httpserver"
 )
 
 func TestEveryAnthropicAttemptGetsOneFinalAuditRow(t *testing.T) {
@@ -65,7 +66,7 @@ func TestProtectedBodyLimitRunsAfterKeyAndReturnsNativeEnvelope(t *testing.T) {
 	cfg.Settings.MaxRequestBody = 8
 	h := newHarness(t, cfg, testCatalogs())
 	request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", bytes.NewBufferString(strings.Repeat("x", 9)))
-	request.Header.Set("x-api-key", h.token)
+	request.Header.Set(httpserver.LocalKeyHeader, h.token)
 	request.Header.Set("content-type", "application/json")
 	response := httptest.NewRecorder()
 	h.handler.ServeHTTP(response, request)

@@ -1,0 +1,11 @@
+{
+  "data": [
+    {"type": "model", "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5", "created_at": "2025-09-29T00:00:00Z", "extra": {"nested": [1, 2, {"k": "v"}]}},
+    {"type": "model", "id": "claude-opus-4-1", "display_name": "Claude Opus 4.1", "created_at": "2025-08-05T00:00:00Z"},
+    {"id": "claude-haiku-4-5", "type": "model", "display_name": "Claude Haiku \u00e9 4.5", "unknown_number": -1.5e3}
+  ],
+  "has_more": false,
+  "first_id": "claude-sonnet-4-5",
+  "last_id": "claude-haiku-4-5",
+  "unknown_root_extension": {"discarded": true}
+}

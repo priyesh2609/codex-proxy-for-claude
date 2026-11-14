@@ -1,12 +1,9 @@
 package httpserver
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -29,13 +26,20 @@ func NewHandler(statuses *health.Registry, maxRequestBody int64) http.Handler {
 }
 
 type HandlerOptions struct {
-	Keys            keyLookup
+	Keys keyLookup
+	// Anthropic serves every protected route. It receives each protected
+	// request after the single bounded outer body read: r.Body is
+	// http.NoBody and BodyFromContext is the only source of the body, so
+	// pinned and unpinned adapters never re-read or copy it wholesale.
 	Anthropic       http.Handler
 	Recorder        *meter.Recorder
 	RuntimeEvidence *RuntimeEvidence
 	BreakerSnapshot func() map[router.TargetID]router.CircuitSnapshot
 	BreakerTargets  []router.TargetID
 	RequestComplete func(RequestCompletion)
+	// ProtectedSlots bounds concurrently admitted protected POST requests;
+	// zero selects the configuration default.
+	ProtectedSlots int
 }
 
 // RequestCompletion is a bounded, secret-free event emitted exactly once for
@@ -296,46 +300,20 @@ func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, opti
 		mux.Handle("/s/pro/anthropic/", options.Anthropic)
 		mux.Handle("/s/enterprise/anthropic/", options.Anthropic)
 	}
-	chain := withBodyLimit(maxRequestBody, options.Recorder, mux)
+	slots := options.ProtectedSlots
+	if slots <= 0 {
+		slots = defaultProtectedSlots
+	}
+	// Admission order (spec section 11.1): local key, then one protected slot,
+	// then the single bounded body read, whose context view is the only body
+	// the Anthropic handler sees. Recovery sits inside the audit
+	// fallback so a precommit panic is audited as its fixed 500.
+	chain := withProtectedBody(maxRequestBody, options.Recorder, mux)
+	chain = withProtectedSlots(make(chan struct{}, slots), options.Recorder, chain)
 	chain = withClientKey(options.Keys, options.Recorder, chain)
+	chain = withRecovery(chain)
 	chain = withAuditFallback(options.Recorder, options.RequestComplete, chain)
 	return withRuntimeEvidence(options.RuntimeEvidence, withRequestID(chain))
-}
-
-func withClientKey(keys keyLookup, recorder *meter.Recorder, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isProtectedAnthropicPath(r.URL.Path) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		token, ok := clientKeyToken(r.Header)
-		if !ok || keys == nil {
-			writeAuthenticationError(w)
-			recordAudit(r, recorder, nil, nil, http.StatusUnauthorized, meter.OriginGateway, "authentication_error", nil)
-			return
-		}
-		if r.Context().Err() != nil {
-			writeClientCanceled(w)
-			recordAudit(r, recorder, nil, nil, 499, meter.OriginClient, "client_canceled", nil)
-			return
-		}
-		record, err := keys.Lookup(r.Context(), token)
-		if r.Context().Err() != nil {
-			writeClientCanceled(w)
-			recordAudit(r, recorder, nil, nil, 499, meter.OriginClient, "client_canceled", nil)
-			return
-		}
-		if err != nil || record == nil {
-			writeAuthenticationError(w)
-			recordAudit(r, recorder, nil, nil, http.StatusUnauthorized, meter.OriginGateway, "authentication_error", nil)
-			return
-		}
-		ctx := context.WithValue(r.Context(), clientKeyContextKey{}, record)
-		if audit, ok := r.Context().Value(requestAuditContextKey{}).(*requestAudit); ok && audit != nil {
-			audit.key.Store(record)
-		}
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
 }
 
 func writeClientCanceled(w http.ResponseWriter) {
@@ -387,19 +365,6 @@ func CanonicalAnthropicEndpoint(path string) (string, bool) {
 	return "", false
 }
 
-func clientKeyToken(header http.Header) (string, bool) {
-	canonical := http.CanonicalHeaderKey("x-api-key")
-	if _, present := header[canonical]; present {
-		token := header.Get(canonical)
-		return token, token != ""
-	}
-	parts := strings.Fields(header.Get("Authorization"))
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", false
-	}
-	return parts[1], parts[1] != ""
-}
-
 func writeAuthenticationError(w http.ResponseWriter) {
 	writeJSON(w, http.StatusUnauthorized, struct {
 		Type  string `json:"type"`
@@ -414,58 +379,6 @@ func writeAuthenticationError(w http.ResponseWriter) {
 			Message string `json:"message"`
 		}{Type: "authentication_error", Message: "invalid api key"},
 	})
-}
-
-func WithBodyLimit(limit int64, next http.Handler) http.Handler {
-	return withBodyLimit(limit, nil, next)
-}
-
-func withBodyLimit(limit int64, recorder *meter.Recorder, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body == nil {
-			next.ServeHTTP(w, r)
-			return
-		}
-		if r.ContentLength > limit {
-			writeBodyLimitError(w, r)
-			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), bodyLimitStatus(r), meter.OriginGateway, "invalid_request_error", nil)
-			return
-		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-		_ = r.Body.Close()
-		if err != nil {
-			if r.Context().Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				zeroBytes(body)
-				writeClientCanceled(w)
-				recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), 499, meter.OriginClient, "client_canceled", nil)
-				return
-			}
-			zeroBytes(body)
-			writeBodyReadError(w, r)
-			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), http.StatusBadRequest, meter.OriginGateway, "invalid_request_error", nil)
-			return
-		}
-		if r.Context().Err() != nil {
-			zeroBytes(body)
-			writeClientCanceled(w)
-			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), 499, meter.OriginClient, "client_canceled", nil)
-			return
-		}
-		if int64(len(body)) > limit {
-			zeroBytes(body)
-			writeBodyLimitError(w, r)
-			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), bodyLimitStatus(r), meter.OriginGateway, "invalid_request_error", nil)
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		next.ServeHTTP(w, r)
-	})
-}
-
-func zeroBytes(value []byte) {
-	for index := range value {
-		value[index] = 0
-	}
 }
 
 func writeBodyLimitError(w http.ResponseWriter, r *http.Request) {
@@ -533,6 +446,11 @@ func (w *auditResponseWriter) Flush() {
 	}
 }
 
+// Unwrap exposes the underlying writer to http.ResponseController so relays
+// can set per-write deadlines and abort a committed response through the
+// audit wrapper.
+func (w *auditResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *auditResponseWriter) FlushError() error {
 	if w.status == 0 {
 		w.status = http.StatusOK
@@ -554,6 +472,23 @@ func withAuditFallback(recorder *meter.Recorder, complete func(RequestCompletion
 			return
 		}
 		capture := &auditResponseWriter{ResponseWriter: w}
+		// A post-commit panic unwinds as http.ErrAbortHandler from recovery;
+		// audit it (as its committed status) and emit its completion before
+		// letting it abort the connection, so every protected request still
+		// gets one row and exactly one RequestCompletion.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				status := capture.status
+				if status == 0 {
+					status = http.StatusInternalServerError
+				}
+				if !RequestLogged(r.Context()) {
+					recordAudit(r, recorder, clientKeyOrAudit(r), resolvedAuditSubscription(r), status, meter.OriginGateway, "api_error", nil)
+				}
+				emitRequestCompletion(r, complete, status, "api_error")
+				panic(recovered)
+			}
+		}()
 		next.ServeHTTP(capture, r)
 		status := capture.status
 		if status == 0 {
@@ -563,27 +498,38 @@ func withAuditFallback(recorder *meter.Recorder, complete func(RequestCompletion
 			errorType := auditErrorType(status)
 			recordAudit(r, recorder, clientKeyOrAudit(r), resolvedAuditSubscription(r), status, meter.OriginGateway, errorType, nil)
 		}
-		if complete == nil {
-			return
-		}
-		event := auditSnapshot(r.Context())
-		event.RequestID, _ = RequestIDFromContext(r.Context())
-		if event.Status == 0 {
-			event.Status = status
-		}
-		if event.ErrorType == "" && event.Status >= 400 {
-			event.ErrorType = auditErrorType(event.Status)
-		}
-		if event.Subscription == "" {
-			if subscription := pathSubscription(r.URL.Path); subscription != nil {
-				event.Subscription = string(*subscription)
-			}
-		}
-		func() {
-			defer func() { _ = recover() }()
-			complete(event)
-		}()
+		emitRequestCompletion(r, complete, status, "")
 	})
+}
+
+// emitRequestCompletion delivers the request's single RequestCompletion. A
+// panicking consumer never changes the response. fallbackErrorType names a
+// failure the audit did not record (api_error for a post-commit panic, whose
+// committed status can be 200); otherwise a 4xx/5xx status maps to its type.
+func emitRequestCompletion(r *http.Request, complete func(RequestCompletion), status int, fallbackErrorType string) {
+	if complete == nil {
+		return
+	}
+	event := auditSnapshot(r.Context())
+	event.RequestID, _ = RequestIDFromContext(r.Context())
+	if event.Status == 0 {
+		event.Status = status
+	}
+	if event.ErrorType == "" {
+		event.ErrorType = fallbackErrorType
+	}
+	if event.ErrorType == "" && event.Status >= 400 {
+		event.ErrorType = auditErrorType(event.Status)
+	}
+	if event.Subscription == "" {
+		if subscription := pathSubscription(r.URL.Path); subscription != nil {
+			event.Subscription = string(*subscription)
+		}
+	}
+	func() {
+		defer func() { _ = recover() }()
+		complete(event)
+	}()
 }
 
 func resolvedAuditSubscription(r *http.Request) *credentials.Subscription {

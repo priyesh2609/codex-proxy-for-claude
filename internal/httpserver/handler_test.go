@@ -149,10 +149,10 @@ func TestAnthropicRoutesRequireClientKeyWithHeaderPriority(t *testing.T) {
 		assertAuthenticationError(t, response)
 	}
 
-	withAPIKey := httptest.NewRequest(http.MethodGet, "/anthropic/v1/models", nil)
-	withAPIKey.Header.Set("x-api-key", issued.Plaintext)
+	apiKey := httptest.NewRequest(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
+	apiKey.Header.Set("x-api-key", issued.Plaintext)
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, withAPIKey)
+	handler.ServeHTTP(response, apiKey)
 	if response.Code == http.StatusUnauthorized {
 		t.Fatal("valid x-api-key was rejected")
 	}
@@ -165,7 +165,7 @@ func TestAnthropicRoutesRequireClientKeyWithHeaderPriority(t *testing.T) {
 		t.Fatal("valid bearer key was rejected")
 	}
 
-	priority := httptest.NewRequest(http.MethodGet, "/anthropic/v1/models", nil)
+	priority := httptest.NewRequest(http.MethodGet, "/s/pro/anthropic/v1/models", nil)
 	priority.Header.Set("x-api-key", "invalid")
 	priority.Header.Set("Authorization", "Bearer "+issued.Plaintext)
 	response = httptest.NewRecorder()
@@ -404,5 +404,65 @@ func TestBodyLimitRejectsOversizedRequestBeforeHandler(t *testing.T) {
 	}
 	if called {
 		t.Fatal("downstream handler was called for oversized body")
+	}
+}
+
+type deliveredReader struct {
+	reader    io.Reader
+	delivered int
+}
+
+func (d *deliveredReader) Read(p []byte) (int, error) {
+	n, err := d.reader.Read(p)
+	d.delivered += n
+	return n, err
+}
+
+// TestProtectedRoutesHandOnlyTheContextBodyViewDownstream proves that both
+// pinned and unpinned protected routes read the request body from the
+// connection exactly once and hand the Anthropic surface only the context
+// BodyView: r.Body is http.NoBody, so no adapter can re-read or copy it.
+func TestProtectedRoutesHandOnlyTheContextBodyViewDownstream(t *testing.T) {
+	database, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	keys := clientkeys.New(database)
+	issued, err := keys.Issue(context.Background(), clientkeys.Attributes{
+		User: "operator", Device: "laptop", Application: "claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawNoBody bool
+	var viewed []byte
+	surface := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawNoBody = r.Body == http.NoBody
+		view, ok := httpserver.BodyFromContext(r.Context())
+		if !ok {
+			t.Error("protected request carries no body view")
+			return
+		}
+		viewed, _ = io.ReadAll(view.Reader())
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{Keys: keys, Anthropic: surface})
+	const payload = `{"model":"m","messages":[]}`
+	for _, route := range []struct{ path, header string }{
+		{"/anthropic/v1/messages", httpserver.LocalKeyHeader},
+		{"/s/pro/anthropic/v1/messages", "x-api-key"},
+		{"/s/enterprise/anthropic/v1/messages/count_tokens", "x-api-key"},
+	} {
+		sawNoBody, viewed = false, nil
+		source := &deliveredReader{reader: strings.NewReader(payload)}
+		request := httptest.NewRequest(http.MethodPost, route.path, source)
+		request.Header.Set(route.header, issued.Plaintext)
+		request.Header.Set("content-type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusNoContent || !sawNoBody || string(viewed) != payload || source.delivered != len(payload) {
+			t.Fatalf("%s: status=%d noBody=%v viewed=%q delivered=%d", route.path, response.Code, sawNoBody, viewed, source.delivered)
+		}
 	}
 }

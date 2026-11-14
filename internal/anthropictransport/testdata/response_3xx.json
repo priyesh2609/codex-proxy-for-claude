@@ -1,0 +1,15 @@
+{
+  "status": 307,
+  "body": "{\"type\":\"error\",\"error\":{\"type\":\"redirect\",\"message\":\"moved\"}}",
+  "headers": [
+    ["Content-Type", "application/json"],
+    ["Location", "ATTACKER/steal"],
+    ["Refresh", "0; url=ATTACKER/refresh"],
+    ["Alt-Svc", "h2=\"ATTACKER_HOSTPORT\"; ma=86400"],
+    ["X-Kept", "yes"]
+  ],
+  "want": [
+    ["Content-Type", "application/json"],
+    ["X-Kept", "yes"]
+  ]
+}

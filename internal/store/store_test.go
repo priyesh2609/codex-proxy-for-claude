@@ -211,7 +211,8 @@ FROM request_log WHERE request_id = 'legacy-request'`).Scan(
 	}
 	if user != "legacy-user" || device != "legacy-device" || application != "legacy-app" || subscription != "pro" ||
 		sessionID != "legacy-session" || promptCacheKey != "legacy-cache" || cacheRead != 4 || cacheWrite != 2 ||
-		affinityTarget != "pro:gpt-5.5" || status != 200 || errorType != "legacy-error" || upstreamEndpoint != "/legacy-upstream" {
+		affinityTarget != "pro:gpt-5.5" || status != 200 || errorType != "legacy-error" ||
+		upstreamEndpoint != "https://chatgpt.com/backend-api/codex/responses" {
 		t.Fatalf("legacy request_log row changed during migration: user=%q device=%q application=%q subscription=%q session=%q cache=%q read=%d write=%d affinity=%q status=%d error=%q upstream=%q",
 			user, device, application, subscription, sessionID, promptCacheKey, cacheRead, cacheWrite, affinityTarget, status, errorType, upstreamEndpoint)
 	}
@@ -221,30 +222,35 @@ FROM request_log WHERE request_id = 'legacy-request'`).Scan(
 			t.Errorf("request_log.%s remained NOT NULL", column)
 		}
 	}
-	var indexCount, migrationCount int
-	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='request_log_ts'").Scan(&indexCount); err != nil {
+	// Schema 12 rebuilt request_log after migration 4: the legacy
+	// request_log_ts index is replaced by the migration-12 index set.
+	var legacyIndex, retentionIndex, migrationCount int
+	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='request_log_ts'").Scan(&legacyIndex); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM schema_migrations WHERE version=4").Scan(&migrationCount); err != nil {
+	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='request_log_ts_request_id'").Scan(&retentionIndex); err != nil {
 		t.Fatal(err)
 	}
-	if indexCount != 1 || migrationCount != 1 {
-		t.Fatalf("post-migration index/ledger counts = %d/%d, want 1/1", indexCount, migrationCount)
+	if err := database.QueryRowContext(context.Background(), "SELECT count(*) FROM schema_migrations WHERE version IN (4, 12)").Scan(&migrationCount); err != nil {
+		t.Fatal(err)
+	}
+	if legacyIndex != 0 || retentionIndex != 1 || migrationCount != 2 {
+		t.Fatalf("post-migration legacy/retention index and ledger counts = %d/%d/%d, want 0/1/2", legacyIndex, retentionIndex, migrationCount)
 	}
 
 	if _, err := database.ExecContext(context.Background(), `
-INSERT INTO request_log(request_id, ts, surface, origin, status, incoming_endpoint)
-VALUES ('pre-auth', '2026-09-17T00:00:00Z', 'anthropic', 'gateway', 401, '/anthropic/v1/messages')`); err != nil {
+INSERT INTO request_log(request_id, ts, surface, origin, status, incoming_endpoint, request_kind)
+VALUES ('pre-auth', '2026-09-17T00:00:00Z', 'anthropic', 'gateway', 401, '/anthropic/v1/messages', 'inference')`); err != nil {
 		t.Fatalf("all-null pre-auth identity rejected: %v", err)
 	}
 	if _, err := database.ExecContext(context.Background(), `
-INSERT INTO request_log(request_id, ts, user, surface, origin, status, incoming_endpoint)
-VALUES ('partial-identity', '2026-09-17T00:00:00Z', 'u', 'anthropic', 'gateway', 401, '/anthropic/v1/messages')`); err == nil {
+INSERT INTO request_log(request_id, ts, user, surface, origin, status, incoming_endpoint, request_kind)
+VALUES ('partial-identity', '2026-09-17T00:00:00Z', 'u', 'anthropic', 'gateway', 401, '/anthropic/v1/messages', 'inference')`); err == nil {
 		t.Fatal("partial request identity bypassed request_log constraint")
 	}
 	if _, err := database.ExecContext(context.Background(), `
-INSERT INTO request_log(request_id, ts, user, device, application, subscription, surface, origin, status, incoming_endpoint)
-VALUES ('invalid-subscription', '2026-09-17T00:00:00Z', 'u', 'd', 'a', 'other', 'anthropic', 'gateway', 200, '/anthropic/v1/messages')`); err == nil {
+INSERT INTO request_log(request_id, ts, user, device, application, subscription, surface, origin, status, incoming_endpoint, request_kind)
+VALUES ('invalid-subscription', '2026-09-17T00:00:00Z', 'u', 'd', 'a', 'other', 'anthropic', 'gateway', 200, '/anthropic/v1/messages', 'inference')`); err == nil {
 		t.Fatal("invalid request subscription bypassed request_log constraint")
 	}
 }
@@ -680,7 +686,21 @@ func seedLegacyRequestLogDatabase(t *testing.T, dir, subscription string) {
 )`,
 		`CREATE TABLE usage_records (
     request_id TEXT PRIMARY KEY,
-    ts TEXT NOT NULL
+    ts TEXT NOT NULL,
+    user TEXT NOT NULL,
+    device TEXT NOT NULL,
+    application TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    subscription TEXT NOT NULL,
+    requested_model TEXT NOT NULL,
+    actual_model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    ttft_ms INTEGER NULL,
+    status INTEGER NOT NULL
 )`,
 		`CREATE TABLE request_log (
     request_id TEXT PRIMARY KEY,
@@ -717,7 +737,8 @@ INSERT INTO request_log(
 ) VALUES (
     'legacy-request', '2026-09-16T00:00:00Z', 'legacy-user', 'legacy-device', 'legacy-app', 'anthropic', ?,
     'legacy-session', 'legacy-cache', 4, 2,
-    'pro:gpt-5.5', 'provider', 200, 'legacy-error', '/legacy-incoming', '/legacy-upstream'
+    'pro:gpt-5.5', 'provider', 200, 'legacy-error', '/anthropic/v1/messages',
+    'https://chatgpt.com/backend-api/codex/responses'
 )`, subscription); err != nil {
 		_ = database.Close()
 		t.Fatal(err)

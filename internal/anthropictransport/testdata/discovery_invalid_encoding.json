@@ -1,0 +1,11 @@
+{
+  "cases": [
+    {"name": "absent", "content_encoding": [], "want": "native"},
+    {"name": "identity", "content_encoding": ["identity"], "want": "native"},
+    {"name": "identity_mixed_case", "content_encoding": ["IDENTITY"], "want": "native"},
+    {"name": "gzip", "content_encoding": ["gzip"], "want": "fallback"},
+    {"name": "br", "content_encoding": ["br"], "want": "fallback"},
+    {"name": "duplicate_identity", "content_encoding": ["identity", "identity"], "want": "fallback"},
+    {"name": "comma_list", "content_encoding": ["identity, gzip"], "want": "fallback"}
+  ]
+}

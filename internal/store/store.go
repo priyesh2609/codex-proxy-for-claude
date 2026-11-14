@@ -55,6 +55,11 @@ func Open(dataDir string) (*Store, error) {
 			return nil, err
 		}
 	}
+	// The read-only diagnostic pass runs before any write-capable connection
+	// exists, so a rejection leaves the database and WAL bytes unchanged.
+	if err := preflightMigration12ReadOnly(context.Background(), databasePath); err != nil {
+		return nil, err
+	}
 	dsn := (&url.URL{
 		Scheme:   "file",
 		Path:     databasePath,

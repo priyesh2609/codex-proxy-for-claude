@@ -32,6 +32,21 @@ type Issued struct {
 	Prefix    string `json:"prefix"`
 }
 
+type IssuedSecret struct {
+	Bytes      []byte
+	ID, Prefix string
+}
+
+func (*IssuedSecret) String() string               { return "[REDACTED_CLIENT_KEY]" }
+func (*IssuedSecret) GoString() string             { return "[REDACTED_CLIENT_KEY]" }
+func (*IssuedSecret) MarshalJSON() ([]byte, error) { return []byte(`"[REDACTED_CLIENT_KEY]"`), nil }
+func (s *IssuedSecret) Destroy() {
+	if s != nil {
+		zero(s.Bytes)
+		s.Bytes = nil
+	}
+}
+
 func (issued Issued) String() string {
 	return fmt.Sprintf("Issued{ID:%s Prefix:%s}", issued.ID, issued.Prefix)
 }
@@ -62,29 +77,46 @@ type Service struct {
 func New(database *store.Store) *Service { return &Service{database: database} }
 
 func (s *Service) Issue(ctx context.Context, attributes Attributes) (Issued, error) {
+	owned, err := s.IssueSecret(ctx, attributes)
+	if err != nil {
+		return Issued{}, err
+	}
+	defer owned.Destroy()
+	return Issued{Plaintext: string(owned.Bytes), ID: owned.ID, Prefix: owned.Prefix}, nil
+}
+
+func (s *Service) IssueSecret(ctx context.Context, attributes Attributes) (*IssuedSecret, error) {
 	attributes.User = strings.TrimSpace(attributes.User)
 	attributes.Device = strings.TrimSpace(attributes.Device)
 	attributes.Application = strings.TrimSpace(attributes.Application)
 	attributes.Label = strings.TrimSpace(attributes.Label)
 	if invalidIdentity(attributes.User) || invalidIdentity(attributes.Device) || invalidIdentity(attributes.Application) {
-		return Issued{}, errors.New("user, device, and application are required")
+		return nil, errors.New("user, device, and application are required")
 	}
 	if containsControl(attributes.Label) || len(attributes.Label) > 256 {
-		return Issued{}, errors.New("invalid key label")
+		return nil, errors.New("invalid key label")
 	}
 	if attributes.PinSubscription != "" && attributes.PinSubscription != "pro" && attributes.PinSubscription != "enterprise" {
-		return Issued{}, errors.New("pin subscription must be pro or enterprise")
+		return nil, errors.New("pin subscription must be pro or enterprise")
 	}
 	randomPart, err := secureRandom(24)
 	if err != nil {
-		return Issued{}, err
+		return nil, err
 	}
-	plaintext := "cdx_" + base64.RawURLEncoding.EncodeToString(randomPart)
+	plaintext := make([]byte, 36)
+	copy(plaintext, "cdx_")
+	base64.RawURLEncoding.Encode(plaintext[4:], randomPart)
+	transferred := false
+	defer func() {
+		if !transferred {
+			zero(plaintext)
+		}
+	}()
 	zero(randomPart)
-	digest := sha256.Sum256([]byte(plaintext))
+	digest := sha256.Sum256(plaintext)
 	idBytes, err := secureRandom(16)
 	if err != nil {
-		return Issued{}, err
+		return nil, err
 	}
 	id := base64.RawURLEncoding.EncodeToString(idBytes)
 	zero(idBytes)
@@ -99,9 +131,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
 		id, digest[:], prefix, attributes.User, attributes.Device, attributes.Application,
 		attributes.Label, pin, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
-		return Issued{}, errors.New("persist client key")
+		return nil, errors.New("persist client key")
 	}
-	return Issued{Plaintext: plaintext, ID: id, Prefix: prefix}, nil
+	transferred = true
+	return &IssuedSecret{Bytes: plaintext, ID: id, Prefix: prefix}, nil
 }
 
 func displayPrefix(digest [sha256.Size]byte) string {

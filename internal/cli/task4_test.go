@@ -3,7 +3,11 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +20,73 @@ import (
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/httpserver"
 )
+
+func TestPhase0ProbeProductionCannotReachDIBypass(t *testing.T) {
+	for _, root := range []string{"../../cmd", "../"} {
+		if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(file, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "RunWithOptions" {
+					t.Fatal("production DI bypass call")
+				}
+				return true
+			})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "cli.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		ast.Inspect(fn, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			id, ok := call.Fun.(*ast.Ident)
+			if !ok || id.Name != "dispatch" {
+				return true
+			}
+			if fn.Name.Name != "Run" && fn.Name.Name != "RunWithOptions" {
+				t.Fatal("third dispatcher caller")
+			}
+			mode, ok := call.Args[len(call.Args)-1].(*ast.Ident)
+			want := "true"
+			if fn.Name.Name == "RunWithOptions" {
+				want = "false"
+			}
+			if !ok || mode.Name != want {
+				t.Fatal("production enforcement mode drift")
+			}
+			seen[fn.Name.Name] = true
+			return true
+		})
+	}
+	if !seen["Run"] || !seen["RunWithOptions"] {
+		t.Fatal("dispatcher coverage missing")
+	}
+}
 
 func TestServeBootProbesImportedSubscriptionEvenWhenKeepaliveDisabled(t *testing.T) {
 	dataDir := secureDataDir(t)

@@ -1,0 +1,17 @@
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: future_event_kind
+data: {"type":"future_event_kind","usage":{"output_tokens":999999}}
+
+event: another_unknown
+data: this is not json but the framing is valid
+
+event: ping
+data: {"type":"ping"}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"output_tokens":5,"output_tokens":6}}
+
+event: message_stop
+data: {"type":"message_stop"}

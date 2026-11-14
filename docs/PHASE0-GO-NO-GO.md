@@ -77,3 +77,5 @@ SQLite sidecars, or key file.
 `codex exec` and SDK `thread.run()` are explicitly out of scope for the proxy
 hot path. The implementation uses the direct HTTP Responses transport frozen
 above.
+
+<!-- codex-proxy-phase0-evidence-v1 {"approval_commit":"762801300702bb89a75251b4e36ae90d43b40ef1","approved":true,"claude_code_build":"claude-cli/2.1.282","fixture_sha256":"73e8149e54476e38f0e70453f5ed709085e31547b00baadadaf38d0b230b9b8e","native_model_ids":["claude-opus-5-5"],"record_sha256":"f9bb0122cfa8dc2b998e0082de2040554136e886f427202b543b2bb19917e0a2","schema":"codex-proxy/phase0-evidence/v1","stage_id":"a2935b1948d3bab5573ef1d0de5b72b0","state_sha256":"4a05feb4bf8ac7230a946d03bca56fb6da8bdff837c2d85d74f60dd85d15e471"} -->

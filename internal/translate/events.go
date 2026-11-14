@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
+	"sync"
 
 	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/codex"
+	"codex-proxy-for-claude/internal/transition"
 )
 
 const (
@@ -40,7 +43,7 @@ func (err *StreamError) Code() string {
 		return "translator_malformed_stream"
 	}
 	switch err.kind {
-	case "delta", "duplicate", "failed", "item", "json", "ordering", "part", "terminal", "usage":
+	case "delta", "duplicate", "failed", "item", "json", "marker", "ordering", "part", "terminal", "usage":
 		return "translator_" + err.kind
 	default:
 		return "translator_malformed_stream"
@@ -54,12 +57,136 @@ type EventOptions struct {
 	UnknownEvent     func(string)
 	ScaleDiagnostics *ScaleDiagnostics
 	InitialUsage     canonical.Usage
+	// Markers, when set, gives every emitted thinking block a cdxp1
+	// proxy-origin signature (the unpinned Codex adapter), whether or not
+	// encrypted reasoning continuity exists. Nil keeps the legacy 64-hex
+	// continuity signature (pinned routes).
+	Markers *ThinkingMarkers
 }
 
 type blockState struct {
 	index   int
 	kind    string
 	stopped bool
+	marker  string // cdxp1 marker minted before the thinking block began
+}
+
+// MaxThinkingMarkers bounds each subscription's in-memory
+// marker-to-continuity index; it matches the continuity store's default
+// entry bound.
+const MaxThinkingMarkers = DefaultSigStoreMaxEntries
+
+// ThinkingMarkers mints cdxp1 proxy-origin thinking markers with the shared
+// transition codec and keeps a bounded in-memory index from a marker to the
+// continuity-store signature of its encrypted reasoning. The full marker is
+// therefore the continuity key a client presents; the legacy 64-hex form is
+// accepted only as a compatibility input. The index holds no reasoning
+// bytes, only the 64-hex store signature. Pro and Enterprise each have
+// their own independently bounded index, so traffic on one subscription can
+// never evict the other's continuity markers.
+type ThinkingMarkers struct {
+	mu      sync.Mutex
+	key     []byte
+	entropy io.Reader
+	max     int
+	indexes map[string]*markerIndex // by subscription
+}
+
+type markerIndex struct {
+	entries map[string]string // marker -> 64-hex store signature
+	order   []string
+}
+
+// NewThinkingMarkers requires the full persistent signature key (at least
+// 32 bytes); without it the unpinned surface must not emit unmarked
+// thinking. A nil entropy source uses crypto/rand.
+func NewThinkingMarkers(key []byte, entropy io.Reader) (*ThinkingMarkers, error) {
+	if len(key) < 32 {
+		return nil, errors.New("thinking marker key unavailable")
+	}
+	if entropy == nil {
+		entropy = rand.Reader
+	}
+	return &ThinkingMarkers{
+		key: append([]byte(nil), key...), entropy: entropy, max: MaxThinkingMarkers,
+		indexes: map[string]*markerIndex{
+			"pro":        {entries: make(map[string]string)},
+			"enterprise": {entries: make(map[string]string)},
+		},
+	}, nil
+}
+
+func markerRoute(subscription string) transition.MarkerRoute {
+	switch subscription {
+	case "pro":
+		return transition.MarkerRoutePro
+	case "enterprise":
+		return transition.MarkerRouteEnterprise
+	}
+	return transition.MarkerRouteInvalid
+}
+
+func (m *ThinkingMarkers) mint(subscription string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	marker, err := transition.MintMarker(m.key, markerRoute(subscription), m.entropy)
+	if err != nil {
+		return "", err
+	}
+	return marker.String(), nil
+}
+
+func (m *ThinkingMarkers) bind(marker, signature, subscription string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	index := m.indexes[subscription]
+	if index == nil {
+		return
+	}
+	if _, exists := index.entries[marker]; !exists {
+		for len(index.order) >= m.max {
+			delete(index.entries, index.order[0])
+			index.order = index.order[1:]
+		}
+		index.order = append(index.order, marker)
+	}
+	index.entries[marker] = signature
+}
+
+// Resolve maps a client-presented thinking signature to the continuity-store
+// signature. A verified cdxp1 marker for the same subscription resolves to
+// its bound 64-hex signature; an unverified, cross-subscription, or unbound
+// marker resolves to "" (a continuity miss). Any other value is returned
+// unchanged: the legacy 64-hex form stays a compatibility input.
+func (m *ThinkingMarkers) Resolve(signature, subscription string) string {
+	if !strings.HasPrefix(signature, "cdxp1.") {
+		return signature
+	}
+	if m == nil {
+		return ""
+	}
+	marker := transition.VerifyMarker(m.key, signature)
+	if !marker.Valid() || marker.Route() != markerRoute(subscription) {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	index := m.indexes[subscription]
+	if index == nil {
+		return ""
+	}
+	return index.entries[signature]
+}
+
+// SetMaxPerSubscription changes the per-subscription bound (tests only
+// shrink it); values below one are ignored.
+func (m *ThinkingMarkers) SetMaxPerSubscription(max int) {
+	if m == nil || max < 1 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.max = max
 }
 
 type partState struct {
@@ -492,6 +619,15 @@ func (translator *EventTranslator) startBlock(kind, toolUseID, toolName string) 
 		return nil, nil, streamError("ordering")
 	}
 	block := &blockState{index: translator.nextBlockIndex, kind: kind}
+	if kind == "thinking" && translator.options.Markers != nil {
+		// The marker exists before any thinking byte is emitted; failure
+		// aborts translation rather than emitting unmarked thinking.
+		marker, err := translator.options.Markers.mint(translator.context.Subscription)
+		if err != nil {
+			return nil, nil, streamError("marker")
+		}
+		block.marker = marker
+	}
 	translator.nextBlockIndex++
 	translator.openBlock = block
 	return block, []canonical.Event{{Kind: canonical.EventBlockStart, Index: block.index, BlockType: kind, ToolUseID: toolUseID, ToolName: toolName}}, nil
@@ -622,10 +758,18 @@ func (translator *EventTranslator) completeTextItem(item *itemState, texts []str
 	if translator.openBlock != item.reasoningBlock || item.reasoningBlock.stopped {
 		return nil, streamError("ordering")
 	}
+	signature, stored := "", false
 	if encrypted != "" {
-		if signature, ok := translator.store.Store(translator.context.Subscription, []byte(encrypted), translator.hmacKey); ok {
-			events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: item.reasoningBlock.index, BlockType: "signature_delta", Signature: signature})
+		signature, stored = translator.store.Store(translator.context.Subscription, []byte(encrypted), translator.hmacKey)
+	}
+	if marker := item.reasoningBlock.marker; marker != "" {
+		if stored {
+			translator.options.Markers.bind(marker, signature, translator.context.Subscription)
 		}
+		signature, stored = marker, true
+	}
+	if stored {
+		events = append(events, canonical.Event{Kind: canonical.EventBlockDelta, Index: item.reasoningBlock.index, BlockType: "signature_delta", Signature: signature})
 	}
 	stops, err := translator.stopBlock(item.reasoningBlock)
 	if err != nil {

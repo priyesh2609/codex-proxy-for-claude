@@ -395,6 +395,29 @@ func permanentCode(code string) bool {
 
 type SendFunc func(context.Context, *credentials.Credential) (*http.Response, error)
 
+// Executor owns credential snapshots and the retry policy for one provider call.
+type Executor interface {
+	Do(context.Context, credentials.Subscription, SendFunc) (*http.Response, error)
+}
+
+type NoRefresh struct{ manager *credentials.Manager }
+
+func NewNoRefresh(manager *credentials.Manager) *NoRefresh { return &NoRefresh{manager: manager} }
+func (n *NoRefresh) Do(ctx context.Context, subscription credentials.Subscription, send SendFunc) (*http.Response, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if n == nil || n.manager == nil || subscription != credentials.Pro || send == nil {
+		return nil, errors.New("acceptance_no_refresh_rejected")
+	}
+	credential, err := n.manager.Snapshot(ctx, subscription)
+	if err != nil {
+		return nil, err
+	}
+	defer credential.Destroy()
+	return send(ctx, credential)
+}
+
 func (r *Refresher) Do(ctx context.Context, subscription credentials.Subscription, send SendFunc) (*http.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

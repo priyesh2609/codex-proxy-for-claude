@@ -177,7 +177,7 @@ FROM usage_records WHERE request_id = 'req-usage'`).Scan(
 		t.Fatalf("raw provider usage mismatch: input=%d output=%d read=%d write=%d reasoning=%d ttft=%d status=%d", input, output, cacheRead, cacheWrite, reasoning, storedTTFT, status)
 	}
 
-	sessionID, cacheKey, affinity, errorType, upstream := "session-a", "cache-a", "enterprise:gpt-5.5", "rate_limit_error", "/backend-api/codex/responses"
+	sessionID, cacheKey, affinity, errorType, upstream := "session-a", "cache-a", "enterprise:gpt-5.5", "rate_limit_error", "https://chatgpt.com/backend-api/codex/responses"
 	logRow := requestLogRow("req-log", credentials.Enterprise)
 	logRow.SessionID = &sessionID
 	logRow.PromptCacheKey = &cacheKey
@@ -787,8 +787,9 @@ func seedOtherTables(t *testing.T, database *store.Store, now time.Time) {
 func insertDatedUsage(t *testing.T, database *store.Store, requestID string, timestamp time.Time) {
 	t.Helper()
 	_, err := database.ExecContext(context.Background(), `
-INSERT INTO usage_records(request_id, ts, user, device, application, surface, subscription, requested_model, actual_model, status)
-VALUES (?, ?, 'u', 'd', 'a', 'anthropic', 'pro', 'gpt', 'gpt-5.5', 200)`, requestID, timestamp.UTC().Format(time.RFC3339Nano))
+INSERT INTO usage_records(request_id, ts, user, device, application, surface, subscription, requested_model, actual_model, status,
+    provider, account_route, request_kind)
+VALUES (?, ?, 'u', 'd', 'a', 'anthropic', 'pro', 'gpt', 'gpt-5.5', 200, 'openai', 'pro', 'inference')`, requestID, timestamp.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -797,8 +798,9 @@ VALUES (?, ?, 'u', 'd', 'a', 'anthropic', 'pro', 'gpt', 'gpt-5.5', 200)`, reques
 func insertDatedLog(t *testing.T, database *store.Store, requestID string, timestamp time.Time) {
 	t.Helper()
 	_, err := database.ExecContext(context.Background(), `
-INSERT INTO request_log(request_id, ts, user, device, application, surface, subscription, origin, status, incoming_endpoint)
-VALUES (?, ?, 'u', 'd', 'a', 'anthropic', 'pro', 'gateway', 200, '/anthropic/v1/messages')`, requestID, timestamp.UTC().Format(time.RFC3339Nano))
+INSERT INTO request_log(request_id, ts, user, device, application, surface, subscription, origin, status, incoming_endpoint,
+    provider, account_route, request_kind)
+VALUES (?, ?, 'u', 'd', 'a', 'anthropic', 'pro', 'gateway', 200, '/anthropic/v1/messages', 'openai', 'pro', 'inference')`, requestID, timestamp.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -851,4 +853,368 @@ func assertRequestIDsWithPrefixCount(t *testing.T, database *store.Store, table,
 	if got != want {
 		t.Fatalf("%s request IDs with prefix %q = %d, want %d", table, prefix, got, want)
 	}
+}
+
+func anthropicUsage(requestID, model string, input, output, cacheRead, cacheWrite int64) UsageRow {
+	row := usageRow(requestID, "", model, input, output, cacheRead, cacheWrite, 0)
+	row.Provider, row.AccountRoute, row.RequestKind = ProviderAnthropic, RouteActiveOAuth, KindInference
+	row.RequestedModel = model
+	return row
+}
+
+func TestProviderAwareUsageMatrix(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	explicitPro := usageRow("openai-pro", credentials.Pro, "gpt-5.5", 1, 1, 0, 0, 0)
+	explicitPro.Provider, explicitPro.AccountRoute, explicitPro.RequestKind = ProviderOpenAI, RoutePro, KindInference
+	valid := []UsageRow{
+		usageRow("legacy-enterprise", credentials.Enterprise, "gpt-5.5", 1, 1, 0, 0, 0),
+		explicitPro,
+		anthropicUsage("anthropic-inference", "claude-opus-4-1", 10, 2, 5, 1),
+	}
+	for _, row := range valid {
+		if !recorder.RecordUsage(context.Background(), row) {
+			t.Fatalf("valid usage %q rejected", row.RequestID)
+		}
+	}
+	want := map[string][3]any{
+		"legacy-enterprise":   {"openai", "enterprise", "enterprise"},
+		"openai-pro":          {"openai", "pro", "pro"},
+		"anthropic-inference": {"anthropic", "active-oauth", nil},
+	}
+	for id, expected := range want {
+		var provider, route, kind string
+		var subscription, parent sql.NullString
+		if err := database.QueryRow(`SELECT provider, account_route, request_kind, subscription, parent_request_id FROM usage_records WHERE request_id = ?`, id).
+			Scan(&provider, &route, &kind, &subscription, &parent); err != nil {
+			t.Fatal(err)
+		}
+		gotSubscription := any(nil)
+		if subscription.Valid {
+			gotSubscription = subscription.String
+		}
+		if provider != expected[0] || route != expected[1] || gotSubscription != expected[2] || kind != "inference" || parent.Valid {
+			t.Errorf("%s = %s/%s/%v/%s parent=%v", id, provider, route, gotSubscription, kind, parent)
+		}
+	}
+
+	mismatch := explicitPro
+	mismatch.RequestID, mismatch.AccountRoute = "route-mismatch", RouteEnterprise
+	anthropicWithSubscription := anthropicUsage("anthropic-sub", "claude", 1, 1, 0, 0)
+	anthropicWithSubscription.Subscription = credentials.Pro
+	anthropicWrongRoute := anthropicUsage("anthropic-route", "claude", 1, 1, 0, 0)
+	anthropicWrongRoute.AccountRoute = RoutePro
+	openAIOAuth := explicitPro
+	openAIOAuth.RequestID, openAIOAuth.AccountRoute = "openai-oauth", RouteActiveOAuth
+	unknownProvider := explicitPro
+	unknownProvider.RequestID, unknownProvider.Provider = "unknown-provider", Provider("google")
+	missingKind := explicitPro
+	missingKind.RequestID, missingKind.RequestKind = "missing-kind", ""
+	anthropicNoProvider := anthropicUsage("anthropic-empty", "claude", 1, 1, 0, 0)
+	anthropicNoProvider.Provider, anthropicNoProvider.AccountRoute, anthropicNoProvider.RequestKind = "", "", ""
+	for _, row := range []UsageRow{mismatch, anthropicWithSubscription, anthropicWrongRoute, openAIOAuth, unknownProvider, missingKind, anthropicNoProvider} {
+		if recorder.RecordUsage(context.Background(), row) {
+			t.Errorf("invalid attribution %q accepted", row.RequestID)
+		}
+	}
+}
+
+func TestHandoffUsageUsesSourceAttributionAndParent(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	// A switch from native Claude to a Codex alias: the summary call is metered
+	// under the committed Anthropic source binding, parented to the target
+	// inference request that initiated the transition.
+	handoff := anthropicUsage("handoff-1", "claude-opus-4-1", 900, 120, 0, 0)
+	handoff.RequestKind, handoff.ParentRequestID = KindHandoff, ptr("target-inference-1")
+	if !recorder.RecordUsage(context.Background(), handoff) {
+		t.Fatal("valid handoff row rejected")
+	}
+	var provider, route, kind, parent string
+	if err := database.QueryRow(`SELECT provider, account_route, request_kind, parent_request_id FROM usage_records WHERE request_id = 'handoff-1'`).
+		Scan(&provider, &route, &kind, &parent); err != nil {
+		t.Fatal(err)
+	}
+	if provider != "anthropic" || route != "active-oauth" || kind != "handoff" || parent != "target-inference-1" {
+		t.Fatalf("handoff row = %s/%s/%s parent=%s", provider, route, kind, parent)
+	}
+	codexHandoff := usageRow("handoff-2", credentials.Pro, "gpt-5.5", 50, 5, 0, 0, 0)
+	codexHandoff.Provider, codexHandoff.AccountRoute, codexHandoff.RequestKind = ProviderOpenAI, RoutePro, KindHandoff
+	codexHandoff.ParentRequestID = ptr("target-inference-2")
+	if !recorder.RecordUsage(context.Background(), codexHandoff) {
+		t.Fatal("valid Codex-source handoff rejected")
+	}
+	for name, mutate := range map[string]func(*UsageRow){
+		"no parent":        func(row *UsageRow) { row.ParentRequestID = nil },
+		"blank parent":     func(row *UsageRow) { row.ParentRequestID = ptr(" ") },
+		"self parent":      func(row *UsageRow) { row.ParentRequestID = ptr(row.RequestID) },
+		"inference parent": func(row *UsageRow) { row.RequestKind = KindInference },
+	} {
+		row := anthropicUsage("bad-"+strings.ReplaceAll(name, " ", "-"), "claude", 1, 1, 0, 0)
+		row.RequestKind, row.ParentRequestID = KindHandoff, ptr("target")
+		mutate(&row)
+		if recorder.RecordUsage(context.Background(), row) {
+			t.Errorf("handoff with %s accepted", name)
+		}
+	}
+}
+
+func TestProviderAwareRequestLogMatrix(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	anthropic, activeOAuth := ProviderAnthropic, RouteActiveOAuth
+	openAI, pro := ProviderOpenAI, RoutePro
+	native := requestLogRow("native", credentials.Pro)
+	native.Subscription, native.Provider, native.AccountRoute, native.RequestKind = nil, &anthropic, &activeOAuth, KindInference
+	native.IncomingEndpoint = "/anthropic/v1/messages"
+	upstream := "https://api.anthropic.com/v1/messages"
+	native.UpstreamEndpoint = &upstream
+	preRoute := requestLogRow("pre-route", credentials.Pro)
+	preRoute.Subscription, preRoute.RequestKind = nil, KindInference
+	handoff := native
+	handoff.RequestID, handoff.RequestKind, handoff.ParentRequestID = "handoff-log", KindHandoff, ptr("native")
+	for _, row := range []RequestLogRow{native, preRoute, handoff, requestLogRow("legacy", credentials.Enterprise)} {
+		if !recorder.RecordRequestLog(context.Background(), row) {
+			t.Fatalf("valid request log %q rejected", row.RequestID)
+		}
+	}
+	var provider, route sql.NullString
+	if err := database.QueryRow(`SELECT provider, account_route FROM request_log WHERE request_id = 'pre-route'`).Scan(&provider, &route); err != nil {
+		t.Fatal(err)
+	}
+	if provider.Valid || route.Valid {
+		t.Fatalf("pre-route row attributed: %v/%v", provider, route)
+	}
+
+	anonymousNative := RequestLogRow{
+		RequestID: "anon-native", Surface: SurfaceAnthropic, Origin: OriginGateway, Status: 401,
+		IncomingEndpoint: "/anthropic/v1/messages", Provider: &anthropic, AccountRoute: &activeOAuth, RequestKind: KindInference,
+	}
+	providerNoRoute := native
+	providerNoRoute.RequestID, providerNoRoute.AccountRoute = "provider-no-route", nil
+	openAINoSubscription := preRoute
+	openAINoSubscription.RequestID, openAINoSubscription.Provider, openAINoSubscription.AccountRoute = "openai-no-sub", &openAI, &pro
+	subscriptionNoProvider := requestLogRow("sub-no-provider", credentials.Pro)
+	subscriptionNoProvider.RequestKind = KindInference
+	rawIncoming := native
+	rawIncoming.RequestID, rawIncoming.IncomingEndpoint = "raw-incoming", "/anthropic/v1/models/claude-opus-4-1"
+	historicalHello := native
+	historicalHello.RequestID, historicalHello.IncomingEndpoint = "hello", "/s/pro/anthropic/api/hello"
+	unknownUpstream := native
+	unknownUpstream.RequestID, unknownUpstream.UpstreamEndpoint = "unknown-upstream", ptr("https://example.com/v1/messages")
+	for _, row := range []RequestLogRow{anonymousNative, providerNoRoute, openAINoSubscription, subscriptionNoProvider, rawIncoming, historicalHello, unknownUpstream} {
+		if recorder.RecordRequestLog(context.Background(), row) {
+			t.Errorf("invalid request log %q accepted", row.RequestID)
+		}
+	}
+}
+
+func TestUsageSummaryProviderAwareOrderAndGroupRatio(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	rows := []UsageRow{
+		anthropicUsage("a-1", "claude-sonnet-4-5", 100, 10, 50, 5),
+		anthropicUsage("a-2", "claude-opus-4-1", 300, 30, 150, 0),
+		usageRow("e-1", credentials.Enterprise, "gpt-5.5", 200, 20, 20, 0, 3),
+		usageRow("p-1", credentials.Pro, "gpt-5.5-mini", 100, 1, 90, 0, 0),
+		usageRow("p-2", credentials.Pro, "gpt-5.5", 300, 3, 10, 0, 1),
+		usageRow("p-3", credentials.Pro, "gpt-5.5", 0, 3, 0, 0, 0),
+	}
+	handoff := anthropicUsage("h-1", "claude-opus-4-1", 40, 4, 0, 0)
+	handoff.RequestKind, handoff.ParentRequestID = KindHandoff, ptr("p-2")
+	rows = append(rows, handoff)
+	for _, row := range rows {
+		if !recorder.RecordUsage(context.Background(), row) {
+			t.Fatalf("seed %q rejected", row.RequestID)
+		}
+	}
+	got, err := recorder.ProviderUsageSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pro inference group: input 400, cache read 100 -> 0.25 on both models.
+	// Enterprise: 20/200 = 0.1. Anthropic inference: input 400, cache read
+	// 200, cache write 5 -> 200/605. Anthropic handoff: 0/40 = 0.
+	want := []ProviderUsageSummaryRow{
+		{ProviderOpenAI, RoutePro, KindInference, "gpt-5.5", 2, 300, 6, 10, 0, 1, 0.25},
+		{ProviderOpenAI, RoutePro, KindInference, "gpt-5.5-mini", 1, 100, 1, 90, 0, 0, 0.25},
+		{ProviderOpenAI, RouteEnterprise, KindInference, "gpt-5.5", 1, 200, 20, 20, 0, 3, 0.1},
+		{ProviderAnthropic, RouteActiveOAuth, KindInference, "claude-opus-4-1", 1, 300, 30, 150, 0, 0, 200.0 / 605},
+		{ProviderAnthropic, RouteActiveOAuth, KindInference, "claude-sonnet-4-5", 1, 100, 10, 50, 5, 0, 200.0 / 605},
+		{ProviderAnthropic, RouteActiveOAuth, KindHandoff, "claude-opus-4-1", 1, 40, 4, 0, 0, 0, 0},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("summary:\n got %+v\nwant %+v", got, want)
+	}
+	// The legacy Codex-only summary still serves the pre-Task-15 CLI and
+	// ignores Anthropic rows rather than failing on their null subscription.
+	legacy, err := recorder.UsageSummary(context.Background())
+	if err != nil {
+		t.Fatalf("legacy summary with Anthropic rows: %v", err)
+	}
+	if len(legacy) != 3 {
+		t.Fatalf("legacy summary rows = %+v", legacy)
+	}
+}
+
+func TestUsageSummaryProviderAwareOverflowFails(t *testing.T) {
+	database := openMeterStore(t)
+	recorder := NewRecorder(database, RecorderOptions{})
+	for _, id := range []string{"big-1", "big-2"} {
+		if !recorder.RecordUsage(context.Background(), anthropicUsage(id, "claude", math.MaxInt64, 0, 0, 0)) {
+			t.Fatal("seed rejected")
+		}
+	}
+	if _, err := recorder.ProviderUsageSummary(context.Background()); !errors.Is(err, ErrUsageSummaryOverflow) {
+		t.Fatalf("overflow error = %v", err)
+	}
+	if rows, err := NewRecorder(database, RecorderOptions{}).ProviderUsageSummary(context.Background()); err == nil || rows != nil {
+		t.Fatal("overflowing summary returned rows")
+	}
+	empty := NewRecorder(openMeterStore(t), RecorderOptions{})
+	if rows, err := empty.ProviderUsageSummary(context.Background()); err != nil || len(rows) != 0 {
+		t.Fatalf("empty summary = %v, %v", rows, err)
+	}
+}
+
+func TestRetentionPrunesAnthropicAndHandoffRows(t *testing.T) {
+	database := openMeterStore(t)
+	clock := &fakeClock{now: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)}
+	recorder := NewRecorder(database, RecorderOptions{Now: clock.Now})
+	handoff := anthropicUsage("old-handoff", "claude", 1, 1, 0, 0)
+	handoff.RequestKind, handoff.ParentRequestID = KindHandoff, ptr("old-target")
+	for _, row := range []UsageRow{anthropicUsage("old-native", "claude", 1, 1, 0, 0), handoff} {
+		if !recorder.RecordUsage(context.Background(), row) {
+			t.Fatal("seed rejected")
+		}
+	}
+	clock.now = clock.now.Add(48 * time.Hour)
+	if !recorder.RecordUsage(context.Background(), anthropicUsage("new-native", "claude", 1, 1, 0, 0)) {
+		t.Fatal("seed rejected")
+	}
+	result, err := recorder.Prune(context.Background(), Retention{Usage: 24 * time.Hour})
+	if err != nil || result.UsageRecords != 2 {
+		t.Fatalf("prune = %+v, %v", result, err)
+	}
+	assertRequestIDs(t, database, "usage_records", []string{"new-native"})
+}
+
+// The schema-12 CHECKs would also reject these rows, so this exercises the
+// Go-side validators directly: they must reject before any SQL runs.
+func TestProviderAwareValidatorsRejectBeforeSQL(t *testing.T) {
+	pro := credentials.Pro
+	cases := []struct {
+		name                string
+		provider            Provider
+		route               AccountRoute
+		subscription        *credentials.Subscription
+		kind                RequestKind
+		parent              *string
+		wantAttr, wantKinds bool
+	}{
+		{"openai pro", ProviderOpenAI, RoutePro, &pro, KindInference, nil, true, true},
+		{"openai route mismatch", ProviderOpenAI, RouteEnterprise, &pro, KindInference, nil, false, true},
+		{"openai no subscription", ProviderOpenAI, RoutePro, nil, KindInference, nil, false, true},
+		{"anthropic", ProviderAnthropic, RouteActiveOAuth, nil, KindInference, nil, true, true},
+		{"anthropic with subscription", ProviderAnthropic, RouteActiveOAuth, &pro, KindInference, nil, false, true},
+		{"anthropic pro route", ProviderAnthropic, RoutePro, nil, KindInference, nil, false, true},
+		{"unknown provider", Provider("x"), RoutePro, &pro, KindInference, nil, false, true},
+		{"inference with parent", ProviderAnthropic, RouteActiveOAuth, nil, KindInference, ptr("p"), true, false},
+		{"handoff", ProviderAnthropic, RouteActiveOAuth, nil, KindHandoff, ptr("p"), true, true},
+		{"handoff self parent", ProviderAnthropic, RouteActiveOAuth, nil, KindHandoff, ptr("self"), true, false},
+		{"handoff no parent", ProviderAnthropic, RouteActiveOAuth, nil, KindHandoff, nil, true, false},
+		{"empty kind", ProviderAnthropic, RouteActiveOAuth, nil, "", nil, true, false},
+	}
+	for _, tc := range cases {
+		if got := validAttribution(tc.provider, tc.route, tc.subscription); got != tc.wantAttr {
+			t.Errorf("%s: validAttribution = %v, want %v", tc.name, got, tc.wantAttr)
+		}
+		if got := validKindParent(tc.kind, tc.parent, "self"); got != tc.wantKinds {
+			t.Errorf("%s: validKindParent = %v, want %v", tc.name, got, tc.wantKinds)
+		}
+	}
+	anthropic, oauth := ProviderAnthropic, RouteActiveOAuth
+	anonymous := RequestLogRow{
+		RequestID: "anon", Surface: SurfaceAnthropic, Origin: OriginGateway, Status: 401,
+		IncomingEndpoint: "/anthropic/v1/messages", Provider: &anthropic, AccountRoute: &oauth, RequestKind: KindInference,
+	}
+	if validRequestLogRow(anonymous) {
+		t.Error("absent identity with a provider passed Go validation")
+	}
+	anonymous.Provider, anonymous.AccountRoute = nil, nil
+	if !validRequestLogRow(anonymous) {
+		t.Error("valid anonymous pre-auth row failed Go validation")
+	}
+	for _, endpoint := range []string{"/s/pro/anthropic/api/hello", "/anthropic/v1/models/claude-opus-4-1", ""} {
+		row := anonymous
+		row.IncomingEndpoint = endpoint
+		if validRequestLogRow(row) {
+			t.Errorf("non-canonical incoming endpoint %q passed Go validation", endpoint)
+		}
+	}
+	row := anonymous
+	row.UpstreamEndpoint = ptr("/backend-api/codex/responses")
+	if validRequestLogRow(row) {
+		t.Error("non-canonical upstream endpoint passed Go validation")
+	}
+}
+
+// Spec section 15.2 cache-hit ratio goldens.
+func TestUsageSummaryCacheHitRatioGoldens(t *testing.T) {
+	ratio := func(t *testing.T, rows ...UsageRow) (float64, error) {
+		t.Helper()
+		recorder := NewRecorder(openMeterStore(t), RecorderOptions{})
+		for _, row := range rows {
+			if !recorder.RecordUsage(context.Background(), row) {
+				t.Fatalf("seed %q rejected", row.RequestID)
+			}
+		}
+		summary, err := recorder.ProviderUsageSummary(context.Background())
+		if err != nil {
+			return 0, err
+		}
+		if len(summary) != 1 {
+			t.Fatalf("summary rows = %+v", summary)
+		}
+		return summary[0].CacheHitRatio, nil
+	}
+	t.Run("anthropic worked example", func(t *testing.T) {
+		got, err := ratio(t, anthropicUsage("a", "claude", 12, 1, 90000, 800))
+		if err != nil || got != 90000.0/90812 {
+			t.Fatalf("ratio = %v, %v; want 90000/90812", got, err)
+		}
+	})
+	t.Run("openai group", func(t *testing.T) {
+		got, err := ratio(t, usageRow("o-1", credentials.Pro, "gpt", 300, 1, 100, 0, 0), usageRow("o-2", credentials.Pro, "gpt", 100, 1, 0, 50, 0))
+		if err != nil || got != 0.25 {
+			t.Fatalf("ratio = %v, %v; want 100/400 (cache write not in the OpenAI denominator)", got, err)
+		}
+	})
+	t.Run("openai unclamped above one", func(t *testing.T) {
+		got, err := ratio(t, usageRow("o", credentials.Enterprise, "gpt", 100, 1, 150, 0, 0))
+		if err != nil || got != 1.5 {
+			t.Fatalf("ratio = %v, %v; want unclamped 1.5", got, err)
+		}
+	})
+	t.Run("zero denominator", func(t *testing.T) {
+		got, err := ratio(t, usageRow("o", credentials.Pro, "gpt", 0, 1, 5, 0, 0))
+		if err != nil || got != 0 {
+			t.Fatalf("ratio = %v, %v; want 0 for zero OpenAI input", got, err)
+		}
+		got, err = ratio(t, anthropicUsage("a", "claude", 0, 1, 0, 0))
+		if err != nil || got != 0 {
+			t.Fatalf("ratio = %v, %v; want 0 for an all-zero Anthropic group", got, err)
+		}
+	})
+	t.Run("anthropic three-term denominator overflow", func(t *testing.T) {
+		// Every column and per-column group sum fits. The first case
+		// overflows at input + cache_read; the second only when cache_write
+		// is added: (MaxInt64-10) + 5 fits, + 10 does not.
+		if _, err := ratio(t, anthropicUsage("a", "claude", math.MaxInt64-10, 1, 20, 0)); !errors.Is(err, ErrUsageSummaryOverflow) {
+			t.Fatalf("second-term error = %v, want overflow", err)
+		}
+		if _, err := ratio(t, anthropicUsage("b", "claude", math.MaxInt64-10, 1, 5, 10)); !errors.Is(err, ErrUsageSummaryOverflow) {
+			t.Fatalf("third-term error = %v, want overflow", err)
+		}
+	})
 }

@@ -1,0 +1,18 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Encoding: identity
+X-Multi: one
+X-Multi: two
+Trailer: X-Checksum, Set-Cookie
+Transfer-Encoding: chunked
+Connection: close
+
+5
+{"a":
+3
+42}
+0
+X-Checksum: c1
+X-Checksum: c2
+Set-Cookie: t=1
+X-Undeclared-Late: z

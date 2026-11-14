@@ -48,22 +48,37 @@ const (
 
 // UsageRow contains only the normalized identity fields and raw provider usage
 // that are permitted in usage_records.
+//
+// Provider, AccountRoute, RequestKind, and ParentRequestID attribute the row.
+// Subscription is empty exactly when the provider is Anthropic. A legacy Codex
+// caller that leaves Provider, AccountRoute, and RequestKind all empty is
+// normalized to openai, route equal to Subscription, and inference; nothing
+// empty is ever persisted. Task 15 retires that legacy path.
 type UsageRow struct {
-	RequestID      string
-	User           string
-	Device         string
-	Application    string
-	Surface        Surface
-	Subscription   credentials.Subscription
-	RequestedModel string
-	ActualModel    string
-	ProviderUsage  canonical.ProviderUsage
-	TTFTMillis     *int64
-	Status         int
+	RequestID       string
+	User            string
+	Device          string
+	Application     string
+	Surface         Surface
+	Subscription    credentials.Subscription
+	RequestedModel  string
+	ActualModel     string
+	ProviderUsage   canonical.ProviderUsage
+	TTFTMillis      *int64
+	Status          int
+	Provider        Provider
+	AccountRoute    AccountRoute
+	RequestKind     RequestKind
+	ParentRequestID *string
 }
 
 // RequestLogRow deliberately has no generic metadata, headers, bodies, bearer
 // values, credentials, or encrypted reasoning fields.
+//
+// Provider and AccountRoute are nil for a failure before provider dispatch.
+// A legacy Codex caller that leaves Provider, AccountRoute, and RequestKind
+// all empty is normalized from Subscription (openai plus that route, or all
+// null) as an inference row. Task 15 retires that legacy path.
 type RequestLogRow struct {
 	RequestID        string
 	User             *string
@@ -82,6 +97,10 @@ type RequestLogRow struct {
 	IncomingEndpoint string
 	UpstreamEndpoint *string
 	Diagnostics      []string
+	Provider         *Provider
+	AccountRoute     *AccountRoute
+	RequestKind      RequestKind
+	ParentRequestID  *string
 }
 
 type RecorderOptions struct {
@@ -107,6 +126,7 @@ func NewRecorder(database *store.Store, options RecorderOptions) *Recorder {
 // RecordUsage completes its INSERT before returning. Duplicate request IDs do
 // not create another row, but are reported as a static sanitized warning.
 func (r *Recorder) RecordUsage(ctx context.Context, row UsageRow) bool {
+	row = normalizeLegacyUsage(row)
 	if r == nil || r.database == nil || !validUsageRow(row) {
 		return r.recordFailure(WarningUsageRecord)
 	}
@@ -117,14 +137,16 @@ func (r *Recorder) RecordUsage(ctx context.Context, row UsageRow) bool {
 INSERT INTO usage_records(
     request_id, ts, user, device, application, surface, subscription,
     requested_model, actual_model, input_tokens, output_tokens,
-    cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, status
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, status,
+    provider, account_route, request_kind, parent_request_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(request_id) DO NOTHING`,
 		row.RequestID, r.now().UTC().Format(time.RFC3339Nano), row.User, row.Device,
-		row.Application, row.Surface, row.Subscription, row.RequestedModel, row.ActualModel,
+		row.Application, row.Surface, nullableSubscription(usageSubscription(row)), row.RequestedModel, row.ActualModel,
 		row.ProviderUsage.InputTokens, row.ProviderUsage.OutputTokens,
 		row.ProviderUsage.CacheReadTokens, row.ProviderUsage.CacheWriteTokens,
 		row.ProviderUsage.ReasoningTokens, nullableInt64(row.TTFTMillis), row.Status,
+		string(row.Provider), string(row.AccountRoute), string(row.RequestKind), nullableString(row.ParentRequestID),
 	)
 	if err != nil {
 		return r.recordFailure(WarningUsageRecord)
@@ -139,6 +161,7 @@ ON CONFLICT(request_id) DO NOTHING`,
 // RecordRequestLog completes its INSERT before returning. Duplicate request
 // IDs remain no-ops but are surfaced through the safe warning callback.
 func (r *Recorder) RecordRequestLog(ctx context.Context, row RequestLogRow) bool {
+	row = normalizeLegacyRequestLog(row)
 	if r == nil || r.database == nil || !validRequestLogRow(row) {
 		return r.recordFailure(WarningRequestLog)
 	}
@@ -154,14 +177,15 @@ INSERT INTO request_log(
     request_id, ts, user, device, application, surface, subscription,
     session_id, prompt_cache_key, cache_read_tokens, cache_write_tokens,
     affinity_target, origin, status, error_type, incoming_endpoint, upstream_endpoint,
-    diagnostics
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    diagnostics, provider, account_route, request_kind, parent_request_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(request_id) DO NOTHING`,
 		row.RequestID, r.now().UTC().Format(time.RFC3339Nano), nullableString(row.User), nullableString(row.Device),
 		nullableString(row.Application), row.Surface, nullableSubscription(row.Subscription), nullableString(row.SessionID),
 		nullableString(row.PromptCacheKey), row.CacheReadTokens, row.CacheWriteTokens,
 		nullableString(row.AffinityTarget), row.Origin, row.Status, nullableString(row.ErrorType),
 		row.IncomingEndpoint, nullableString(row.UpstreamEndpoint), diagnostics,
+		nullableProvider(row.Provider), nullableRoute(row.AccountRoute), string(row.RequestKind), nullableString(row.ParentRequestID),
 	)
 	if err != nil {
 		return r.recordFailure(WarningRequestLog)
@@ -184,24 +208,70 @@ func (r *Recorder) recordFailure(message string) bool {
 	return false
 }
 
+func normalizeLegacyUsage(row UsageRow) UsageRow {
+	if row.Provider == "" && row.AccountRoute == "" && row.RequestKind == "" && validSubscription(row.Subscription) {
+		row.Provider, row.AccountRoute, row.RequestKind = ProviderOpenAI, AccountRoute(row.Subscription), KindInference
+	}
+	return row
+}
+
+func normalizeLegacyRequestLog(row RequestLogRow) RequestLogRow {
+	if row.Provider == nil && row.AccountRoute == nil && row.RequestKind == "" {
+		row.RequestKind = KindInference
+		if row.Subscription != nil && validSubscription(*row.Subscription) {
+			provider, route := ProviderOpenAI, AccountRoute(*row.Subscription)
+			row.Provider, row.AccountRoute = &provider, &route
+		}
+	}
+	return row
+}
+
+func usageSubscription(row UsageRow) *credentials.Subscription {
+	if row.Subscription == "" {
+		return nil
+	}
+	subscription := row.Subscription
+	return &subscription
+}
+
 func validUsageRow(row UsageRow) bool {
 	usage := row.ProviderUsage
 	return requiredStrings(row.RequestID, row.User, row.Device, row.Application, row.RequestedModel, row.ActualModel) &&
-		row.Surface == SurfaceAnthropic && validSubscription(row.Subscription) && validStatus(row.Status) &&
+		row.Surface == SurfaceAnthropic && validAttribution(row.Provider, row.AccountRoute, usageSubscription(row)) &&
+		validKindParent(row.RequestKind, row.ParentRequestID, row.RequestID) && validStatus(row.Status) &&
 		usage.InputTokens >= 0 && usage.OutputTokens >= 0 && usage.CacheReadTokens >= 0 &&
 		usage.CacheWriteTokens >= 0 && usage.ReasoningTokens >= 0 &&
 		(row.TTFTMillis == nil || *row.TTFTMillis >= 0)
 }
 
 func validRequestLogRow(row RequestLogRow) bool {
-	identityAbsent := row.User == nil && row.Device == nil && row.Application == nil && row.Subscription == nil
+	identityAbsent := row.User == nil && row.Device == nil && row.Application == nil && row.Subscription == nil &&
+		row.Provider == nil
 	identityPresent := row.User != nil && row.Device != nil && row.Application != nil
 	identityValid := identityAbsent || (identityPresent &&
 		requiredStrings(*row.User, *row.Device, *row.Application) &&
 		(row.Subscription == nil || validSubscription(*row.Subscription)))
-	return requiredStrings(row.RequestID, row.IncomingEndpoint) && identityValid &&
+	attributionValid := (row.Provider == nil && row.AccountRoute == nil && row.Subscription == nil) ||
+		(row.Provider != nil && row.AccountRoute != nil && validAttribution(*row.Provider, *row.AccountRoute, row.Subscription))
+	upstreamValid := row.UpstreamEndpoint == nil || canonicalUpstreamEndpoints[*row.UpstreamEndpoint]
+	return requiredStrings(row.RequestID) && canonicalIncomingEndpoints[row.IncomingEndpoint] && upstreamValid &&
+		identityValid && attributionValid && validKindParent(row.RequestKind, row.ParentRequestID, row.RequestID) &&
 		row.Surface == SurfaceAnthropic && validOrigin(row.Origin) &&
 		validStatus(row.Status) && row.CacheReadTokens >= 0 && row.CacheWriteTokens >= 0 && validDiagnostics(row.Diagnostics)
+}
+
+func nullableProvider(value *Provider) any {
+	if value == nil {
+		return nil
+	}
+	return string(*value)
+}
+
+func nullableRoute(value *AccountRoute) any {
+	if value == nil {
+		return nil
+	}
+	return string(*value)
 }
 
 func validDiagnostics(values []string) bool {
@@ -290,8 +360,10 @@ type UsageSummary struct {
 	CacheHitRatio    float64
 }
 
-// UsageSummary groups counts by subscription and actual model. The cache-hit
-// ratio is the higher-authority subscription aggregate repeated on each model.
+// UsageSummary groups Codex (OpenAI) counts by subscription and actual model.
+// The cache-hit ratio is the higher-authority subscription aggregate repeated
+// on each model. It serves the pre-Task-15 CLI and excludes Anthropic rows,
+// which have no subscription; ProviderUsageSummary covers every provider.
 func (r *Recorder) UsageSummary(ctx context.Context) ([]UsageSummary, error) {
 	if r == nil || r.database == nil {
 		return nil, ErrUsageSummaryUnavailable
@@ -303,6 +375,7 @@ func (r *Recorder) UsageSummary(ctx context.Context) ([]UsageSummary, error) {
 SELECT subscription, actual_model, input_tokens, output_tokens,
        cache_read_tokens, cache_write_tokens, reasoning_tokens
 FROM usage_records
+WHERE provider = 'openai'
 ORDER BY CASE subscription WHEN 'pro' THEN 0 WHEN 'enterprise' THEN 1 ELSE 2 END,
          subscription, actual_model, ts, request_id`)
 	if err != nil {

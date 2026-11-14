@@ -2,17 +2,254 @@ package phase0
 
 import (
 	"bytes"
+	"codex-proxy-for-claude/internal/security"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestProbeRunLifecycleScannerBlocksThenRemovesAfterDiscard(t *testing.T) {
+	f := newCompatFixture(t)
+	dir := "/private/tmp/codex-proxy-phase0-scanner." + f.stage[len(f.stage)-6:]
+	if os.Mkdir(dir, 0700) != nil {
+		t.Fatal("scanner fixture")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir); os.Remove("/private/tmp/codex-proxy-phase0-lifecycle." + dir[len(dir)-6:]) })
+	binary := filepath.Join(dir, "secret-scan")
+	controller := filepath.Join(t.TempDir(), "phase0-capture")
+	for target, pkg := range map[string]string{binary: "./cmd/secret-scan", controller: "./cmd/phase0-capture"} {
+		build := exec.Command("go", "build", "-o", target, pkg)
+		build.Dir = "../.."
+		if output, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build lifecycle fixture: %v %s", err, output)
+		}
+		if os.Chmod(target, 0700) != nil {
+			t.Fatal("executable mode")
+		}
+	}
+	if security.PrepareScannerLifecycle(f.repo, f.stage, binary) != nil || security.BindScanner(f.repo, f.stage, binary) != nil {
+		t.Fatal("scanner bind")
+	}
+	secret := filepath.Join(f.repo, "canary")
+	if os.WriteFile(secret, []byte("cdx_"+strings.Repeat("Z", 32)), 0600) != nil {
+		t.Fatal("fixture canary")
+	}
+	run := func() error {
+		command := exec.Command(controller, "legacy-compat-stage-discard", "--stage", f.stage)
+		command.Dir = f.repo
+		return command.Run()
+	}
+	if run() == nil {
+		t.Fatal("scanner detection did not block lifecycle deletion")
+	}
+	if _, err := os.Stat(filepath.Join(f.stage, "stage.json")); err != nil {
+		t.Fatal("scan failure lost stage")
+	}
+	if _, err := os.Stat(binary); err != nil {
+		t.Fatal("scan failure lost scanner")
+	}
+	if os.Remove(secret) != nil {
+		t.Fatal("canary cleanup")
+	}
+	if err := run(); err != nil {
+		t.Fatalf("clean discard failed: %v", err)
+	}
+	if _, err := os.Stat(f.stage); !os.IsNotExist(err) {
+		t.Fatal("stage survives discard")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("bound scanner survives final successful scan/discard")
+	}
+}
+
+func TestProbeRunLifecycleScannerPartialDiscardRecovery(t *testing.T) {
+	f := newCompatFixture(t)
+	dir := "/private/tmp/codex-proxy-phase0-scanner." + f.stage[len(f.stage)-6:]
+	if os.Mkdir(dir, 0700) != nil {
+		t.Fatal("scanner dir")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir); os.Remove("/private/tmp/codex-proxy-phase0-lifecycle." + dir[len(dir)-6:]) })
+	binary := filepath.Join(dir, "secret-scan")
+	if os.WriteFile(binary, []byte("public removed executable fixture"), 0700) != nil || security.PrepareScannerLifecycle(f.repo, f.stage, binary) != nil || security.BindScanner(f.repo, f.stage, binary) != nil {
+		t.Fatal("binding")
+	}
+	// Simulate the precise crash boundary after independent Task1 discard and
+	// the already-authorized executable unlink, before binding unlink.
+	if f.run("legacy-compat-stage-discard", "--stage", f.stage) != nil || os.Remove(binary) != nil {
+		t.Fatal("partial teardown fixture")
+	}
+	controller := filepath.Join(t.TempDir(), "phase0-capture")
+	build := exec.Command("go", "build", "-o", controller, "./cmd/phase0-capture")
+	build.Dir = "../.."
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, output)
+	}
+	command := exec.Command(controller, "legacy-compat-stage-discard", "--stage", f.stage)
+	command.Dir = f.repo
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("later shell teardown recovery: %v %s", err, output)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("partial scanner teardown not completed")
+	}
+}
+
+// TestProbeRunLifecycleScannerTombstoneRecovery covers the R24 shape:
+// TombstoneScanner already renamed the whole scanner directory away and
+// recorded scanner_tombstoned, but a crash occurred before
+// FinalizeScannerLifecycle removed the tombstone and journal. A later
+// legacy-compat-stage-discard/finalize invocation, run purely because the
+// scanner directory is now absent, must finish that teardown.
+func TestProbeRunLifecycleScannerTombstoneRecovery(t *testing.T) {
+	f := newCompatFixture(t)
+	suffix := f.stage[len(f.stage)-6:]
+	dir := "/private/tmp/codex-proxy-phase0-scanner." + suffix
+	tombstone := "/private/tmp/codex-proxy-phase0-scanner-tombstone." + suffix
+	journal := "/private/tmp/codex-proxy-phase0-lifecycle." + suffix
+	if os.Mkdir(dir, 0700) != nil {
+		t.Fatal("scanner dir")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir); os.RemoveAll(tombstone); os.Remove(journal) })
+	binary := filepath.Join(dir, "secret-scan")
+	if os.WriteFile(binary, []byte("public executable fixture"), 0700) != nil {
+		t.Fatal("binary fixture")
+	}
+	if security.PrepareScannerLifecycle(f.repo, f.stage, binary) != nil || security.BindScanner(f.repo, f.stage, binary) != nil {
+		t.Fatal("binding")
+	}
+	if security.MarkScannerScanPassed(f.repo, f.stage, binary) != nil {
+		t.Fatal("scan_passed fixture")
+	}
+	// Independent Task 1 discard removes the plain stage, exactly like the
+	// production sequence does before MarkScannerStageRemoved/Tombstone run.
+	if f.run("legacy-compat-stage-discard", "--stage", f.stage) != nil {
+		t.Fatal("stage discard fixture")
+	}
+	if security.MarkScannerStageRemoved(f.repo, f.stage, binary) != nil {
+		t.Fatal("stage_removed fixture")
+	}
+	if security.TombstoneScanner(f.repo, f.stage, binary) != nil {
+		t.Fatal("tombstone fixture")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("tombstone fixture did not rename the scanner directory away")
+	}
+	controller := filepath.Join(t.TempDir(), "phase0-capture")
+	build := exec.Command("go", "build", "-o", controller, "./cmd/phase0-capture")
+	build.Dir = "../.."
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, output)
+	}
+	command := exec.Command(controller, "legacy-compat-stage-discard", "--stage", f.stage)
+	command.Dir = f.repo
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("later shell tombstone recovery: %v %s", err, output)
+	}
+	for _, path := range []string{tombstone, journal} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("final lifecycle artifact survived: %s", path)
+		}
+	}
+}
+
+// TestProbeRunLifecycleRejectsUnbackedJournalOrTombstone proves the scanner
+// directory being absent is never on its own read as a historical unbound
+// Task 1 stage when a journal or tombstone for the same suffix is present in
+// a shape that does not permit completion (e.g. a stage that has not really
+// been removed yet, or a journal not yet in scanner_tombstoned).
+func TestProbeRunLifecycleRejectsUnbackedJournalOrTombstone(t *testing.T) {
+	f := newCompatFixture(t)
+	suffix := f.stage[len(f.stage)-6:]
+	dir := "/private/tmp/codex-proxy-phase0-scanner." + suffix
+	journal := "/private/tmp/codex-proxy-phase0-lifecycle." + suffix
+	if os.Mkdir(dir, 0700) != nil {
+		t.Fatal("scanner dir")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir); os.Remove(journal) })
+	binary := filepath.Join(dir, "secret-scan")
+	if os.WriteFile(binary, []byte("public executable fixture"), 0700) != nil {
+		t.Fatal("binary fixture")
+	}
+	if security.PrepareScannerLifecycle(f.repo, f.stage, binary) != nil {
+		t.Fatal("prepare fixture")
+	}
+	// Journal exists but is still only "preparing"; the stage itself is
+	// still present. Neither condition permits the tombstone-recovery path,
+	// and the scanner directory being present at all means this test never
+	// even reaches that branch — remove it to exercise the branch directly.
+	if os.RemoveAll(dir) != nil {
+		t.Fatal("remove scanner dir fixture")
+	}
+	controller := filepath.Join(t.TempDir(), "phase0-capture")
+	build := exec.Command("go", "build", "-o", controller, "./cmd/phase0-capture")
+	build.Dir = "../.."
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v %s", err, output)
+	}
+	command := exec.Command(controller, "legacy-compat-stage-discard", "--stage", f.stage)
+	command.Dir = f.repo
+	if command.Run() == nil {
+		t.Fatal("preparing-only journal with an absent scanner directory was accepted")
+	}
+}
+
+func TestLegacyCompatCLIClosedDispatch(t *testing.T) {
+	for _, verb := range []string{"legacy-compat", "legacy-compat-install", "legacy-compat-reprobe", "legacy-compat-disable", "legacy-compat-evidence-append", "legacy-compat-evidence-rollback-append", "legacy-compat-install-rollback", "legacy-compat-stage-discard", "legacy-compat-stage-finalize"} {
+		var out, diagnostic bytes.Buffer
+		code := RunCLI(context.Background(), []string{verb, "--auth-file", "untrusted-do-not-echo", "--stage", "untrusted-do-not-echo"}, &out, &diagnostic)
+		if code != 1 || out.Len() != 0 || diagnostic.String() != "legacy compatibility operation rejected\n" {
+			t.Fatalf("closed dispatch %s: %d %q %q", verb, code, out.String(), diagnostic.String())
+		}
+	}
+}
+
+// TestProbeScannerBindIsRetryableAfterPrepareOnlyCrash covers the exact
+// crash window between a successful PrepareScannerLifecycle and the
+// BindScanner call that follows it inside the "probe-scanner-bind" CLI
+// handler: a retried invocation of the same command must still succeed
+// rather than being rejected because the journal is already "preparing".
+func TestProbeScannerBindIsRetryableAfterPrepareOnlyCrash(t *testing.T) {
+	f := newCompatFixture(t)
+	dir := "/private/tmp/codex-proxy-phase0-scanner." + f.stage[len(f.stage)-6:]
+	if os.Mkdir(dir, 0700) != nil {
+		t.Fatal("scanner dir")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir); os.Remove("/private/tmp/codex-proxy-phase0-lifecycle." + dir[len(dir)-6:]) })
+	binary := filepath.Join(dir, "secret-scan")
+	if os.WriteFile(binary, []byte("public executable fixture"), 0700) != nil {
+		t.Fatal("binary fixture")
+	}
+	if security.PrepareScannerLifecycle(f.repo, f.stage, binary) != nil {
+		t.Fatal("prepare fixture")
+	}
+	if state, err := security.ReadScannerLifecycle(f.repo, f.stage, binary); err != nil || state != security.ScannerPreparing {
+		t.Fatalf("fixture not left in preparing state: %q %v", state, err)
+	}
+	var out, diagnostic bytes.Buffer
+	if code := RunCLI(context.Background(), []string{"probe-scanner-bind", "--repo", f.repo, "--stage", f.stage, "--binary", binary}, &out, &diagnostic); code != 0 || out.String() != "bound\n" {
+		t.Fatalf("retry after prepare-only crash was rejected: code=%d out=%q diagnostic=%q", code, out.String(), diagnostic.String())
+	}
+	if state, err := security.ReadScannerLifecycle(f.repo, f.stage, binary); err != nil || state != security.ScannerBound {
+		t.Fatalf("bound state=%q err=%v", state, err)
+	}
+}
+
+func TestProbeRunCLIClosedArguments(t *testing.T) {
+	for _, args := range [][]string{{"probe-run"}, {"probe-run", "--listen", "127.0.0.1:10001", "--stage", "untrusted-do-not-echo", "--pro-auth-file", "untrusted-do-not-echo", "--", "claude"}, {"probe-run", "--listen", "127.0.0.1:11001", "--timeout", "31m", "--", "claude"}, {"probe-run", "--unknown", "untrusted-do-not-echo"}, {"probe-scanner-bind", "--repo", "untrusted-do-not-echo"}} {
+		var out, diagnostic bytes.Buffer
+		if code := RunCLI(context.Background(), args, &out, &diagnostic); code != 1 || out.Len() != 0 || diagnostic.String() != "phase0_probe_rejected\n" {
+			t.Fatal("probe argument error escaped closed command boundary")
+		}
+	}
+}
 
 func TestFixtureWritesAreRestrictiveAndRejectUnsafeTargets(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
