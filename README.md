@@ -444,6 +444,21 @@ PORT='10001' ./bin/codex-proxy subscriptions health
   `needs-reauth`, or `unknown`, optional plan labels, and the breaker snapshot.
 - `subscriptions health` reads the running server's snapshot.
 
+## Run at login and manage with Make (macOS)
+
+```bash
+make help              # every target
+make service-install   # build, install, start now and at every login
+make doctor            # verify the setup
+```
+
+The service is a per-user launchd LaunchAgent: it starts at login, is restarted
+after a crash, and runs an installed copy of the binary so rebuilding never
+disturbs it. `make status`, `make logs`, `make restart`, `make upgrade`,
+`make backup`, `make restore`, `make reauth`, `make models`, and the key
+targets cover day-to-day work. Defaults, overrides, and the failure behavior are
+in [`docs/OPERATIONS.md`](docs/OPERATIONS.md#run-at-login-and-day-to-day-operation-macos).
+
 ## Claude Code configuration
 
 This section is the operator contract for Claude Code with subscription login,

@@ -80,6 +80,80 @@ so the sidecar cannot prove they are stopped. For the first upgrade only:
 
 After the first schema-12 open, only lock-aware binaries may use the directory.
 
+## Run at login and day-to-day operation (macOS)
+
+`scripts/proxyctl.sh` runs the gateway as a per-user launchd LaunchAgent that
+starts at every login and is restarted after a crash. Every command is a Make
+target; `make help` lists them. The tooling never edits Claude Code settings,
+`~/.codex`, or any credential file.
+
+```bash
+make service-install      # build, install the binary, register the login service, start it
+make doctor               # check the whole setup, including the Claude Code settings
+make status               # service state, port, health, Codex login state
+```
+
+| What | Default (override with `make ... PORT=<n> DATA_DIR=<absolute-path> CONFIG_PATH=<absolute-path>`) |
+|---|---|
+| Installed binary | `~/.codex-proxy/bin/codex-proxy`; the previous build stays as `codex-proxy.prev` |
+| Data directory | `~/.codex-proxy/data` |
+| Config | `~/.codex-proxy/config.yaml`, seeded once from the repository's `config.yaml`; edit it there, then `make restart` |
+| Logs | `~/Library/Logs/codex-proxy/gateway.out.log` and `gateway.err.log`, rotated at 10 MiB whenever the service starts |
+| Backups | `~/.codex-proxy/backups/` |
+| Login agent | `~/Library/LaunchAgents/local.codex-proxy.gateway.plist` |
+
+Values you give on the make command line are saved in
+`~/.codex-proxy/proxyctl.env`, so later commands need no flags. A bare `PORT` or
+`DATA_DIR` in your shell is deliberately ignored: only the make command line
+and `CODEX_PROXY_*` variables count, so another project's `PORT=3000` can never
+move the gateway.
+
+**Adopting an existing data directory.** Name it and its config explicitly:
+
+```bash
+make service-install DATA_DIR='<absolute-data-dir>' CONFIG_PATH='<absolute-config.yaml>'
+```
+
+Before the installed binary touches an existing database, the installer takes a
+verified `data backup` into `~/.codex-proxy/backups/pre-install-<time>` and
+stops if any process still holds the files open. Only one process can hold the
+port and the data-directory lock, so a proxy you started in a terminal must be
+stopped (`Ctrl-C`) first; the installer names any process that holds the port.
+
+| Event | What happens |
+|---|---|
+| Login | launchd starts the service. |
+| Crash, for example `kill -9` | launchd restarts it after its 10 s throttle (measured: back after 7 s). |
+| Clean exit, for example a plain `SIGTERM` | Treated as intentional and left stopped until `make start`. |
+| `make stop` | Graceful stop (up to 30 s); it returns at the next login unless you also run `make service-disable`. |
+| `make restart` | Graceful stop, then start; use it after editing the config. |
+
+**Why the service runs an installed copy and never `bin/codex-proxy`.** macOS
+kills a running binary whose file changes underneath it. On 2026-11-14 an
+in-place `cp` over a running gateway killed it three times in 90 seconds
+(06:10:06, 06:10:48, 06:11:29), each `SIGKILL (Code Signature Invalid)`. The
+installer therefore copies the binary beside its final name and renames it into
+place; a running copy keeps its own file. `make build` does the same. Do not
+`cp`, `go build -o`, or redirect output over a binary that is running.
+
+| Command | What it does |
+|---|---|
+| `make upgrade` | Builds the current source. If it differs from the installed binary: stops the service, takes `pre-upgrade-<time>`, swaps the binary, starts, waits for health. If the new binary does not come up and a migration already ran, never start an older binary on that directory: `make restore` the pre-upgrade backup first. |
+| `make backup` | Stops the service for a moment, writes `manual-<time>`, starts it again. |
+| `make restore BACKUP=<dir> CONFIRM=1` | Moves the current data aside as `data.replaced-<time>` (never deletes it), restores the backup, starts the service. |
+| `make reauth SUBSCRIPTION=pro AUTH_FILE=<file>` | Stops the service, imports the login, starts it. Use a login created only for the proxy (for example `CODEX_HOME=~/.codex-proxy-pro codex login`): two programs refreshing one token chain invalidate each other. |
+| `make models` | Lists the Codex model IDs the running gateway serves. Reads the client key from `CODEX_PROXY_CLIENT_KEY` or asks for it with hidden input; the key is sent on stdin, never in a process argument. |
+| `make keys-issue KEY_USER=<name> KEY_DEVICE=<name>`, `make keys-list`, `make keys-revoke KEY_ID=<id>` | Client key management. |
+| `make usage`, `make auth-status`, `make cli ARGS='<subcommand>'` | The matching `codex-proxy` subcommands with the service's data directory and config. |
+| `make claude-config` | Prints the three entries Claude Code needs; the permanent edit is the manual procedure below. |
+| `make service-uninstall` | Unloads and removes the agent. Data, config, binary, logs, and backups stay. |
+
+`make doctor` also reports an `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` that
+a shell startup file exports (remove it: it bypasses your Claude login), a
+Claude Code base URL that does not point at this gateway's port, and a Codex
+alias saved as Claude Code's default model, which a Claude Code started without
+the gateway cannot reach.
+
 ## Data backup and restore
 
 Both commands take the exclusive data-directory lock and therefore refuse while
