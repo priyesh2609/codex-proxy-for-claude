@@ -522,6 +522,15 @@ remain callable but hidden: the model list omits them, and
 to (for example `...-sol-normal-extended` returns the
 `...-sol-normal-extended[1m]` record), exactly the IDs Messages accepts.
 
+The generated IDs follow whatever the account's live Codex catalogue lists, so a
+new model family needs no code or config change: `gpt-6.1-sol` becomes
+`gpt-claude-pro-6-1-sol-normal`, `-fast`, and `-extended[1m]`, and `gpt-6-astra`
+becomes `gpt-claude-pro-6-astra-normal`. The standard window is the catalogue's
+`context_window` and the extended variant uses its `max_context_window` (on
+2026-11-14: 500K and 872K for the 6.1 models, 272K and 872K for the others).
+Hidden catalogue entries are never advertised. `make models` shows what your
+running gateway serves right now.
+
 Pinned `/s/pro/anthropic` and `/s/enterprise/anthropic` are Codex-only
 operational routes for direct HTTP clients that send the legacy
 `x-api-key: cdx_...` header. They are not a Claude Code configuration.
