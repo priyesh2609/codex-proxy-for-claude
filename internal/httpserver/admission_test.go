@@ -122,7 +122,7 @@ func TestPinnedAuthKeepsLegacyFormsOnly(t *testing.T) {
 func TestProtectedSlotsReject429BeforeBodyAndReleaseOnReturn(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	slots := make(chan struct{}, 1)
-	handler := withProtectedSlots(slots, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := withProtectedSlots(&admission{slots: slots}, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/anthropic/v1/messages" {
 			close(entered)
 			<-release
@@ -165,7 +165,7 @@ func TestProtectedSlotsReject429BeforeBodyAndReleaseOnReturn(t *testing.T) {
 	}
 	func() {
 		defer func() { _ = recover() }()
-		withProtectedSlots(slots, nil, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("x") })).
+		withProtectedSlots(&admission{slots: slots}, nil, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("x") })).
 			ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", nil))
 	}()
 	if len(slots) != 0 {

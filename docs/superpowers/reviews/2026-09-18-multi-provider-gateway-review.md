@@ -1017,3 +1017,352 @@ whose SHA-256 is:
 ```text
 369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7
 ```
+
+## Spec amendment S118 — native inference identity encoding for metering
+
+Live-validation fix for finding F-002 (2026-11-14), uncommitted on
+`gateway/live-validation`:
+
+- §7: transparent inference replaces the caller's `Accept-Encoding` with
+  exactly `identity` whenever the caller admits identity under RFC 9110
+  Section 12.5.3; a caller that excludes it (`identity;q=0`, or `*;q=0`
+  without a positive `identity` entry), or whose field is outside the
+  `coding[;q=qvalue]` grammar, keeps its own field. Count and model detail
+  keep the caller's negotiation unchanged. Before this amendment Claude Code
+  2.1.318's `gzip, deflate, br, zstd` was forwarded, Anthropic compressed the
+  reply, the never-decoding usage observer reported `not_applicable`, and no
+  native inference wrote a usage row (live request
+  `01M7B3V1E0H2J1BHBNMHR5FTA8`).
+- §12: the best-effort observer list records the identity request and the
+  unchanged rule that an encoded reply is relayed unchanged, never decoded,
+  and records no row.
+- §15.2 lists the composed and unit tests.
+
+No decoder, decoded buffer, or memory term is added; §11.1 is unchanged.
+
+An independent reviewer performed the required whole-document R1–R14 pass on
+2026-11-14 and returned **zero unresolved actionable findings** for the exact
+specification whose SHA-256 is:
+
+```text
+50f77bef3ec0b6638c9993979458ad9e6446d02e67897b0296df248b9d9c7e36
+```
+
+The pass recorded two non-actionable nits, both optional and neither changing
+behavior:
+
+- N-1 (R13): §15.2's model-detail case is covered structurally by the shared
+  native relay rather than by its own end-to-end assertion, and `*;q=0` and
+  unparseable fields are tested at unit level rather than through the adapter.
+- N-2 (R14): §7's "replaces every value with exactly `Accept-Encoding:
+  identity`" also covers an absent header, where the field is added rather
+  than replaced; the required outcome is the same.
+
+The same review's one Low finding (L-1) concerned pre-existing case-variant
+duplicate keys in the `auth import` parser, outside this amendment; it was
+fixed in code and README as F-003 with no specification change. Amendment ID
+S117 is unused.
+
+## Spec amendment S119 — Claude Code system entries and truthful summary failures
+
+Live-validation fix for findings F-201 and F-104 (2026-11-14), uncommitted on
+`gateway/live-validation`. Every live provider switch failed open with
+`handoff_failure:"provider"` and no handoff usage row: Claude Code 2.1.318
+sends `role:"system"` entries inside `messages` (a Codex-to-Haiku turn carried
+11 messages, 4 of them system), the source-summary projector rejected the
+first one, and no summary request was ever sent in either direction.
+
+- §10.2: system entries are summarized as user-role conversation data in both
+  formats (never role `system`, which Anthropic accepts only directly before
+  an assistant message or at the end of `messages`: live 400 "messages.23:
+  role 'system' must precede an 'assistant' message or end the array"; never
+  Codex `developer`); non-content members are dropped and a directive-only
+  `content:[]` entry is omitted. Every summary request ends with one fixed
+  user request turn after the conversation and any active prior handoff:
+  live, Haiku given the instruction only in its system blocks answered the
+  pending question ("4412", 4 output tokens) instead of summarizing. Every
+  schema rejection, including text that is not JSON, is `invalid_output`.
+- §13: new failure class `invalid_request` (summary request could not be
+  built or exceeded its bound; no provider call); `provider` is kept for a
+  source call that failed, including a summary body or stream cut short.
+- §15.2 lists the composed and unit tests.
+
+No bound, memory term, configuration key, or route changes. Live evidence on
+the debug instance (fixed build, session `d04c1564-...`): Codex-to-Haiku
+`01M7BCR1DZPVFN83YTCN37SF98` and Haiku-to-Codex `01M7BCRGWFZ8T7Z906GQDQR3R7`
+both `handoff_outcome:"generated"`, with handoff rows
+`01M7BCRBTFT5242W3X54Q49HCK` (openai/pro) and `01M7BCRQNBYZZMB6FVAS8HK90F`
+(anthropic/active-oauth).
+
+An independent reviewer performed the required whole-document R1–R14 pass on
+2026-11-14 for the exact specification whose SHA-256 is:
+
+```text
+3f8dff9dfa24042cbd995e44e8e70ecdc5668ec889ac7ca89afeae2e1cd2c503
+```
+
+It did **not** return a clean result: one Major and four Minor actionable
+findings remain unresolved, so S119 is not review-clean. The S119 code fixes
+the live failure it targets (Claude Code `-p` sessions now hand off both
+ways), and nothing below is a regression against the pre-S119 state, where
+every Claude Code boundary already failed open.
+
+| ID | Severity | Criteria | Finding | Required disposition |
+|---|---|---|---|---|
+| S119-A1 | Major | R1/R6/R14 | §10.2 projects system entries "with the same content" and also says "No tool definitions are sent". Interactive Claude Code system entries carry `tool_addition` blocks (finding F-304). Example: a recorded interactive body has message 4 = system `[text, tool_addition(Artifact), tool_addition(AskUserQuestion, cache_control)]`; on a switch from Claude to Codex the Anthropic-format summary request gets message 4 as role `user` with both `tool_addition` blocks copied verbatim, so a tool definition is sent, and Anthropic is expected to reject the block outside a system entry (not verified live). The Codex format already turns the block into text. | Spec and projector: render non-text system blocks in the Anthropic format as text data (as `tool_use`/`tool_result` already are) or omit them; add a test on a recorded interactive body |
+| S119-A2 | Minor | R14 | "The fixed instruction stays the summary request's only instruction channel" contradicts the fixed closing user turn of the next sentence, which is also an instruction | Reword: the gateway's fixed texts (the instruction and the closing request turn) are the only instructions; system entries are data |
+| S119-A3 | Minor | R14 | §10.3 "The coordinator never invents a synthetic user turn" now reads against the S119 summary request turn, and §10.3's list of what the summary-request bound includes omits that turn | Scope the sentence to the target request; name the request turn in the bound list (it fits the existing 16,384-byte fixed term of §11, so no bound changes) |
+| S119-A4 | Minor | R10 | §13 defines `invalid_request` as a summary request that "could not be built from the incoming conversation or exceeded its bound", but the code also reports generator-input faults outside the conversation as `invalid_request` (two `Authorization` values, no Codex client for the subscription) | Widen the §13 wording, or report those as `provider` |
+| S119-A5 | Minor | R8/R10 | §10.2 makes a Codex summary that exceeds a stream bound `invalid_output`. With the default 256 KiB event bound, the 128× processed-stream bound is 32 MiB, equal to the Codex transport's own raw-byte body limit, which counts SSE framing and so trips first; that error is now reported as `provider` (before S119 every stream error was `invalid_output`) | Map the transport's size-limit codes to `invalid_output`, or state the exception in §10.2 |
+
+Status after amendment S121 (2026-11-14; confirmed by the independent
+S121 review below): S119-A1 resolved (a system entry keeps only its text in
+both formats, `tool_addition` and every other non-text block dropped; unit
+test on a sanitized copy of the recorded interactive body, composed test
+whose native stub rejects `tool_addition` outside a system entry); S119-A2
+resolved (reworded: the fixed instruction and fixed request turn are the only
+instructions, system-entry text is data); S119-A3 resolved (§10.3 sentence
+scoped to the target request, request turn named in the bound list);
+S119-A4 resolved by widening §13 to every case where the source provider is
+never called; S119-A5 resolved in code (the Codex transport's size-limit
+codes map to `invalid_output`) and stated in §10.2. Not taken up: review
+round 2 R2-3 (a closed status sub-class for `provider`), which needs a new
+§13 field.
+
+Non-actionable note: the §10.2 description of where build 2.1.318 places
+system entries is an observation, not a requirement.
+
+## Spec amendment S120 — model detail resolves callable hidden aliases
+
+Live-validation fix for finding F-101 (2026-11-14), uncommitted on
+`gateway/live-validation`. `GET /anthropic/v1/models/<id>` answered a local
+404 for every callable hidden Codex spelling (`...-sol-normal-extended`, which
+Claude Code sends after stripping `[1m]`, `-long`, direct `[1m]`, and
+`claude-gpt-*`), although Messages and token counting accepted the same IDs
+(count_tokens for `...-extended`: 200, `input_tokens` 80). The registry built
+detail only from advertised records while resolution also held the hidden
+forms. This is pre-existing, not a gateway regression: v1's detail searched
+only the listed models.
+
+- §8: model detail answers exactly the IDs the registry routes to Codex. An
+  advertised alias returns its own record; a hidden compatibility form returns
+  the advertised record it routes to, whose `id` is that advertised alias. The
+  list is unchanged, the hidden form reuses the advertised record's encoding
+  (no new encoded bytes), a denylisted or collision-suppressed form has no
+  local detail, and a pinned route answers 404 for an ID outside its view.
+- §8 registry paragraph: detail shares the dispatch resolution.
+- §15.2 lists the registry and surface tests.
+
+No bound, memory term, configuration key, or route changes. Before it was
+applied, the independent review corrected the proposed text in three places:
+"an ID that Messages would reject" became an ID the registry does not route to
+Codex (on the unpinned route Messages forwards an unknown ID to Anthropic
+rather than rejecting it); the undefined "suffixless `-extended` wire ID"
+became a generated large-context alias spelled without its `[1m]` client hint,
+with the live IDs kept only as a marked example; and the pinned-route 404 and
+the §15.2 test item were added.
+
+| ID | Severity | Criteria | Finding | Disposition |
+|---|---|---|---|---|
+| S120 | Minor | R2/R4/R13 | Model detail returned a local 404 for callable hidden Codex IDs that Messages and token counting accepted | Detail answers exactly the routed Codex IDs with the advertised record; pinned 404 and tests stated |
+
+The same independent reviewer performed the required whole-document R1–R14
+pass for the exact specification whose SHA-256 is:
+
+```text
+302fda2c45ca5d07c7933c90eced464f002c97b72da8c91344730c62a8443ac9
+```
+
+The S120 text itself has **zero unresolved actionable findings** after the
+corrections above. The whole document is **not** review-clean at this digest:
+findings S119-A1 to S119-A5, recorded in the S119 section, remain unresolved.
+
+## Spec amendment S121 — summary system entries keep only text; media placeholders
+
+Follow-up to S119 for review round 2 finding R2-1 (Major) and S119-A1..A5,
+plus finding F-401 (summary requests carried tool-result images as base64
+text), uncommitted on `gateway/live-validation`.
+
+- §10.2: a system entry is summarized as user-role data holding only its
+  text; every non-text block, notably the `tool_addition` blocks interactive
+  Claude Code sends after a mid-conversation tool change, is dropped, so no
+  tool definition reaches a summary request (S119-A1). Example: recorded body
+  message 4 = system `[text(107), tool_addition(Artifact),
+  tool_addition(AskUserQuestion)]` was copied as a user message with both
+  blocks into the Anthropic-source summary. An entry whose content precedes
+  its role and already holds a non-text block fails the projection. Image and
+  document blocks, top-level or inside a `tool_result`, become
+  `[image omitted]` / `[document omitted]` in both formats: lane D measured a
+  44 KB PNG raising the Codex-source summary from about 11K to 45,849 input
+  tokens and the Claude-source one from 16-17K to 71.7K. The fixed
+  instruction and the fixed request turn are the only instructions
+  (S119-A2). The Codex transport's body/line/frame size limits stop a
+  summary stream like the summary bounds (S119-A5).
+- §10.3: "never invents a synthetic user turn" scoped to the target request;
+  the request turn is named in the summary-request bound (S119-A3; fits the
+  existing 16,384-byte fixed term, no bound change).
+- §13: `invalid_request` covers every case where the source provider is
+  never called (S119-A4); a size-limit stop is `invalid_output`.
+- §15.2: S119 bullet extended with the tests.
+
+No bound, memory term, configuration key, or route changes.
+
+An independent reviewer performed the required whole-document R1–R14 pass on
+2026-11-14 for the exact specification whose SHA-256 is:
+
+```text
+aed27eaafa38aa6d605c87a6c7a957b5a122c41755083693935e1afb97349c31
+```
+
+It confirmed S119-A1 to S119-A5 resolved as the S119 section states, against
+code and tests. A projection of the recorded interactive body now emits
+message 4 as one text block in both formats. It returned **no Blocker or Major
+and two Minor actionable findings**, so S121 is not yet review-clean:
+
+| ID | Severity | Criteria | Finding | Required disposition |
+|---|---|---|---|---|
+| S121-B1 | Minor | R14 | §10.2 says image and document blocks "at the top level of a message or inside a `tool_result`" become placeholders, "so no media bytes or media type reach a summary request". The code replaces exactly two positions: a message's own content blocks, and the direct elements of any block's `content` array. Media deeper than that, or under an object-valued `content`, still reaches the summary in both formats. Probed examples: a server-tool `web_fetch_tool_result` whose `content.content` is a base64 PDF `document`, and an image inside a `search_result` inside a `tool_result`; both were copied (escaped JSON in the Codex format, a verbatim block in the Anthropic format). Claude Code's own `Read`, `WebFetch`, and MCP results are direct `tool_result` elements and are covered | State the exact scope instead of the absolute "no media bytes" claim, or recurse through nested `content` |
+| S121-B2 | Minor | R10 | §13 now says "a summary stream stopped by a size limit, including the Codex transport's own body, line, or frame limit, is `invalid_output`". The Codex transport's response-metadata limit (`response_metadata_too_large`, response headers or trailers over budget) is still `provider`, while the same overflow on an Anthropic-source summary is `invalid_output` | Name exactly the three limits in §13, or also map `response_metadata_too_large` to `invalid_output` |
+
+Non-actionable notes: one line of the §10.2 S119/S121 paragraph exceeds the
+spec's wrap width, and the build-2.1.318 placement description remains an
+observation.
+
+## Spec amendment S122 — structured-output Anthropic summaries; request turn names the user task
+
+Live-validation fix for finding F-108 (lane A, :11001): two summaries whose
+source model was `claude-haiku-5-5` were answered HTTP 200 (usage rows with 342
+and 599 output tokens) and rejected by validation as `invalid_output`, while
+Sonnet- and Opus-source summaries passed. The summary text is never logged and
+the failure did not reproduce in eight further Haiku-source summaries of the
+same conversation shape on the debug instance, so the exact deviation is not
+known; assistant prefill is not available (current models, Haiku 5.5
+included, answer it with 400).
+
+- §10.2: for a source model in a documented structured-output family the
+  Anthropic-source summary request carries the closed schema as
+  `output_config.format` (`json_schema`, all fields required,
+  `additionalProperties:false`, `version` enum `[1]`); other models keep the
+  plain request; byte and count bounds stay with validation.
+- §10.2: the fixed request turn names itself as the gateway's message and
+  states that the objective is the user's task. Live, Haiku read the S119
+  wording ("the latest request") as the request turn itself and wrote the
+  objective "Provide a handoff summary of the conversation so far".
+- §15.2: tests listed.
+
+No bound, memory term, configuration key, or route changes. Live (debug
+instance :11007, fixed build): Haiku-source switch `01M7BTBGEWFDW7G9PNMFH6E7GV`
+`generated`, handoff row `01M7BTBQEBV32K54B6N2PRCGTF` (haiku, 200, out 1386),
+objective = the user's task.
+
+An independent reviewer performed the required whole-document R1–R14 pass on
+2026-11-14 for the exact specification whose SHA-256 is:
+
+```text
+ec95ac0d39919319f9dda5ca94f85f23af3ac8287a624183afc6e231d6e7efcd
+```
+
+What the review checked:
+
+- **Family list.** The nine families in §10.2 and in the code are exactly the
+  models the Claude API documentation lists as supporting structured outputs:
+  Fable 5 and 5.1, Mythos 5 and 5.1, Opus 5 and 5.5, Sonnet 5 and 5.5,
+  Haiku 5.5, Opus 4.8, Haiku 4.5, and the legacy Opus 4.5 and 4.1.
+- **Prefix matching.** Matching requires `-` after the family name, so
+  `claude-opus-4-10` would not match `claude-opus-4-1`.
+- **Schema features.** The format uses only supported features: object,
+  array, string, integer, `enum`, `required`, and `additionalProperties:false`.
+  It uses no `minLength` or `maxItems`.
+- **Unlisted models.** Models outside the list, such as Opus 4.7/4.6 and
+  Sonnet 4.6/4.5, keep the plain request.
+- **Blast radius.** A summary 400 is still only a fail-open `provider`
+  handoff failure. It never becomes a user-visible error.
+
+It returned **no Blocker or Major and two Minor actionable findings**, so S122
+is not yet review-clean:
+
+| ID | Severity | Criteria | Finding | Required disposition |
+|---|---|---|---|---|
+| S122-C1 | Minor | R14 | §10.3 lists what the summary-request bound includes ("escaped bridge, prologue, epilogue, fixed summary instruction, fixed summary request turn, and JSON container growth") but not the fixed `output_config` format S122 adds, about 900 bytes. The fixed texts together stay under 3 KB, inside the 16,384-byte fixed term of §11, so no bound changes | Name the fixed structured-output format in the §10.3 list |
+| S122-C2 | Minor | R13 | §15.2 says the request "for each documented structured-output family" carries the format. `TestSummaryAnthropicStructuredOutputFormat` covers six IDs (haiku-5-5, sonnet-5-5, opus-5-5, fable-5-1, opus-4-8, haiku-4-5). It does not cover the Mythos, Opus 4.5, or Opus 4.1 families, an exact family ID such as `claude-opus-5`, or a prefix-boundary negative | Add those cases to the table test, or narrow the §15.2 wording |
+
+Non-actionable notes:
+
+- **"Can only be one object of the closed shape" overstates.** A `refusal` or
+  `max_tokens` stop can still return non-conforming text. The envelope and
+  schema validation stay authoritative and report it as `invalid_output`.
+- **The gateway claim is not verifiable.** The request turn's "comes from the
+  gateway" claim is not authenticated, because conversation text can repeat
+  it. The real turn is always last, and the bridge is injected as untrusted
+  data (§10.3), so a forged copy can only shape the summary's content.
+- **A request-side 400 remains possible.** Anthropic documents structured
+  outputs as incompatible with citations. A supported-model summary over
+  history containing a top-level citation-enabled block that the projector
+  copies verbatim (for example a `search_result`) could still return 400 and
+  fail open. Claude Code does not send such blocks.
+
+S121-B1 and S121-B2, recorded in the S121 section, remain unresolved at this
+digest.
+
+## Spec amendment S123 — separate count capacity; session ID case like v1
+
+Owner-approved live-validation fixes F-203 ("separate count capacity") and
+F-103 ("lowercase like v1"), 2026-11-14.
+
+- §11.1 (F-203): a Claude Code `/context` sends 40 to 86 count_tokens at once.
+  Live (lane B, :11003), with 12 protected slots refused at once, 19 of 50
+  Haiku counts and 3 of 36 Codex counts were a local 429. Counts of either
+  provider now hold at most `settings.count_request_slots` (K, default 8,
+  validated `K < protected_request_slots`) protected slots, so 4 stay free of
+  counts for inference, which never waits. A count that finds its slots busy
+  waits before its body is read, FIFO, among at most `max_inbound_connections -
+  protected_request_slots - discovery_max_concurrency - 4` (110) waiters for
+  at most 30 s, then gets the same 429 + `Retry-After: 1`; a client that
+  leaves is 499 at once. Native counts use their own K-sized pool instead of
+  `anthropic.max_concurrency`. K is a subset of the protected slots and
+  waiters hold no body, so the retained envelope (509.9765625 MiB) is
+  unchanged.
+- §11 configuration: new key `settings.count_request_slots` (default 8,
+  maximum 63, cross-field `< protected_request_slots`).
+- §10.1 (F-103): an uppercase or mixed-case canonical UUID in
+  `x-claude-code-session-id` is lowercased (ASCII A-F only) and that one value
+  is used for the session key, the forwarded header, the Codex cache/session
+  headers, and logs; every other noncanonical value is still 400 (owner
+  decision: non-UUIDs keep the 400).
+- §15.2: tests listed.
+
+No route, error code, or memory term changes.
+
+An independent reviewer performed the required whole-document R1–R14 pass on
+2026-11-14 for the exact specification whose SHA-256 is:
+
+```text
+15baad81ec7e2d4b646797dea81316449072e5da1a90e6ac128de2a5263a8e1e
+```
+
+Confirmed against code and tests:
+
+- Inference still never waits.
+- Counts hold at most `K < P` protected slots. They take a count slot, then a
+  protected slot, under one 30 s deadline.
+- Waiting is FIFO: Go queues blocked senders, and a freed slot goes to the
+  first waiter, never to a newcomer's non-blocking send.
+- Waiters are capped at `W`. A cancel while waiting is 499, and no body is
+  read while waiting.
+- The native count pool is separate from native inference and from discovery.
+  Any native count is also inside a protected slot, so native upstream
+  concurrency stays at most `P + D`.
+- The session header is lowercased (ASCII A–F only). The canonical check
+  applies after lowercasing, and exactly one lowercase header spelling is
+  forwarded.
+
+It returned **no Blocker or Major and three Minor actionable findings**, so
+S123 is not yet review-clean:
+
+| ID | Severity | Criteria | Finding | Required disposition |
+|---|---|---|---|---|
+| S123-D1 | Minor | R2/R14 | §7 still says the Anthropic transport sets `MaxConnsPerHost=max_concurrency+discovery_max_concurrency`; the code now adds `count_request_slots` (8 + 2 + 8 = 18 at the defaults) | Restate §7 with the count pool |
+| S123-D2 | Minor | R11/R14 | `count_request_slots` defaults to 8 and must be below `protected_request_slots`. A configuration that was valid before S123 with `protected_request_slots` between 4 and 8 (for example 8, to save memory) now fails startup with "cross-field: count_request_slots must be below protected_request_slots" until the operator adds the key. The spec and README state no upgrade note or derived default | Derive the default from P when the key is absent (for example `min(8, P-1)`), or document the upgrade step |
+| S123-D3 | Minor | R7 | The 30 s count wait equals the server's whole-request read deadline (`ReadTimeout` 30 s, measured from the start of the request read, before headers). A count admitted after `header time + wait >= 30 s` reads a body larger than the first buffered bytes past that deadline and gets `400 invalid_request_error` from the body reader instead of being served or receiving the documented 429. Claude Code on localhost sends headers at once, so only counts admitted in the last milliseconds of the wait are exposed | End the count wait a margin before the read deadline (for example 25 s), or extend the read deadline once a count is admitted |
+
+S121-B1/B2 and S122-C1/C2, recorded above, remain unresolved at this digest.

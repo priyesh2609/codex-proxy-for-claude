@@ -123,6 +123,11 @@ func (nativeHeaderView) MarshalJSON() ([]byte, error) { return []byte(`"[REDACTE
 type NativeOptions struct {
 	Usage    UsageReporter
 	Dispatch DispatchReporter
+	// Count, when set, is native count_tokens' own pool (sized
+	// settings.count_request_slots, F-203), distinct from the normal native
+	// and discovery pools, so a /context burst never takes capacity from
+	// native inference. Nil keeps count on the normal native pool.
+	Count provider.CapacityPool
 	// SummaryMaxOutputTokens is handoff.max_output_tokens; zero keeps the
 	// default SummaryMaxOutputTokens.
 	SummaryMaxOutputTokens int
@@ -197,14 +202,19 @@ func NewNative(client *Client, discovery, native provider.CapacityPool, usage Us
 // dispatch reporter the composition root uses for request-log attribution
 // and section-13 diagnostics.
 func NewNativeWithOptions(client *Client, discovery, native provider.CapacityPool, options NativeOptions) (*Native, error) {
-	if client == nil || discovery == nil || native == nil || discovery == native {
+	if client == nil || discovery == nil || native == nil || discovery == native ||
+		(options.Count != nil && (options.Count == native || options.Count == discovery)) {
 		return nil, errors.New("anthropictransport: invalid native wiring")
+	}
+	count := native
+	if options.Count != nil {
+		count = options.Count
 	}
 	adapter := NewAdapter(client, native, options.Usage)
 	adapter.dispatch = options.Dispatch
 	return &Native{
 		Adapter: adapter,
-		Counter: NewCounter(client, native),
+		Counter: NewCounter(client, count),
 		Models:  NewModels(client, discovery, native),
 		Summary: NewSummaryGenerator(client, native).WithMaxOutputTokens(options.SummaryMaxOutputTokens),
 	}, nil
@@ -229,6 +239,9 @@ func (a *Adapter) Serve(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		defer a.reportLocal(ctx, g)
 		return g.localFailure(provider.FailureTranslation, lerr.status, lerr.errType, lerr.message)
 	}
+	// Ask for an unencoded reply whenever the client admits one, so the
+	// usage observer can meter it (F-002; see preferIdentityEncoding).
+	preferIdentityEncoding(header)
 	token, capacity := a.native.Acquire(ctx)
 	switch {
 	case capacity == provider.CapacityAcquired && token != nil:

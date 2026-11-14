@@ -27,9 +27,21 @@ const summaryAllFields = 1<<len(summaryFields) - 1
 // ValidateSummary validates extracted summary content in place against the
 // closed handoff schema and returns the sub-slice holding the JSON document
 // (one outer Markdown fence removed). It uses only s and zeroes it on return;
-// it materializes no decoded tree and allocates nothing.
+// it materializes no decoded tree and allocates nothing. Every rejection is
+// ErrSummarySchema, including content that does not tokenize as JSON at all.
+// Example (F-201/F-104): asked "What is the codename? Reply with just the
+// codename.", a source model that answers instead of summarizing returns
+// "BLUE-HERON-7731"; the scanner stops at 'B' with json_syntax_invalid, which
+// the coordinator, knowing only ErrSummarySchema as an output error, used to
+// report as handoff_failure "provider". (Haiku's live answer "4412" happened
+// to tokenize as a number and was already reported as invalid_output.)
 func ValidateSummary(content []byte, s *Scratch) (doc []byte, err error) {
 	defer s.Zero()
+	defer func() {
+		if err != nil {
+			doc, err = nil, ErrSummarySchema
+		}
+	}()
 	doc, ok := stripSummaryFence(content)
 	if !ok || len(doc) > maxSummaryDocumentBytes {
 		return nil, ErrSummarySchema

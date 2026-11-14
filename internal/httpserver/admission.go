@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"codex-proxy-for-claude/internal/meter"
 )
@@ -15,6 +16,13 @@ const (
 	// multi-provider route (spec section 6.2).
 	LocalKeyHeader        = "X-Codex-Proxy-Key"
 	defaultProtectedSlots = 12
+	// DefaultCountWait bounds how long one count_tokens request waits for a
+	// count slot or protected slot before the local 429. Live, a Claude Code
+	// /context on haiku finished native counts at about 13 per second with 8
+	// in flight (31 in 2.4 s), so the largest burst seen, 86 counts, drains
+	// in about 86 / 13 = 6.6 s; 30 s leaves 4.5x headroom (counts slower than
+	// 2.6 s each) while still ending in the same 429 + Retry-After: 1.
+	DefaultCountWait = 30 * time.Second
 	// initialBodyCapacity caps the first allocation so memory tracks bytes
 	// actually received, never a client's declared Content-Length.
 	initialBodyCapacity = 64 << 10
@@ -113,19 +121,110 @@ func pinnedClientKey(header http.Header) (string, bool) {
 	return parts[1], parts[1] != ""
 }
 
+// admission is the protected-request gate of spec section 11.1.
+//
+// Every bodied protected request holds one of the slots (P, default 12)
+// while its handler runs; a request that finds them all busy is a local 429
+// at once, as before. count_tokens POSTs (F-203) are the exception, because
+// one Claude Code /context sends 40 to 86 of them at once: live, with P = 12
+// and no waiting, 19 of 50 haiku counts and 3 of 36 Codex counts got a local
+// 429. A count first takes one of countSlots (K, default 8, validated K < P)
+// and only then a protected slot, so counts hold at most K protected slots
+// and the other P - K = 4 always remain for inference, which never waits.
+// When the K count slots are busy, the count joins at most cap(countWaiters)
+// (W = max_inbound_connections - P - discovery - 4 = 110 by default) FIFO
+// waiters for up to countWait, and returns 499 at once if the client leaves.
+// Waiting happens before any body byte is read, so a waiter retains only its
+// connection's header allowance, already in the A x I envelope term, and K is
+// a subset of P: the retained-buffer envelope (509.98 MiB) does not change.
+// A nil countSlots keeps the old immediate behaviour for counts.
+type admission struct {
+	slots        chan struct{}
+	countSlots   chan struct{}
+	countWaiters chan struct{}
+	countWait    time.Duration
+}
+
+type admissionResult int
+
+const (
+	admitted admissionResult = iota
+	admissionExhausted
+	admissionCanceled
+)
+
+// acquireCount takes a count slot, then a protected slot, within one
+// countWait deadline; on any failure it holds nothing.
+func (a *admission) acquireCount(ctx context.Context) (func(), admissionResult) {
+	deadline := time.NewTimer(a.countWait)
+	defer deadline.Stop()
+	select {
+	case a.countSlots <- struct{}{}:
+	default:
+		select {
+		case a.countWaiters <- struct{}{}:
+		default:
+			return nil, admissionExhausted
+		}
+		select {
+		case a.countSlots <- struct{}{}:
+			<-a.countWaiters
+		case <-ctx.Done():
+			<-a.countWaiters
+			return nil, admissionCanceled
+		case <-deadline.C:
+			<-a.countWaiters
+			return nil, admissionExhausted
+		}
+	}
+	// Counts hold at most K < P protected slots, so this waits only while
+	// inference holds all of the remaining ones.
+	select {
+	case a.slots <- struct{}{}:
+	case <-ctx.Done():
+		<-a.countSlots
+		return nil, admissionCanceled
+	case <-deadline.C:
+		<-a.countSlots
+		return nil, admissionExhausted
+	}
+	return func() { <-a.slots; <-a.countSlots }, admitted
+}
+
+func isCountTokensPath(path string) bool {
+	endpoint, ok := CanonicalAnthropicEndpoint(path)
+	return ok && strings.HasSuffix(endpoint, "/v1/messages/count_tokens")
+}
+
 // withProtectedSlots admits at most cap(slots) protected requests that carry
 // a body (every POST, and any other method with a body) before any body byte
-// is read, and releases the slot only when the handler returns.
-func withProtectedSlots(slots chan struct{}, recorder *meter.Recorder, next http.Handler) http.Handler {
+// is read, and releases the slot only when the handler returns. count_tokens
+// POSTs go through the bounded count wait described on admission.
+func withProtectedSlots(gate *admission, recorder *meter.Recorder, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hasBody := r.Body != nil && r.Body != http.NoBody
 		if !isProtectedAnthropicPath(r.URL.Path) || (r.Method != http.MethodPost && !hasBody) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
+		result := admissionExhausted
+		var release func()
+		if gate.countSlots != nil && r.Method == http.MethodPost && isCountTokensPath(r.URL.Path) {
+			release, result = gate.acquireCount(r.Context())
+		} else {
+			select {
+			case gate.slots <- struct{}{}:
+				release, result = func() { <-gate.slots }, admitted
+			default:
+			}
+		}
+		switch result {
+		case admitted:
+			defer release()
+		case admissionCanceled:
+			writeClientCanceled(w)
+			recordAudit(r, recorder, clientKey(r), pathSubscription(r.URL.Path), 499, meter.OriginClient, "client_canceled", nil)
+			return
 		default:
 			w.Header().Set("Retry-After", "1")
 			writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", "too many concurrent requests")

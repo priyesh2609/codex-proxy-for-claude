@@ -159,6 +159,17 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (dispatch, bool)
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid x-claude-code-session-id")
 		return dispatch{}, false
 	}
+	if sessionID != "" {
+		// One canonical value for every consumer (F-103): the session key,
+		// the Codex adapter's prompt_cache_key/session-id/thread-id, the
+		// native forward, and the request log all read this header.
+		for name := range r.Header {
+			if strings.EqualFold(name, "X-Claude-Code-Session-Id") {
+				delete(r.Header, name)
+			}
+		}
+		r.Header.Set("X-Claude-Code-Session-Id", sessionID)
+	}
 	clientKey, keyOK := h.cfg.ClientKeyID(r.Context())
 	requestID, idOK := h.cfg.RequestID(r.Context())
 	if !keyOK || clientKey == "" || !idOK || requestID == "" {
@@ -320,8 +331,9 @@ func (h *Handler) diagnose(ctx context.Context, code string) {
 
 // sessionFromHeader returns the canonical x-claude-code-session-id, or "" when
 // absent (the stateless branch). A present header must be exactly one value
-// across every spelling of the name, and that value must be a canonical
-// lowercase RFC UUID: version 1-8, variant 8|9|a|b.
+// across every spelling of the name, and that value, with ASCII A-F
+// lowercased, must be a canonical RFC UUID: version 1-8, variant 8|9|a|b.
+// The returned value is always lowercase.
 func sessionFromHeader(header http.Header) (string, bool) {
 	var values []string
 	for name, vs := range header {
@@ -329,14 +341,34 @@ func sessionFromHeader(header http.Header) (string, bool) {
 			values = append(values, vs...)
 		}
 	}
-	switch {
-	case len(values) == 0:
+	if len(values) == 0 {
 		return "", true
-	case len(values) == 1 && canonicalSessionID(values[0]):
-		return values[0], true
-	default:
+	}
+	if len(values) != 1 {
 		return "", false
 	}
+	// F-103: `claude -p --session-id "$(uuidgen)"` on macOS sends
+	// 028C1814-F661-404B-9E8D-B368DF7A5033; it was a local 400 that Claude
+	// Code retried 6 times. Like v1, the gateway now lowercases A-F (ASCII
+	// only, so no other character can turn into a hex digit) and applies the
+	// unchanged canonical check to the result: 028c1814-f661-404b-9e8d-
+	// b368df7a5033 is served, while a wrong shape, version, or variant in
+	// either case is still a 400.
+	lowered := asciiLower(values[0])
+	if !canonicalSessionID(lowered) {
+		return "", false
+	}
+	return lowered, true
+}
+
+func asciiLower(v string) string {
+	b := []byte(v)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 func canonicalSessionID(v string) bool {

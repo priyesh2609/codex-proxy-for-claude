@@ -187,9 +187,11 @@ func appendID(buf *bytes.Buffer, id []byte, present bool) {
 	buf.WriteByte('"')
 }
 
-// serveModelDetail serves local metadata for an advertised exact Codex alias
-// (empty query only) and otherwise relays to Anthropic unchanged. A callable
-// but unadvertised Codex alias is never sent to Anthropic: it is a local 404.
+// serveModelDetail serves local metadata for every ID the registry routes to
+// Codex (empty query only) and otherwise relays to Anthropic unchanged. A
+// callable hidden spelling (-long, direct [1m], suffixless -extended,
+// claude-gpt-*) answers with the advertised record it routes to (F-101). A
+// callable ID without a record is never sent to Anthropic: it is a local 404.
 func (h *Handler) serveModelDetail(w http.ResponseWriter, r *http.Request, segment string) {
 	model, ok := decodeModelSegment(segment)
 	if !ok {

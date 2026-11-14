@@ -202,6 +202,39 @@ func TestMigration12FromEveryLegacyVersion(t *testing.T) {
 	}
 }
 
+// TestMigration12AcceptsV1BackportDiagnostic pins R2-2. The v1 F-304 backport
+// (backups/patches/v1-backport-f304-tool-addition.patch) makes v1, which stays
+// at schema 11, write request_log.diagnostics = ["dropped_system_block"] when
+// Claude Code sends a system block of an unknown type. Before this change the
+// migration-12 preflight treated that value as outside the legacy vocabulary:
+// a v11 database with 1 such row reported request_log/diagnostics count 1 and
+// the gateway refused to start. Now the row upgrades byte-for-byte.
+func TestMigration12AcceptsV1BackportDiagnostic(t *testing.T) {
+	dir, db := legacyDatabase(t, 11)
+	insertLegacyLog(t, db, 11, "l-v1-backport", "u", "pro", "/anthropic/v1/messages")
+	insertLegacyLog(t, db, 11, "l-plain", "u", "pro", "/anthropic/v1/messages/count_tokens")
+	mustExec(t, db, `UPDATE request_log SET diagnostics = '["dropped_cache_control","dropped_system_block"]' WHERE request_id = 'l-v1-backport'`)
+	before := legacyRows(t, db, "request_log", migration12RequestLogLegacyColumns, nil)
+	_ = db.Close()
+
+	opened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open(v11 with dropped_system_block): %v", err)
+	}
+	defer opened.Close()
+	if got := ledgerVersions(t, opened.DB); !slices.Equal(got, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
+		t.Fatalf("ledger = %v", got)
+	}
+	if got := legacyRows(t, opened.DB, "request_log", migration12RequestLogLegacyColumns, nil); !slices.Equal(got, before) {
+		t.Fatalf("request_log rows changed:\n got %q\nwant %q", got, before)
+	}
+	var diagnostics string
+	if err := opened.DB.QueryRow(`SELECT diagnostics FROM request_log WHERE request_id = 'l-v1-backport'`).Scan(&diagnostics); err != nil ||
+		diagnostics != `["dropped_cache_control","dropped_system_block"]` {
+		t.Fatalf("diagnostics=%q err=%v", diagnostics, err)
+	}
+}
+
 func assertBackfill(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var bad int
@@ -314,6 +347,7 @@ func TestMigration12PreflightMatchesDDL(t *testing.T) {
 		log("upstream_endpoint", nil),
 		log("diagnostics", `{}`, migration12CheckDiagnostics), log("diagnostics", `[`, migration12CheckDiagnostics),
 		log("diagnostics", `["image_unsupported"]`),
+		log("diagnostics", `["dropped_system_block"]`), // F-304 / R2-2: see TestMigration12AcceptsV1BackportDiagnostic
 		{table: "request_log", column: "diagnostics", value: `[1]`, want: []string{migration12CheckDiagnostics}, preflightOnly: true},
 		{table: "request_log", column: "diagnostics", value: `["other"]`, want: []string{migration12CheckDiagnostics}, preflightOnly: true},
 	}

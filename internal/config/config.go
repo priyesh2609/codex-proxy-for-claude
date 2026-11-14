@@ -112,14 +112,17 @@ func (t *AliasTarget) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type Settings struct {
-	KeepaliveInterval         string     `yaml:"keepalive_interval"`
-	ModelsRefresh             string     `yaml:"models_refresh"`
-	CatalogUnionTTL           string     `yaml:"catalog_union_ttl"`
-	DebugMaxWindow            string     `yaml:"debug_max_window"`
-	DebugCaptureBodies        bool       `yaml:"debug_capture_bodies"`
-	DebugBodyMaxBytes         int64      `yaml:"debug_body_max_bytes"`
-	MaxRequestBody            int64      `yaml:"max_request_body"`
-	ProtectedRequestSlots     int        `yaml:"protected_request_slots"`
+	KeepaliveInterval     string `yaml:"keepalive_interval"`
+	ModelsRefresh         string `yaml:"models_refresh"`
+	CatalogUnionTTL       string `yaml:"catalog_union_ttl"`
+	DebugMaxWindow        string `yaml:"debug_max_window"`
+	DebugCaptureBodies    bool   `yaml:"debug_capture_bodies"`
+	DebugBodyMaxBytes     int64  `yaml:"debug_body_max_bytes"`
+	MaxRequestBody        int64  `yaml:"max_request_body"`
+	ProtectedRequestSlots int    `yaml:"protected_request_slots"`
+	// CountRequestSlots is how many protected slots count_tokens requests may
+	// hold at once (F-203); validated below ProtectedRequestSlots.
+	CountRequestSlots         int        `yaml:"count_request_slots"`
 	MaxInboundConnections     int        `yaml:"max_inbound_connections"`
 	BreakerStrikeThreshold    int        `yaml:"breaker_strike_threshold"`
 	CircuitOpenMS             int64      `yaml:"circuit_open_ms"`
@@ -166,6 +169,7 @@ func defaultConfig() Config {
 			DebugBodyMaxBytes:         4096,
 			MaxRequestBody:            10_485_760,
 			ProtectedRequestSlots:     12,
+			CountRequestSlots:         8,
 			MaxInboundConnections:     128,
 			BreakerStrikeThreshold:    5,
 			CircuitOpenMS:             5000,

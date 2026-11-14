@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -739,8 +740,13 @@ func TestConcreteSharedProviderCapacityAndEnvelope(t *testing.T) {
 	go func() { held <- run.message("", "claude-hold", "x") }()
 	nativeHold.waitEntered(t)
 	local429(run.message("", "claude-other", "x"), "native inference while native is saturated")
-	local429(run.do(http.MethodPost, "/anthropic/v1/messages/count_tokens", conversationBody("claude-other", "x"),
-		map[string]string{httpserver.LocalKeyHeader: run.key}), "native count while native is saturated")
+	// F-203 (S123): native count has its own pool, so it is served while
+	// native inference capacity is saturated instead of the former 429.
+	ok(run.do(http.MethodPost, "/anthropic/v1/messages/count_tokens", conversationBody("claude-count", "x"),
+		map[string]string{httpserver.LocalKeyHeader: run.key}), "native count while native inference is saturated")
+	if hits("claude-count") != 1 {
+		t.Fatalf("native count under inference saturation reached Anthropic %d times, want 1", hits("claude-count"))
+	}
 	local429(run.do(http.MethodGet, "/anthropic/v1/models/claude-other", "", map[string]string{httpserver.LocalKeyHeader: run.key}),
 		"native model detail while native is saturated")
 	switched := run.message(sessionOne, "gpt-pro", "one", "native", "two")
@@ -825,5 +831,107 @@ func TestDataCommandIsRoutedWithFixedGrammarFailure(t *testing.T) {
 	code := cli.RunWithOptions(context.Background(), []string{"data", "/private/secret-path"}, &stdout, &stderr, cli.Options{})
 	if code != 2 || stdout.Len() != 0 || stderr.String() != "invalid_grammar\n" {
 		t.Fatalf("data routing: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+// TestNativeMeteringWithCompressingUpstream is the composed F-002
+// regression. Claude Code 2.1.318 sends "Accept-Encoding: gzip, deflate, br,
+// zstd"; the real Anthropic edge compresses whenever that is offered, but the
+// earlier composed tests used a native stub that never compressed, so they
+// passed while every live native turn logged observer_outcome=not_applicable
+// and wrote no usage row. This stub negotiates like the edge: through the
+// real runtime, a gzip-offering client must still get exact usage rows for
+// a buffered and a streaming reply, and must receive the plain, valid entity.
+func TestNativeMeteringWithCompressingUpstream(t *testing.T) {
+	stream := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"usage":{"input_tokens":3412,"cache_creation_input_tokens":640,"cache_read_input_tokens":9000,"output_tokens":1}}}` + "\n\n" +
+		"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: ping\n" + `data: {"type":"ping"}` + "\n\n" +
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}` + "\n\n" +
+		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":57}}` + "\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+	buffered := nativeMessage("hello", 11, 7, 2, 1)
+	var mu sync.Mutex
+	var offered []string
+	native := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		values := strings.Join(r.Header.Values("Accept-Encoding"), ",")
+		mu.Lock()
+		offered = append(offered, values)
+		mu.Unlock()
+		reply, contentType := buffered, "application/json"
+		if bytes.Contains(body, []byte(`"stream":true`)) {
+			reply, contentType = stream, "text/event-stream; charset=utf-8"
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Vary", "Accept-Encoding")
+		if strings.Contains(strings.ToLower(values), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			zw := gzip.NewWriter(w)
+			_, _ = io.WriteString(zw, reply)
+			_ = zw.Close()
+			return
+		}
+		_, _ = io.WriteString(w, reply)
+	})
+	codexResponses := func(request *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected Codex call %s", request.URL)
+		return nil, errors.New("unexpected Codex call")
+	}
+	run := startGatewayRuntime(t, gatewayConfig(t, ""), native, codexResponses)
+	header := map[string]string{httpserver.LocalKeyHeader: run.key, "Authorization": "Bearer claude-oauth",
+		"anthropic-version": "2023-06-01", "Accept-Encoding": "gzip, deflate, br, zstd"}
+	nonstream := run.do(http.MethodPost, "/anthropic/v1/messages",
+		`{"model":"claude-haiku-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, header)
+	streaming := run.do(http.MethodPost, "/anthropic/v1/messages",
+		`{"model":"claude-haiku-5-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, header)
+	for _, tc := range []struct {
+		name  string
+		got   gatewayResponse
+		reply string
+	}{{"buffered", nonstream, buffered}, {"streaming", streaming, stream}} {
+		if tc.got.status != http.StatusOK || tc.got.requestID == "" || tc.got.header.Get("Content-Encoding") != "" || tc.got.body != tc.reply {
+			t.Fatalf("%s: client got %d encoding=%q body=%q stderr=%q", tc.name, tc.got.status,
+				tc.got.header.Get("Content-Encoding"), tc.got.body, run.stderr.String())
+		}
+		if line := run.stderr.runtimeLogLine(t, tc.got.requestID); line["observer_outcome"] != "recorded" || line["provider_kind"] != "anthropic" {
+			t.Fatalf("%s: completion = %v", tc.name, line)
+		}
+	}
+	if !json.Valid([]byte(nonstream.body)) || !strings.HasPrefix(streaming.header.Get("Content-Type"), "text/event-stream") {
+		t.Fatal("client entity is not a valid JSON object / SSE stream")
+	}
+	mu.Lock()
+	if len(offered) != 2 || offered[0] != "identity" || offered[1] != "identity" {
+		t.Fatalf("upstream Accept-Encoding = %q, want identity for both inferences", offered)
+	}
+	mu.Unlock()
+	run.stop()
+
+	database, err := store.Open(run.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	type usage struct {
+		provider, route, kind, model         string
+		input, output, cacheRead, cacheWrite int64
+	}
+	rowOf := func(requestID string) usage {
+		t.Helper()
+		var u usage
+		if err := database.QueryRow(`SELECT provider, account_route, request_kind, actual_model, input_tokens, output_tokens,
+			cache_read_tokens, cache_write_tokens FROM usage_records WHERE request_id = ?`, requestID).
+			Scan(&u.provider, &u.route, &u.kind, &u.model, &u.input, &u.output, &u.cacheRead, &u.cacheWrite); err != nil {
+			t.Fatalf("usage row %s: %v", requestID, err)
+		}
+		return u
+	}
+	if got, want := rowOf(nonstream.requestID), (usage{"anthropic", "active-oauth", "inference", "claude-haiku-5-5", 11, 7, 2, 1}); got != want {
+		t.Fatalf("buffered usage row = %+v, want %+v", got, want)
+	}
+	if got, want := rowOf(streaming.requestID), (usage{"anthropic", "active-oauth", "inference", "claude-haiku-5-5", 3412, 57, 9000, 640}); got != want {
+		t.Fatalf("streaming usage row = %+v, want %+v", got, want)
 	}
 }

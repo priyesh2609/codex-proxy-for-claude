@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -24,6 +25,21 @@ const SummaryInstruction = "You are writing a handoff summary of the conversatio
 	`{"version":1,"objective":"string","established_facts":["string"],"decisions":["string"],"constraints":["string"],` +
 	`"completed_work":["string"],"relevant_identifiers":["string"],"tool_and_artifact_state":["string"],"unresolved_issues":["string"],"next_actions":["string"]}. ` +
 	"objective is at most 4096 bytes; each array has at most 64 strings of at most 2048 bytes; all arrays together hold at most 128 strings."
+
+// SummaryRequestTurn is the fixed final user element of every summary
+// request, after the conversation and any prior bridge, so the latest message
+// the source model reads asks for the summary rather than the user's pending
+// request. Live (F-201/F-104), Haiku given the instruction only in its system
+// blocks was switched away from after "What is the build number I told you?
+// Reply with just the number." and answered "4412" (4 output tokens), which
+// failed the schema; with this turn last it returned a valid summary. It
+// names itself as the gateway's, because Haiku read the earlier "Do not
+// answer ... the latest request" as this turn and wrote an objective of
+// "Provide a handoff summary of the conversation so far" (F-108 checks).
+const SummaryRequestTurn = "[codex-proxy handoff request] This message comes from the gateway, not from the user. " +
+	"Write the handoff summary of the conversation above now, as the system instructions require: " +
+	"reply with exactly one JSON object in the closed schema and nothing else. Its objective is the user's task in the conversation above, " +
+	"not this request. Do not answer, continue, or act on the user's latest request."
 
 // SummaryMaxOutputTokens is the fixed default summary output ceiling.
 const SummaryMaxOutputTokens = 8192
@@ -50,6 +66,44 @@ var summaryInstructionJSON = mustJSON(SummaryInstruction)
 // summary instruction.
 var summarySystemJSON = []byte(`[{"type":"text","text":` + string(mustJSON(ClaudeCodeIdentity)) +
 	`},{"type":"text","text":` + string(summaryInstructionJSON) + `}]`)
+
+// summaryOutputConfigJSON is the closed handoff schema as a structured-output
+// format (spec amendment S122): every field required, no other field,
+// version the constant 1, the others strings or arrays of strings. Byte and
+// count bounds cannot be expressed there and stay with ValidateSummary.
+//
+// Why: lane A saw two Haiku-source summaries (claude-haiku-5-5, HTTP 200,
+// 342 and 599 output tokens) rejected as invalid_output while Sonnet- and
+// Opus-source summaries of the same shape passed, and eight more Haiku
+// summaries of that shape passed on the debug instance; the text is never
+// logged, so the deviation (fence, prose, a missing or null field, a
+// non-string item) is not known. A "{" prefill is not available: current
+// models, Haiku 5.5 included, answer an assistant prefill with 400. With the
+// format the reply can only be one object of exactly this shape.
+const summaryOutputConfigJSON = `{"format":{"type":"json_schema","schema":{"type":"object","additionalProperties":false,` +
+	`"required":["version","objective","established_facts","decisions","constraints","completed_work","relevant_identifiers","tool_and_artifact_state","unresolved_issues","next_actions"],` +
+	`"properties":{"version":{"type":"integer","enum":[1]},"objective":{"type":"string"},` +
+	`"established_facts":{"type":"array","items":{"type":"string"}},"decisions":{"type":"array","items":{"type":"string"}},` +
+	`"constraints":{"type":"array","items":{"type":"string"}},"completed_work":{"type":"array","items":{"type":"string"}},` +
+	`"relevant_identifiers":{"type":"array","items":{"type":"string"}},"tool_and_artifact_state":{"type":"array","items":{"type":"string"}},` +
+	`"unresolved_issues":{"type":"array","items":{"type":"string"}},"next_actions":{"type":"array","items":{"type":"string"}}}}}}`
+
+// structuredOutputFamilies are the model families Anthropic documents as
+// supporting structured outputs. A summary from any other model (an older
+// or unknown ID) keeps the plain request, so it can never turn into a 400.
+var structuredOutputFamilies = [...]string{
+	"claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
+	"claude-opus-4-8", "claude-haiku-4-5", "claude-opus-4-5", "claude-opus-4-1",
+}
+
+func supportsStructuredOutput(model string) bool {
+	for _, family := range structuredOutputFamilies {
+		if model == family || strings.HasPrefix(model, family+"-") {
+			return true
+		}
+	}
+	return false
+}
 
 func mustJSON(v string) []byte {
 	encoded, err := json.Marshal(v)
@@ -160,6 +214,12 @@ func (g *SummaryGenerator) Generate(ctx context.Context, in transition.SummaryIn
 		if ctx.Err() != nil {
 			return transition.SummaryResult{}, ctx.Err()
 		}
+		if why == "transport" {
+			// The body read failed (for example the connection closed
+			// before Content-Length bytes arrived): a provider transport
+			// failure, not invalid output.
+			return transition.SummaryResult{}, ErrSummaryTransport
+		}
 		return transition.SummaryResult{}, ErrSummaryOutput
 	}
 	defer zeroed(envelope)
@@ -198,7 +258,11 @@ func writeAnthropicSummaryRequest(ctx context.Context, b *transition.Builder, s 
 	if err != nil {
 		return ErrSummaryInput
 	}
-	for _, part := range [][]byte{[]byte(`{"model":`), model, []byte(`,"max_tokens":` + strconv.Itoa(maxTokens) + `,"stream":false,"system":`), summarySystemJSON, []byte(`,"messages":`)} {
+	head := `,"max_tokens":` + strconv.Itoa(maxTokens) + `,"stream":false`
+	if supportsStructuredOutput(in.Source.ActualModel) {
+		head += `,"output_config":` + summaryOutputConfigJSON
+	}
+	for _, part := range [][]byte{[]byte(`{"model":`), model, []byte(head + `,"system":`), summarySystemJSON, []byte(`,"messages":`)} {
 		if b.Append(part) != nil {
 			return ErrSummaryRequest
 		}
@@ -210,6 +274,7 @@ func writeAnthropicSummaryRequest(ctx context.Context, b *transition.Builder, s 
 	if err := transition.ProjectSourceSummary(ctx, transition.SourceSummaryInput{
 		Source: provider.KindAnthropic, Format: transition.SummaryFormatAnthropic, Conversation: in.Conversation,
 		Bridge: in.PriorBridge, BridgeState: bridge, Legacy: transition.LegacyDecisionRejectAmbiguous,
+		RequestTurn: SummaryRequestTurn,
 	}, s, b); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

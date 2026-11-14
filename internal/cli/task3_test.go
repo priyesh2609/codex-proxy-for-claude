@@ -61,6 +61,70 @@ func TestAuthImportAndStatusAreMaskedAndDeterministic(t *testing.T) {
 	}
 }
 
+func TestAuthImportAcceptsCodex0165AuthFileAndStaysMasked(t *testing.T) {
+	dir := secureDataDir(t)
+	document, values := cliCodex0165AuthDocument(t)
+	source := filepath.Join(t.TempDir(), "source.json")
+	if err := os.WriteFile(source, document, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := cli.RunWithOptions(context.Background(), []string{
+		"auth", "import", "--subscription", "pro", "--auth-file", source,
+	}, &stdout, &stderr, cli.Options{DataDir: dir})
+	if code != 0 {
+		t.Fatalf("auth import of a Codex 0.165 auth file code=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "subscription=pro status=ok plan=pro generation=1") {
+		t.Fatalf("auth import output missing masked metadata: %q", stdout.String())
+	}
+	stdout.Reset()
+	code = cli.RunWithOptions(context.Background(), []string{"auth", "status"}, &stdout, &stderr, cli.Options{DataDir: dir})
+	if code != 0 || !strings.Contains(stdout.String(), "pro\tok\tpro\t1\t") {
+		t.Fatalf("auth status code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	for _, value := range values {
+		if strings.Contains(stdout.String(), value) || strings.Contains(stderr.String(), value) {
+			t.Fatal("auth import or status disclosed credential or additive auth content")
+		}
+	}
+}
+
+func TestAuthImportRejectsUnsafeCodex0165AuthFile(t *testing.T) {
+	for name, mutate := range map[string][2]string{
+		"wrong auth_mode":          {`"auth_mode":"chatgpt"`, `"auth_mode":"apikey"`},
+		"api key present":          {`"OPENAI_API_KEY":null`, `"OPENAI_API_KEY":"sk-synthetic-not-a-key"`},
+		"api key case duplicate":   {`"OPENAI_API_KEY":null`, `"OPENAI_API_KEY":"sk-synthetic-not-a-key","openai_api_key":null`},
+		"duplicate additive key":   {`"login_owner_id":`, `"login_owner_id":"other","login_owner_id":`},
+		"duplicate provenance key": {`"client":`, `"client":"other","client":`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := secureDataDir(t)
+			document, values := cliCodex0165AuthDocument(t)
+			mutated := bytes.Replace(document, []byte(mutate[0]), []byte(mutate[1]), 1)
+			if bytes.Equal(mutated, document) {
+				t.Fatal("fixture mutation did not apply")
+			}
+			source := filepath.Join(t.TempDir(), "source.json")
+			if err := os.WriteFile(source, mutated, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := cli.RunWithOptions(context.Background(), []string{
+				"auth", "import", "--subscription", "pro", "--auth-file", source,
+			}, &stdout, &stderr, cli.Options{DataDir: dir})
+			if code != 1 || !strings.Contains(stderr.String(), "invalid ChatGPT credential input") {
+				t.Fatalf("auth import code=%d stderr=%q, want rejection", code, stderr.String())
+			}
+			for _, value := range values {
+				if strings.Contains(stdout.String(), value) || strings.Contains(stderr.String(), value) {
+					t.Fatal("rejected auth import disclosed credential or additive auth content")
+				}
+			}
+		})
+	}
+}
+
 func TestAuthImportMissingArgumentsIsUsageErrorTwo(t *testing.T) {
 	for _, args := range [][]string{
 		{"auth", "import"},
@@ -213,6 +277,40 @@ func cliAuthDocument(t *testing.T, plan string) ([]byte, []string) {
 		t.Fatal(err)
 	}
 	return document, []string{access, refresh, id, account, idPayload}
+}
+
+// cliCodex0165AuthDocument builds a synthetic auth.json shaped like the file
+// Codex CLI 0.165 writes: additive tokens.login_owner_id and
+// tokens.oauth_provenance members plus an unknown top-level member. The
+// returned values include the token strings and the additive members' inert
+// markers, none of which may appear in command output.
+func cliCodex0165AuthDocument(t *testing.T) ([]byte, []string) {
+	t.Helper()
+	access, refresh, idPayload, account := randomToken(t), randomToken(t), randomToken(t), randomToken(t)
+	owner, provenance, future := "owner-"+randomToken(t), "provenance-"+randomToken(t), "future-"+randomToken(t)
+	claims, err := json.Marshal(map[string]any{"https://api.openai.com/auth": map[string]string{"chatgpt_plan_type": "pro"}, "marker": idPayload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "x." + base64.RawURLEncoding.EncodeToString(claims) + ".y"
+	document, err := json.Marshal(map[string]any{
+		"auth_mode":      "chatgpt",
+		"OPENAI_API_KEY": nil,
+		"tokens": map[string]any{
+			"id_token":         id,
+			"access_token":     access,
+			"refresh_token":    refresh,
+			"account_id":       account,
+			"login_owner_id":   owner,
+			"oauth_provenance": map[string]any{"source": provenance, "client": map[string]string{"version": "0.165.0"}},
+		},
+		"last_refresh":           "2026-11-01T00:00:00.000000Z",
+		"synthetic_future_field": map[string]any{"marker": future, "items": []any{1, true, nil}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return document, []string{access, refresh, id, account, idPayload, owner, provenance, future, "login_owner_id", "oauth_provenance"}
 }
 
 func randomToken(t *testing.T) string {

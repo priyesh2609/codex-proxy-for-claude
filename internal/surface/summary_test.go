@@ -152,7 +152,7 @@ func expectedCodexSummaryRequest(t *testing.T, in transition.SummaryInput) []byt
 	}
 	if err := transition.ProjectSourceSummary(context.Background(), transition.SourceSummaryInput{
 		Source: provider.KindOpenAI, Format: transition.SummaryFormatCodexResponses, Conversation: in.Conversation,
-		Bridge: in.PriorBridge, BridgeState: state,
+		Bridge: in.PriorBridge, BridgeState: state, RequestTurn: surface.SummaryRequestTurn,
 	}, new(transition.Scratch), b); err != nil {
 		t.Fatal(err)
 	}
@@ -578,4 +578,96 @@ func TestCodexSummaryStreamBoundsOneByteOverflow(t *testing.T) {
 	}
 	res, err = runSummaryStream(t, over, maxEvent, 1024)
 	wantNoUsage("processed stream", res, err)
+}
+
+// claudeCodeConversation has the Claude Code 2.1.318 message shape seen live
+// in F-201: role:"system" entries after user turns, one with an extra
+// output_config member, and a trailing one after the latest user turn.
+const claudeCodeConversation = `{"model":"claude-haiku-5-5","stream":true,"tools":[{"name":"t","input_schema":{}}],"messages":[` +
+	`{"role":"user","content":[{"type":"text","text":"Remember: codename BLUE-HERON-7731."}]},` +
+	`{"role":"system","content":"session notes","output_config":{"effort":"low"}},` +
+	`{"role":"assistant","content":[{"type":"text","text":"NOTED"}]},` +
+	`{"role":"user","content":"What is the codename? Reply with just the codename."},` +
+	`{"role":"system","content":[{"type":"text","text":"turn notes","cache_control":{"type":"ephemeral"}}]}]}`
+
+// F-201/F-104: each way a Codex-source summary fails is reported under the
+// class that matches what happened. Live, a Claude Code conversation never
+// reached the provider (the projector rejected its first role:"system"
+// entry) and was reported as "provider". Before this change a model that
+// answered the question instead of summarizing ("BLUE-HERON-7731") surfaced
+// the raw scanner error json_syntax_invalid, also reported as "provider",
+// and a stream the backend cut short was reported as invalid output.
+func TestCodexSummaryClaudeCodeConversationAndTruthfulErrors(t *testing.T) {
+	run := func(conversation string, stream *sliceStream) (transition.SummaryResult, []byte, error) {
+		t.Helper()
+		var sent []byte
+		client := func(_ context.Context, request codex.ResponsesRequest) (surface.FrameStream, error) {
+			sent = append([]byte(nil), request.Body...)
+			return stream, nil
+		}
+		clients := map[credentials.Subscription]surface.StreamResponses{credentials.Pro: client, credentials.Enterprise: client}
+		handler, _, _, _, _, _, _ := newSurfaceHandler(t, testConfig(), clients, &recordingLimiter{delegate: meter.NewLimiter(meter.LimiterOptions{})})
+		in := codexSummaryInput(credentials.Pro, nil)
+		in.Conversation = staticView(conversation)
+		res, err := surface.NewCodexSummaryGenerator(handler).Generate(context.Background(), in)
+		return res, sent, err
+	}
+
+	// The Claude Code conversation is summarized: its system entries travel
+	// as user-role data and the request ends with the fixed request turn.
+	res, sent, err := run(claudeCodeConversation, &sliceStream{frames: summaryFrames(`[`+messageItem(codexSummaryDoc)+`]`, "completed", summaryUsage)})
+	if err != nil || string(res.Body) != codexSummaryDoc || res.Usage == nil {
+		t.Fatalf("claude code conversation: err=%v body=%q usage=%v", err, res.Body, res.Usage)
+	}
+	var request struct {
+		Input []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(sent, &request); err != nil {
+		t.Fatalf("request is not JSON: %v", err)
+	}
+	var roles []string
+	for _, item := range request.Input {
+		roles = append(roles, item.Role)
+	}
+	last := request.Input[len(request.Input)-1]
+	if strings.Join(roles, ",") != "user,user,assistant,user,user,user" || len(last.Content) != 1 || last.Content[0].Text != surface.SummaryRequestTurn {
+		t.Fatalf("summary input roles = %v, last = %+v", roles, last)
+	}
+	if bytes.Contains(sent, []byte("output_config")) || bytes.Contains(sent, []byte(`"system"`)) {
+		t.Fatalf("request kept a system role or non-content member: %s", sent)
+	}
+
+	// The model answered the latest question instead of summarizing.
+	res, _, err = run(codexSummaryConversation, &sliceStream{frames: summaryFrames(`[`+messageItem("BLUE-HERON-7731")+`]`, "completed", summaryUsage)})
+	if !errors.Is(err, transition.ErrSummarySchema) || res.Body != nil || res.Usage == nil || res.Usage.Input != 50 {
+		t.Fatalf("prose answer: err=%v body=%q usage=%+v, want %v with usage", err, res.Body, res.Usage, transition.ErrSummarySchema)
+	}
+
+	// The backend ended the stream before a terminal event.
+	cut := &sliceStream{frames: summaryFrames(`[`+messageItem(codexSummaryDoc)+`]`, "completed", summaryUsage)[:1],
+		err: &codex.ProviderError{Kind: codex.ErrorMalformedStream, Code: "sse_eof_before_terminal"}}
+	res, _, err = run(codexSummaryConversation, cut)
+	if !errors.Is(err, surface.ErrSummaryTransport) || res.Body != nil || res.Usage != nil {
+		t.Fatalf("cut stream: err=%v body=%q usage=%+v, want %v", err, res.Body, res.Usage, surface.ErrSummaryTransport)
+	}
+
+	// Review R2-4: the transport's own size limits are summary bounds too.
+	// Default max_summary_response_bytes 262,144 gives a processed-stream
+	// bound of 128 x 262,144 = 33,554,432 bytes, the same as the transport's
+	// MaxBodyBytes, which also counts the SSE framing, so a runaway 32 MiB
+	// summary stops in the transport first (sse_body_too_large). That is an
+	// exceeded summary bound, invalid_output, not a provider failure.
+	for _, code := range []string{"sse_body_too_large", "sse_line_too_large", "sse_frame_too_large"} {
+		over := &sliceStream{frames: summaryFrames(`[`+messageItem(codexSummaryDoc)+`]`, "completed", summaryUsage)[:1],
+			err: &codex.ProviderError{Kind: codex.ErrorMalformedStream, Code: code}}
+		res, _, err = run(codexSummaryConversation, over)
+		if !errors.Is(err, surface.ErrSummaryOutput) || res.Body != nil || res.Usage != nil {
+			t.Fatalf("%s: err=%v body=%q usage=%+v, want %v", code, err, res.Body, res.Usage, surface.ErrSummaryOutput)
+		}
+	}
 }

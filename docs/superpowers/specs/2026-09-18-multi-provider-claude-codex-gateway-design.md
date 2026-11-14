@@ -316,9 +316,19 @@ other or duplicate encoding makes discovery discard the native catalogue and
 return local-only, while summary generation records bounded invalid/provider
 output and fails open to the target request. The encoded bytes remain subject
 to `B` or `Q`; no decoded buffer or zip-bomb allocation exists. Transparent
-inference, count, and model-detail calls keep the caller's open-ended header
-matrix and encoding negotiation and relay entity bytes under the ordinary
-observer rules.
+count and model-detail calls keep the caller's open-ended header matrix and
+encoding negotiation and relay entity bytes under the ordinary observer rules.
+Transparent inference keeps the same matrix with one negotiation exception
+(amendment S118): when the caller's `Accept-Encoding` still admits identity
+under RFC 9110 Section 12.5.3 (absent, empty, or a list that says neither
+`identity;q=0` nor `*;q=0` without a positive `identity` entry), the transport
+replaces every value with exactly `Accept-Encoding: identity`, because the
+usage observer never decodes. Claude Code sends `gzip, deflate, br, zstd`;
+forwarded unchanged, Anthropic compressed its replies and no native inference
+was metered (live finding F-002). A caller that excludes identity, or whose field is outside
+the `coding[;q=qvalue]` grammar, keeps its own field unchanged. Either way the
+entity bytes Anthropic returns are relayed unchanged under the ordinary
+observer rules: an encoded reply is never decoded and records no usage row.
 
 The Anthropic transport is separately injected into runtime construction and
 tests. It reuses the Codex transport's security properties—no redirects,
@@ -420,8 +430,24 @@ Rules:
   the final ordered raw native/local model objects, `has_more` is false, and the
   IDs are JSON strings for nonempty data or null for empty data. No upstream
   root extension survives.
-- `/v1/models/{model}` returns local metadata for an exact Codex alias and
-  otherwise passes through to Anthropic.
+- `/v1/models/{model}` returns local metadata for exactly the IDs the shared
+  registry routes to Codex and otherwise passes through to Anthropic
+  (amendment S120). An advertised alias returns its own record. A callable
+  hidden compatibility form (`claude-gpt-*`, `-long`, direct `[1m]`, or a
+  generated large-context alias spelled without its `[1m]` client hint, which
+  is the ID Claude Code sends after stripping `[1m]`) returns the advertised
+  record it routes to, whose `id` is that advertised alias, as Anthropic's own
+  detail answers an alias with the model it resolves to. For example, with
+  the current Pro Sol catalogue `gpt-claude-pro-5-6-sol-normal-extended`
+  returns the `gpt-claude-pro-5-6-sol-normal-extended[1m]` record
+  (`max_input_tokens` 872000); before this amendment it was a local 404
+  although Messages and token counting accepted it (live finding F-101).
+  Hidden forms stay out of the model list and reuse the advertised record's
+  single encoding, so the encoded-record limit is unchanged. An ID the
+  registry does not route to Codex, such as a denylisted or
+  collision-suppressed compatibility form, has no local detail. A pinned route
+  never passes through: there an ID outside that subscription's registry
+  view, including a Pro form on `/s/enterprise`, is a local 404.
 
 Every supported model-list request returns a locally generated 200, whether it
 contains a merged catalogue or local-only fallback. Its closed headers are
@@ -442,7 +468,9 @@ One immutable request-scoped Codex registry is shared by model discovery and
 provider dispatch. Besides advertised variants, it recognizes the currently
 supported compatibility forms (`claude-gpt-*`, `-long`, and direct `[1m]`
 normalization) so an existing callable alias is never accidentally dispatched
-to Anthropic merely because the picker hides it.
+to Anthropic merely because the picker hides it. Model detail uses the same
+resolution (S120), so detail, token counting, and inference accept the same
+Codex IDs.
 
 The snapshot borrows the registry's prevalidated, pre-encoded local model
 records and exposes only immutable iteration/detail views until explicit
@@ -550,11 +578,17 @@ If the session ID is absent, the request routes normally without stateful
 handoff. Raw OAuth, account identity,
 or an OAuth-derived fingerprint is never part of the key.
 
-A canonical session value is exactly 36 lowercase ASCII characters matching
+A session value is exactly one header value of 36 ASCII characters matching
 `8-4-4-4-12` hexadecimal UUID grouping, version nibble `1` through `8`, and RFC
-variant nibble `8|9|a|b`; parsing and re-encoding must equal the input byte for
-byte. Leading/trailing whitespace, comma joining, uppercase, multiple values,
-and non-RFC variants receive 400.
+variant nibble `8|9|a|b`, with hex digits in either case (S123). The gateway
+lowercases ASCII `A`-`F` before that check (no other character can become a
+hex digit) and uses the resulting lowercase value everywhere: the transition
+key, the header forwarded to either provider, the Codex `prompt_cache_key`,
+`session-id`, and `thread-id`, and the logs. macOS `uuidgen` prints uppercase,
+so `claude -p --session-id "$(uuidgen)"` was a local 400 that Claude Code
+retried six times; v1 already lowercased. Leading/trailing whitespace, comma
+joining, multiple values, and a wrong shape, version, or variant in either
+case receive 400.
 
 Phase 0 is a stop gate for this key. It must prove one normalized session ID is
 present and stable across ordinary turns, `/model` switches, automatic retries,
@@ -599,6 +633,48 @@ request sends `system` as an array of two text blocks: first exactly
 instruction, because the forwarded Claude-subscription OAuth credential is
 accepted only for requests whose first system block is that line.
 
+Amendment S122. When the committed source model belongs to a family that
+Anthropic documents as supporting structured outputs (`claude-fable-5`,
+`claude-mythos-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5`,
+`claude-opus-4-8`, `claude-haiku-4-5`, `claude-opus-4-5`, `claude-opus-4-1`,
+each exact or followed by `-`), the Anthropic-source summary request also
+sends `output_config.format` with the closed schema below as a `json_schema`:
+every field required, `additionalProperties:false`, `version` the integer
+enum `[1]`, `objective` a string, every other field an array of strings. The
+byte and count bounds are not expressible there and are still enforced by
+validation. Any other model gets the request without `output_config`, so an
+unsupported model never turns the summary into a 400. No assistant prefill is
+sent: current models reject one. Example: lane A saw two Haiku-source
+summaries answered 200 and rejected as `invalid_output` while Sonnet- and
+Opus-source ones passed; with the format the reply can only be one object of
+the closed shape.
+
+Amendment S119. Claude Code places `role:"system"` entries inside `messages`
+(build 2.1.318 sends one after every user turn and one after the latest).
+Both summary formats include them as user-role conversation data holding
+only their text, never with role `system` (Anthropic accepts a system entry
+only directly before an assistant message or at the end of `messages`) and
+never as Codex `developer` input. Every non-text block of a system entry is
+dropped (S121): after a mid-conversation tool change Claude Code sends
+`tool_addition` blocks there, and copying them would send tool definitions
+in a summary request. An entry whose content precedes its role and already
+holds a non-text block cannot be filtered and fails the projection. Members
+other than `role` and `content` are dropped, and an entry left without
+content (the directive-only `content:[]` form, or one with no text) is
+omitted like any other emptied message. Image and document blocks, at the
+top level of a message or inside a `tool_result`, become the fixed text
+`[image omitted]` or `[document omitted]` in both formats (S121), so no
+media bytes or media type reach a summary request. System-entry text is
+data, not instruction: the gateway's fixed instruction and the fixed request
+turn below are the summary request's only instructions (S121). Every summary
+request then ends with one fixed user turn, after the conversation and any
+active prior handoff, that names itself as the gateway's message rather than
+the user's, asks for the handoff summary now, states that the objective is
+the user's task in the conversation rather than this request (S122), and
+forbids an answer to the user's latest request, so the latest message the
+source model reads is the summary request rather than the user's pending one. A conversation the projector
+still cannot represent fails open without any provider call.
+
 The required closed schema is:
 
 ```json
@@ -622,6 +698,8 @@ UTF-8 bytes, and all fields together to 128 array items and 65,536 encoded
 bytes. NUL, invalid UTF-8, and C0/C1 controls other than tab, CR, and LF are
 rejected. One outer Markdown JSON fence may be removed; prose outside it,
 comments, multiple JSON values, duplicate keys, and trailing data are rejected.
+Every such rejection, including extracted text that is not JSON at all, is the
+one closed schema error and is reported as `invalid_output` (S119).
 
 The instruction explicitly forbids hidden reasoning and chain-of-thought.
 Invalid output is treated as handoff failure rather than injected as arbitrary
@@ -649,7 +727,9 @@ once rather than after completion. Processed stream bytes are not retained and
 are separately bounded by a fixed 128 × `max_summary_response_bytes`, which
 admits a maximum-size summary at the observed amplification with margin.
 Exceeding any of the three bounds cancels the call exactly like an overflow
-above; usage already observed in a terminal event is still returned.
+above; usage already observed in a terminal event is still returned. The
+Codex transport's own body, line, and frame size limits stop a summary
+stream the same way and are reported the same way (S121).
 
 Provider envelope extraction is closed and deterministic:
 
@@ -769,13 +849,16 @@ appends the bridge text block; for a content array it appends the bridge block
 after every existing element. If no user message exists, or the latest user
 content is absent/neither string nor array, summary generation is skipped and
 the candidate is explicit `none`; the boundary-thinking-sanitized request still
-proceeds. The coordinator never invents a synthetic user turn.
+proceeds. The coordinator never invents a synthetic user turn in a target
+request; the fixed request turn of §10.2 exists only in the summary request
+(S121).
 
 All request mutation uses a checked bounded builder. The maximum encoded target
 request and the maximum encoded provider-summary request are each
 `settings.max_request_body + handoff.max_mutation_overhead_bytes`; the default
 overhead is 262,144 bytes. The bound includes the escaped bridge, prologue,
-epilogue, fixed summary instruction, and JSON container growth. If a summary
+epilogue, fixed summary instruction, fixed summary request turn, and JSON
+container growth. If a summary
 request would exceed it, summary generation fails open. If target injection
 would exceed it, the candidate becomes explicit `none` and the already
 thinking-sanitized target request proceeds without a bridge. Builders check
@@ -1142,6 +1225,7 @@ The strict configuration schema gains:
 settings:
   max_request_body: 10485760
   protected_request_slots: 12
+  count_request_slots: 8
   max_inbound_connections: 128
 
 anthropic:
@@ -1191,6 +1275,7 @@ inclusive maxima are:
 |---|---:|
 | `settings.max_request_body` | 64 MiB |
 | `settings.protected_request_slots` | 64 |
+| `settings.count_request_slots` | 63 |
 | `settings.max_inbound_connections` | 512 |
 | `anthropic.max_concurrency` | 32 |
 | `anthropic.discovery_max_concurrency` | 8 |
@@ -1225,8 +1310,9 @@ sse_observer_total_bytes`. It also requires
 discovery_max_response_bytes`, reserving 64 KiB for the JSON envelope. It
 further requires overflow-safe
 `max_mutation_overhead_bytes >= 2*max_summary_content_bytes + 16384` for worst-case JSON
-escaping and fixed instructions, and `max_inbound_connections >=
-protected_request_slots + discovery_max_concurrency + 4`. Existing zero-as-unlimited semantics remain
+escaping and fixed instructions, `max_inbound_connections >=
+protected_request_slots + discovery_max_concurrency + 4`, and
+`count_request_slots < protected_request_slots` (S123). Existing zero-as-unlimited semantics remain
 only for older Codex RPM/concurrency fields.
 
 `handoff.enabled:false` is an emergency degraded mode: the coordinator still
@@ -1239,7 +1325,9 @@ cannot satisfy completion criteria while this mode is active.
 The fixed acquisition order is:
 
 1. validate route and local client key;
-2. acquire one protected-request slot before reading a POST body;
+2. acquire one protected-request slot before reading a POST body; a
+   count-tokens POST first takes one of the count slots and then its
+   protected slot, waiting for either as described below (S123);
 3. read the bounded body;
 4. for Messages, acquire the ref-counted session entry and inference gate; for
    count-tokens, pin only long enough to take a projection snapshot;
@@ -1248,14 +1336,27 @@ The fixed acquisition order is:
 6. acquire the target provider's capacity and dispatch;
 7. release the request slot only when the handler returns.
 
-Native Messages and native token counting consume native capacity. Discovery
+Native Messages consume native capacity. Native token counting consumes its
+own native count pool of `settings.count_request_slots`, never native
+inference capacity (S123). Discovery
 uses only discovery capacity and no body slot. OpenAI requests retain existing
 per-subscription limits but are also bounded by protected-request slots.
 Handoff generation consumes the handoff semaphore plus its previous provider's
 normal capacity. This order is never reversed.
 
 Protected-slot or native-capacity exhaustion returns 429 with `Retry-After: 1`
-before upstream dispatch. Discovery-capacity exhaustion returns the local Codex
+before upstream dispatch. Count-tokens is the one exception (S123), because one
+Claude Code `/context` sends 40 to 86 count requests at once: live, with 12
+protected slots and immediate refusal, 19 of 50 Haiku counts and 3 of 36 Codex
+counts got the local 429. Count requests of either provider hold at most `K =
+count_request_slots` (default 8) protected slots, so `P - K` (default 4) stay
+free of counts for inference, which never waits. A count that finds its K slots
+busy, or all protected slots busy, waits before reading any body byte in a FIFO
+queue of at most `W = max_inbound_connections - protected_request_slots -
+discovery_max_concurrency - 4` (default 110) requests for at most 30 seconds,
+then receives the same 429; a client that leaves while waiting is 499 at once.
+Native counts finished at about 13 per second with 8 in flight, so an 86-count
+burst drains in about 6.6 seconds. Discovery-capacity exhaustion returns the local Codex
 catalogue. Handoff-capacity exhaustion records a sanitized fail-open outcome
 and continues to the target with visible history.
 
@@ -1276,7 +1377,9 @@ additional summary clone. Let `C` be validated summary-content bytes held while
 the provider envelope is parsed. Count-tokens uses the protected request's one clone,
 not another class. Summary generation finishes and releases its provider
 response before target dispatch, so each protected slot has at most one active
-provider response-metadata allowance at a time. The exact retained-buffer formula is:
+provider response-metadata allowance at a time. Count slots are a subset of the protected slots and a waiting count has read
+no body (it holds only its connection's header allowance inside `A×I`), so
+`count_request_slots` adds no term (S123). The exact retained-buffer formula is:
 
 ```text
 R×P + (M+T)×P + M×H + S + O×N + (B+G+J)×D + L + (Q+C+K)×H + A×I + E_peak×(P+D)
@@ -1510,6 +1613,10 @@ validated `Provider`, `AccountRoute`, and `RequestKind` types rather than adding
 
 Anthropic usage is observed best-effort:
 
+- inference requests an identity-encoded reply whenever the caller admits one
+  (Section 7, amendment S118); a reply that still carries a non-identity
+  `Content-Encoding` is relayed unchanged, never decoded, and records no row
+  (`not_applicable`);
 - non-streaming responses are observed through a capped tee; if the response
   exceeds the observation cap, delivery continues unchanged and usage
   recording is skipped;
@@ -1581,7 +1688,17 @@ safe fields:
   (`pro|enterprise|active-oauth`);
 - transition direction (`none|anthropic_to_openai|openai_to_anthropic`);
 - handoff outcome (`not_needed|generated|reused|disabled|failed_open`) and
-  failure class (`none|timeout|capacity|invalid_output|credential_missing|provider|anchor_missing|anchor_mismatch|evicted|canceled`);
+  failure class (`none|timeout|capacity|invalid_output|invalid_request|credential_missing|provider|anchor_missing|anchor_mismatch|evicted|canceled`);
+  `invalid_request` (S119, S121) means the gateway never called the source
+  provider because it could not build the summary request: the incoming
+  conversation or the request's own headers cannot be represented (for
+  example two `Authorization` values), no source client or generator is
+  configured, or the request would exceed its bound; `provider` is kept for
+  a source call that failed in transport, with a non-2xx status, or with an
+  unrecognized error, and a summary body that could not be read to
+  completion is `provider`, except that a summary stream stopped by a size
+  limit, including the Codex transport's own body, line, or frame limit, is
+  `invalid_output` (S121);
 - upstream request ID;
 - stream progress and commitment state (`precommit|committed`);
 - transport outcome (`not_dispatched|complete|upstream_error|connect_error|tls_error|header_timeout|body_idle_timeout|stream_error|downstream_stall|client_canceled|acceptance_conflict|commit_invariant|internal_panic`);
@@ -1841,7 +1958,32 @@ Test-first implementation must cover:
 - both summary directions, proving Anthropic OAuth/capability headers never
   reach a Codex-source summary and internal Codex credentials/account headers
   never reach an Anthropic-source summary;
+- Claude Code `role:"system"` entries (S119): through the composed runtime,
+  with a native upstream that enforces Anthropic's system-entry placement
+  rule, a Codex-to-Claude and a Claude-to-Codex switch over a conversation
+  carrying system entries (one with an extra member, one trailing) both report
+  `generated` and write one handoff row each; both summary requests carry the
+  entries as user-role data and end with the fixed request turn; prose summary
+  text is `invalid_output`, a projector rejection is `invalid_request`, and a
+  cut summary stream or body is `provider`; with a system entry holding a
+  `tool_addition` block and a native upstream that rejects that block outside
+  a system entry, the Claude-to-Codex switch still reports `generated` and
+  neither summary carries the added tool (S121); a sanitized recorded
+  interactive body projects its tool-addition entry as text only in both
+  formats; a tool result with a 44 KB image projects to under 1 KB with the
+  placeholders; and a transport size-limit stop is `invalid_output` (S121);
+  an Anthropic-source summary request for each documented structured-output
+  family carries the exact closed-schema `output_config.format` and one for
+  any other model carries none, and both generators send the identical
+  request turn naming the user's task as the objective (S122);
 - raw query, non-streaming, compression, trailer, and SSE byte preservation;
+- inference identity negotiation (S118): through the composed runtime and an
+  upstream that compresses whenever offered, a client sending
+  `gzip, deflate, br, zstd` receives the identical unencoded JSON and SSE
+  entity and gets exact input/output/cache-read/cache-write usage rows;
+  `identity;q=0`, `*;q=0`, and unparseable fields are forwarded unchanged,
+  relayed byte for byte, and unmetered; count and model detail keep the
+  caller's negotiation;
 - health/readiness absent-query success and bare/empty/unknown-query rejection;
 - filtered/duplicate HTTP/1.1 and HTTP/2 trailer declaration/value fixtures;
 - aggregate initial-header-plus-trailer one-byte-under/exact/one-byte-over
@@ -1861,6 +2003,11 @@ Test-first implementation must cover:
   discarded-reasoning sizes, proving only the declared span/fixed scratch and
 output buffers are retained;
 - exact provider dispatch and pinned-route behavior;
+- model detail for every callable hidden compatibility form returning the
+  advertised record it routes to, with the advertised `id`, while the model
+  list omits the form; no local detail for a denylisted or
+  collision-suppressed form; and a local 404 for a Pro form on
+  `/s/enterprise` (S120);
 - immutable registry global merge ordering and exactly-once snapshot release on
   success, error, cancellation, panic, and callback failures with no escaped view;
 - Claude-to-Codex, Codex-to-Claude, and repeated provider switches;
@@ -1930,6 +2077,16 @@ output buffers are retained;
 - unmatched tool use, later tool result, retired tool definitions, exact tool
   IDs/order, retry, and another provider round trip in both directions;
 - token counting with and without an active bridge;
+- count admission (S123): at the default 12 protected and 8 count slots, 86
+  concurrent count requests with 3 inference requests in flight all answer
+  200, never more than 8 counts hold slots, and an inference request arriving
+  mid-burst is admitted at once; through the composed runtime, 8 native
+  streams holding all native inference capacity plus 86 native counts answer
+  200 (the previous wiring refused all 86); the wait is bounded, cancel-aware,
+  and capped in waiters; the retained envelope is unchanged for any K;
+- session header case (S123): an uppercase or mixed-case canonical UUID is
+  served with the lowercase value as session key and forwarded header, while
+  every other noncanonical value is still 400;
 - the full unbound/active/suspended/provider-change count projection matrix;
 - default, minimum, maximum, overflow, cross-field, and 512 MiB computed-memory
   configuration boundaries plus max-body/max-concurrency clone ownership;

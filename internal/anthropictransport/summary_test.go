@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -70,12 +71,18 @@ func expectedSummaryRequest(t *testing.T, in transition.SummaryInput) []byte {
 	if len(in.PriorBridge) > 0 {
 		state = transition.BridgeActive
 	}
-	if err := b.Append([]byte(`{"model":"claude-src","max_tokens":8192,"stream":false,"system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":` + string(summaryInstructionJSON) + `}],"messages":`)); err != nil {
+	model, _ := json.Marshal(in.Source.ActualModel)
+	format := ""
+	if in.Source.ActualModel != "claude-src" && in.Source.ActualModel != "claude-sonnet-4-5" && in.Source.ActualModel != "claude-opus-4-7" {
+		format = `,"output_config":` + summarySchemaFormat
+	}
+	if err := b.Append([]byte(`{"model":` + string(model) + `,"max_tokens":8192,"stream":false` + format + `,"system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":` + string(summaryInstructionJSON) + `}],"messages":`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := transition.ProjectSourceSummary(context.Background(), transition.SourceSummaryInput{
 		Source: provider.KindAnthropic, Format: transition.SummaryFormatAnthropic, Conversation: in.Conversation,
 		Bridge: in.PriorBridge, BridgeState: state, Legacy: transition.LegacyDecisionRejectAmbiguous,
+		RequestTurn: SummaryRequestTurn,
 	}, new(transition.Scratch), b); err != nil {
 		t.Fatal(err)
 	}
@@ -339,5 +346,181 @@ func TestSummaryAnthropicContentBoundCountsFence(t *testing.T) {
 	}
 	if len(validSummaryDoc) >= len(fenced)-1 {
 		t.Fatal("fixture: the unfenced document must fit the rejecting bound")
+	}
+}
+
+// anthropicSystemRoleRule is the Messages API rule Anthropic enforced live
+// (F-201/F-104): a role:"system" entry must directly precede an assistant
+// message or end the array; the directive-only form (content [] with
+// output_config) may appear anywhere.
+func anthropicSystemRoleRule(body []byte) string {
+	var request struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &request) != nil {
+		return "invalid JSON"
+	}
+	for i, message := range request.Messages {
+		if message.Role != "system" || string(message.Content) == "[]" || i == len(request.Messages)-1 || request.Messages[i+1].Role == "assistant" {
+			continue
+		}
+		return fmt.Sprintf("messages.%d: role 'system' must precede an 'assistant' message or end the array", i)
+	}
+	return ""
+}
+
+// claudeCodeConversation has the Claude Code 2.1.318 message shape seen live:
+// role:"system" entries after user turns, one with an extra output_config
+// member, and a trailing one after the latest user turn. It satisfies
+// anthropicSystemRoleRule, as Claude Code's own requests do.
+const claudeCodeConversation = `{"model":"claude-haiku-5-5","stream":true,"tools":[{"name":"t","input_schema":{}}],"messages":[` +
+	`{"role":"user","content":[{"type":"text","text":"Remember: build 4412."}]},` +
+	`{"role":"system","content":"session notes","output_config":{"effort":"low"}},` +
+	`{"role":"assistant","content":[{"type":"text","text":"NOTED"}]},` +
+	`{"role":"user","content":"What is the build number? Reply with just the number."},` +
+	`{"role":"system","content":[{"type":"text","text":"turn notes","cache_control":{"type":"ephemeral"}}]}]}`
+
+// F-201/F-104 scenario, Claude -> Codex direction: a Haiku session asked
+// "What is the build number I told you? Reply with just the number." switches
+// to Codex. Live, the projector first rejected the conversation's role:
+// "system" entries (reported as "provider"); keeping the role instead drew
+// Anthropic's 400 above, since the bridge and request turn follow the
+// trailing system entry; and with the instruction only in the system blocks,
+// Haiku replied "4412" (4 output tokens), not a summary. Now the system
+// entries travel as user-role data, the request ends with the fixed request
+// turn, and a prose reply is classified as invalid output, not provider.
+func TestSummaryAnthropicClaudeCodeConversationAndTruthfulErrors(t *testing.T) {
+	run := func(bridge []byte, reply func(http.ResponseWriter)) (transition.SummaryResult, []byte, error) {
+		t.Helper()
+		var sent []byte
+		up := startUpstream(t, false, func(w http.ResponseWriter, r *http.Request) {
+			sent, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			if why := anthropicSystemRoleRule(sent); why != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"`+why+`"}}`)
+				return
+			}
+			reply(w)
+		})
+		res, err := NewSummaryGenerator(testClient(t, testOptions(), up), newTestPool(1)).Generate(context.Background(), summaryInput(claudeCodeConversation, bridge))
+		return res, sent, err
+	}
+	summary := func(w http.ResponseWriter) { _, _ = io.WriteString(w, summaryReply(validSummaryDoc)) }
+	for _, bridge := range [][]byte{nil, []byte("prior bridge text")} {
+		res, sent, err := run(bridge, summary)
+		if err != nil || string(res.Body) != validSummaryDoc || res.Usage == nil {
+			t.Fatalf("bridge %q: err=%v body=%q usage=%+v", bridge, err, res.Body, res.Usage)
+		}
+		var request struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(sent, &request)
+		var roles []string
+		for _, message := range request.Messages {
+			roles = append(roles, message.Role)
+		}
+		want := "user,user,assistant,user,user,user"
+		if bridge != nil {
+			want += ",user"
+		}
+		last := request.Messages[len(request.Messages)-1]
+		if strings.Join(roles, ",") != want || len(last.Content) != 1 || last.Content[0].Text != SummaryRequestTurn {
+			t.Fatalf("bridge %q: roles = %v, last = %+v", bridge, roles, last)
+		}
+		if bytes.Contains(sent, []byte("output_config")) {
+			t.Fatalf("request kept a non-content member: %s", sent)
+		}
+	}
+
+	// A model that answers the latest question instead of summarizing.
+	res, _, err := run(nil, func(w http.ResponseWriter) { _, _ = io.WriteString(w, summaryReply("Dana")) })
+	if !errors.Is(err, transition.ErrSummarySchema) || res.Body != nil || res.Usage == nil {
+		t.Fatalf("prose answer: err=%v body=%q usage=%+v, want %v with usage", err, res.Body, res.Usage, transition.ErrSummarySchema)
+	}
+
+	// The connection dropped mid-body: a transport failure, not invalid output.
+	res, _, err = run(nil, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Length", "4096")
+		_, _ = io.WriteString(w, `{"type":"message",`)
+	})
+	if !errors.Is(err, ErrSummaryTransport) || res.Body != nil || res.Usage != nil {
+		t.Fatalf("truncated body: err=%v body=%q usage=%+v, want %v", err, res.Body, res.Usage, ErrSummaryTransport)
+	}
+}
+
+// summarySchemaFormat is the structured-output format of the closed handoff
+// schema (S122): every field required, no other field, version the constant
+// 1, the others strings or arrays of strings. The byte bounds are not
+// expressible there and stay with ValidateSummary.
+const summarySchemaFormat = `{"format":{"type":"json_schema","schema":{"type":"object","additionalProperties":false,` +
+	`"required":["version","objective","established_facts","decisions","constraints","completed_work","relevant_identifiers","tool_and_artifact_state","unresolved_issues","next_actions"],` +
+	`"properties":{"version":{"type":"integer","enum":[1]},"objective":{"type":"string"},` +
+	`"established_facts":{"type":"array","items":{"type":"string"}},"decisions":{"type":"array","items":{"type":"string"}},` +
+	`"constraints":{"type":"array","items":{"type":"string"}},"completed_work":{"type":"array","items":{"type":"string"}},` +
+	`"relevant_identifiers":{"type":"array","items":{"type":"string"}},"tool_and_artifact_state":{"type":"array","items":{"type":"string"}},` +
+	`"unresolved_issues":{"type":"array","items":{"type":"string"}},"next_actions":{"type":"array","items":{"type":"string"}}}}}}`
+
+// F-108 (lane A, :11001): two Haiku-source summaries (claude-haiku-5-5,
+// 200, 342 and 599 output tokens) were rejected by ValidateSummary as
+// invalid_output, while Sonnet/Opus-source summaries on the same build
+// passed. The text is never logged, so the exact deviation is unknown, and
+// 8 further Haiku-source summaries of the same conversation shape generated
+// on the debug instance. Prefill ("{") is not an option: current models,
+// Haiku 5.5 included, answer an assistant prefill with 400. For a model with
+// documented structured-output support the summary request now carries the
+// closed schema as output_config.format, so the reply is one JSON object of
+// exactly that shape (no fence, prose, missing, extra, null, or non-string
+// field); any other model keeps the plain request.
+func TestSummaryAnthropicStructuredOutputFormat(t *testing.T) {
+	var got json.RawMessage
+	var request struct {
+		OutputConfig json.RawMessage `json:"output_config"`
+	}
+	for _, tc := range []struct {
+		model string
+		want  string
+	}{
+		{"claude-haiku-5-5", summarySchemaFormat},
+		{"claude-sonnet-5-5", summarySchemaFormat},
+		{"claude-opus-5-5", summarySchemaFormat},
+		{"claude-fable-5-1", summarySchemaFormat},
+		{"claude-opus-4-8", summarySchemaFormat},
+		{"claude-haiku-4-5", summarySchemaFormat},
+		{"claude-sonnet-4-5", ""},
+		{"claude-opus-4-7", ""},
+		{"claude-src", ""},
+	} {
+		var body []byte
+		up := startUpstream(t, false, func(w http.ResponseWriter, r *http.Request) {
+			body, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, summaryReply(validSummaryDoc))
+		})
+		in := summaryInput(summaryConversation, nil)
+		in.Source.RequestedModel, in.Source.ActualModel = tc.model, tc.model
+		res, err := NewSummaryGenerator(testClient(t, testOptions(), up), newTestPool(1)).Generate(context.Background(), in)
+		if err != nil || string(res.Body) != validSummaryDoc {
+			t.Fatalf("%s: err=%v body=%q", tc.model, err, res.Body)
+		}
+		request.OutputConfig = nil
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Fatalf("%s: request not JSON: %v", tc.model, err)
+		}
+		got = request.OutputConfig
+		if string(got) != tc.want {
+			t.Fatalf("%s: output_config = %s, want %s", tc.model, got, tc.want)
+		}
+		if want := expectedSummaryRequest(t, in); !bytes.Equal(body, want) {
+			t.Fatalf("%s: request\n got %s\nwant %s", tc.model, body, want)
+		}
 	}
 }

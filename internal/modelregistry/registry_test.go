@@ -239,9 +239,23 @@ func TestCompatibilityFormsResolveButStayHidden(t *testing.T) {
 		if selection.ServiceTier != canonicalSelection.ServiceTier || selection.OneMillion != canonicalSelection.OneMillion || !reflect.DeepEqual(selection.Targets, canonicalSelection.Targets) {
 			t.Fatalf("%s diverges from %s", requested, canonicalID)
 		}
-		if _, ok := snapshot.Detail(requested, nil); ok {
-			t.Fatalf("hidden compatibility form %s has detail", requested)
+		// F-101: detail resolves exactly what Messages routes. A hidden
+		// spelling returns the advertised record it routes to (its id is the
+		// canonical one, as Anthropic's detail does for an alias), so
+		// GET .../models/gpt-claude-pro-5-5-normal-extended (the ID Claude
+		// sends after stripping [1m]) is 200 with the extended record instead
+		// of 404 while Messages and count_tokens accept the same ID.
+		detail, ok := snapshot.Detail(requested, nil)
+		canonicalDetail, _ := snapshot.Detail(canonicalID, nil)
+		if !ok || detail.ID() != canonicalID || detail != canonicalDetail {
+			t.Fatalf("hidden compatibility form %s detail=%v ok=%v", requested, detail, ok)
 		}
+	}
+	if _, ok := snapshot.Detail("claude-gpt-pro-5-5-fast", pinOf(credentials.Enterprise)); ok {
+		t.Fatal("compatibility form detail crossed the enterprise pin")
+	}
+	if detail, ok := snapshot.Detail("claude-gpt-pro-5-5-fast", pinOf(credentials.Pro)); !ok || detail.ID() != "gpt-claude-pro-5-5-fast" {
+		t.Fatalf("pinned compatibility form detail=%v ok=%v", detail, ok)
 	}
 	for _, id := range rangeIDs(snapshot, nil) {
 		if strings.HasPrefix(id, "claude-gpt-") || strings.HasSuffix(id, "-long") {
@@ -279,6 +293,9 @@ func TestCompatibilityCollisionsDenylistAndReservedAliases(t *testing.T) {
 	} {
 		if _, ok := snapshot.Resolve(requested, nil); ok {
 			t.Fatalf("%s resolved", requested)
+		}
+		if detail, ok := snapshot.Detail(requested, nil); ok {
+			t.Fatalf("%s not routable but has detail %s", requested, detail.ID())
 		}
 	}
 	// A blocked base tier suppresses its extended form too, exactly as before.

@@ -217,7 +217,8 @@ limit only after lowering another.
 | `settings.debug_capture_bodies` | Display-only reserved field. | `false` is the safe value. `true` does not activate capture. |
 | `settings.debug_body_max_bytes` | Reserved body-capture cap. | Deferred; no runtime effect. |
 | `settings.max_request_body` | Maximum inbound body bytes; default `10485760`. | Positive, at most 64 MiB. `MAX_REQUEST_BODY` can override it with another positive integer. |
-| `settings.protected_request_slots` | Concurrent protected requests admitted before any body byte is read; default `12`. | Positive, at most 64. Exhaustion is a local 429 with `Retry-After: 1`. Must be ≥ `handoff.max_concurrency` and ≥ `handoff.max_waiters_per_session`. |
+| `settings.protected_request_slots` | Concurrent protected requests admitted before any body byte is read; default `12`. | Positive, at most 64. Exhaustion is a local 429 with `Retry-After: 1` (count_tokens waits first, see next row). Must be ≥ `handoff.max_concurrency` and ≥ `handoff.max_waiters_per_session`. |
+| `settings.count_request_slots` | How many protected slots `count_tokens` requests (both providers) may hold at once, and the size of native count's own Anthropic pool; default `8`. A Claude Code `/context` sends 40-86 counts at once: a count that finds these slots busy waits, before its body is read, in a FIFO queue of at most `max_inbound_connections - protected_request_slots - anthropic.discovery_max_concurrency - 4` (110 by default) for up to 30 s, then gets the local 429; a client that disconnects ends its wait. At the defaults an 86-count burst completes with no 429 and inference keeps `12 - 8 = 4` slots counts can never take. Adds nothing to the 512 MiB envelope (a subset of the protected slots; waiters hold no body). | Positive, at most 63, and below `protected_request_slots`. |
 | `settings.max_inbound_connections` | Accepted inbound TCP connections; default `128`. | Positive, at most 512, and at least `protected_request_slots + anthropic.discovery_max_concurrency + 4`. |
 | `settings.breaker_strike_threshold` | Server-failure strikes before a Codex target circuit opens. | Use a positive value; zero is not an off switch. Provider 429 opens immediately for its retry interval. |
 | `settings.circuit_open_ms` | Initial circuit-open interval in milliseconds. | Use a positive value. |
@@ -240,7 +241,7 @@ limit only after lowering another.
 | `settings.budget.window` | Reserved budget window. | `monthly` is the example; no v1 enforcement. |
 | `settings.budget.action` | Reserved exhaustion action. | Must parse as `block` or `warn`; neither is enforced. |
 | `anthropic.base_url` | Native Anthropic origin. | Must be exactly `https://api.anthropic.com`; anything else fails startup. |
-| `anthropic.max_concurrency` | Native Messages and token-count in-flight cap; default `8`. | Positive, at most 32; with discovery at most 64 total. Exhaustion is 429 `Retry-After: 1` before upstream. |
+| `anthropic.max_concurrency` | Native Messages in-flight cap; default `8`. Native token counting uses its own pool (`settings.count_request_slots`). | Positive, at most 32; with discovery at most 64 total. Exhaustion is 429 `Retry-After: 1` before upstream. |
 | `anthropic.discovery_max_concurrency` | Concurrent native model-list calls; default `2`. | Positive, at most 8. Exhaustion serves the local Codex catalogue only. |
 | `anthropic.discovery_timeout` | Native model-list deadline; default `2s`. | Positive, at most 5m. A timeout serves the local Codex catalogue. |
 | `anthropic.discovery_max_body_bytes` | Native model-list body cap; default `2097152`. | Positive, at most 64 MiB. |
@@ -341,10 +342,23 @@ DATA_DIR='<absolute-data-dir>' make auth-import \
 
 The equivalent built-binary commands are
 `./bin/codex-proxy auth import --subscription <pro|enterprise> --auth-file '<path>'`.
-The importer accepts a regular, non-symlink file up to 1 MiB, validates a
-strict ChatGPT credential shape, encrypts it before persistence, and performs
-the database update atomically. It rejects the same source bytes or account
-identity across subscriptions. If `serve` is running, stop it cleanly before
+The importer accepts a regular, non-symlink file up to 1 MiB and validates the
+ChatGPT credential shape: `auth_mode` must be `chatgpt`, `OPENAI_API_KEY` must
+be absent or `null`, and `tokens` must hold non-empty, whitespace-free
+`access_token`, `refresh_token`, `id_token`, and `account_id` strings. As in
+Go's JSON decoder, these member names match case-insensitively under Unicode
+simple case folding, so `openai_api_key`, or `OPENAI_API_KEY` spelled with the
+Kelvin sign U+212A, also names `OPENAI_API_KEY`. No object anywhere in the file
+may repeat a key, compared after JSON unescaping. In the top-level object and
+in `tokens`, two keys that differ only by that case folding also count as a
+repeat, so a later `"openai_api_key": null` cannot hide an earlier
+`OPENAI_API_KEY` value. Any other member, such as the
+`tokens.login_owner_id` and `tokens.oauth_provenance` fields Codex CLI 0.165
+added, is ignored so later additive Codex releases keep importing; it is never
+stored or printed. Only those four token strings are encrypted before
+persistence, and the database update is atomic. It rejects the same source
+bytes or account identity across subscriptions. A rejected file reports
+`invalid ChatGPT credential input` without echoing any of its content. If `serve` is running, stop it cleanly before
 re-import and restart it afterward so the boot probe reloads the subscription.
 
 ```bash
@@ -487,7 +501,11 @@ enforces the live ceiling. For the current 872K Pro Sol model use
 `/autocompact 761200` (a 741,200-token trigger after Claude's 20K compaction
 reserve); after switching to a standard 272K model use `/autocompact 251200`.
 `/autocompact` does not follow `/model`. Older directly suffixed `[1m]`,
-`-long`, and `claude-gpt-...` IDs remain callable but hidden.
+`-long`, and `claude-gpt-...` IDs, and the suffixless `...-extended` wire ID,
+remain callable but hidden: the model list omits them, and
+`GET /anthropic/v1/models/<id>` answers with the advertised record they route
+to (for example `...-sol-normal-extended` returns the
+`...-sol-normal-extended[1m]` record), exactly the IDs Messages accepts.
 
 Pinned `/s/pro/anthropic` and `/s/enterprise/anthropic` are Codex-only
 operational routes for direct HTTP clients that send the legacy
@@ -496,7 +514,11 @@ operational routes for direct HTTP clients that send the legacy
 ## Sessions, handoff, and thinking
 
 - `x-claude-code-session-id`, when present, must be exactly one canonical
-  lowercase UUID. A present-but-empty, duplicated, or noncanonical value is a
+  UUID (8-4-4-4-12 hex, version 1-8, variant 8/9/a/b). Uppercase hex, as macOS
+  `uuidgen` prints it, is accepted and lowercased, as v1 did; that one
+  lowercase value is used for the session key, the Codex
+  `prompt_cache_key`/`session-id`/`thread-id`, the forwarded header, and the
+  logs. A present-but-empty, duplicated, or otherwise noncanonical value is a
   local 400 `invalid x-claude-code-session-id`. An absent header is served
   statelessly.
 - A session request with no assistant message and no tools (Claude Code's
@@ -527,7 +549,30 @@ operational routes for direct HTTP clients that send the legacy
 - `tool_use` maps to a Responses function call and `tool_result` back to a
   `function_call_output` with the original call ID. Historical tool calls whose
   definitions left the current request remain valid compaction input as inert
-  history.
+  history. A tool result's text reaches Codex as plain text (several text
+  blocks joined with a newline, no JSON wrapping or HTML escaping). A result
+  with an image (a `Read` of a PNG, an MCP image) becomes an `input_text` /
+  `input_image` content array, so Codex sees the picture instead of base64
+  text; only PNG, JPEG, GIF, or WebP base64 images and `http(s)` URLs are
+  forwarded, any other image (and every image when the live catalogue says the
+  target model has no image input) becomes a short `[image omitted: ...]`
+  note, and
+  a `document` block (a PDF `Read`) is dropped like a top-level one, leaving a
+  `[document omitted: ...]` note. `is_error: true` becomes a first line
+  `[tool_result is_error=true]`.
+- A `role: "system"` message's text joins the Codex instructions. When
+  interactive Claude Code adds a tool mid-conversation it sends such a message
+  with `tool_addition` blocks (beta `mid-conversation-tool-changes-2026-07-01`)
+  and leaves the tool out of `tools`; on a Codex alias each added
+  `tool_definition` joins the Codex tools after `tools` (a `tools` entry wins a
+  name clash; a later addition of the same name replaces an earlier one). A
+  system block of an unknown type, or a malformed `tool_addition`, is skipped
+  and logged only as the diagnostic `dropped_system_block`; a known message
+  block (`tool_use`, `image`, ...) in a system message is still a 400.
+- `thinking: {"type": "disabled"}` on a Codex alias sends the target's lowest
+  published reasoning effort (Sol: `low`) unless `output_config.effort` sets
+  one, requests no reasoning summary or encrypted reasoning, and so returns no
+  thinking block.
 - Codex `/count_tokens` uses the last provider input total for that isolated
   session when available; otherwise the unscaled local `o200k_base` count.
 
@@ -556,19 +601,28 @@ the probe (`legacy_compatibility_pending`).
 
 ## Limits, metering, and retention
 
-Protected slots, native capacity, handoff capacity, and the Codex global and
-per-subscription concurrency/RPM counters are independent. Local exhaustion
-returns Anthropic-shaped 429 with `Retry-After` before any upstream call and
-never strikes a breaker. On the overflow alias an unavailable Pro target can
+Protected slots, native capacity, native count capacity, handoff capacity, and
+the Codex global and per-subscription concurrency/RPM counters are
+independent. Local exhaustion returns Anthropic-shaped 429 with `Retry-After`
+before any upstream call and never strikes a breaker. Only `count_tokens`
+waits first (bounded, see `settings.count_request_slots`), so a `/context`
+burst is served instead of partly refused; inference never waits. On the overflow alias an unavailable Pro target can
 make Enterprise eligible; continuity is dropped first.
 
 Usage is recorded only after a forwarded request produces provider usage.
 Pre-forward 401/403/404 responses, `needs-reauth`, and client-canceled 499s are
-not metered. Native Anthropic usage is observed from the response without
-altering it; a gzip or otherwise encoded non-stream Anthropic response is
-relayed unchanged but not decoded, so its usage is recorded as not applicable
-(no usage row). Request logs are sanitized and never contain bearer tokens,
-client keys, account IDs, raw bodies, encrypted reasoning, or signatures.
+not metered. Native Anthropic usage is observed from the relayed response
+bytes, which are never decoded. So that a turn is metered, native inference
+(not count or model detail) sends Anthropic `Accept-Encoding: identity`
+whenever the client's own `Accept-Encoding` still admits an unencoded reply;
+Claude Code's `gzip, deflate, br, zstd` does, so Claude Code receives the same
+JSON or SSE without a `Content-Encoding`. A client that excludes identity
+(`identity;q=0`, or `*;q=0` without a positive `identity` entry), or whose
+field cannot be parsed, keeps its own field: a gzip or otherwise encoded reply
+is then relayed unchanged but not decoded, and its usage is recorded as not
+applicable (no usage row). Request logs are sanitized and never contain bearer
+tokens, client keys, account IDs, raw bodies, encrypted reasoning, or
+signatures.
 
 ```bash
 DATA_DIR='<absolute-data-dir>' ./bin/codex-proxy usage summary

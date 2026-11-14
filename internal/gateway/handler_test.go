@@ -738,7 +738,17 @@ func TestSessionHeaderCanonicalScanner(t *testing.T) {
 		{[]string{sessionID}, sessionID, true},
 		{[]string{"00000000-0000-1000-8000-000000000000"}, "00000000-0000-1000-8000-000000000000", true},
 		{[]string{"00000000-0000-8000-b000-000000000000"}, "00000000-0000-8000-b000-000000000000", true},
-		{[]string{strings.ToUpper(sessionID)}, "", false},
+		// F-103: macOS uuidgen prints uppercase; v1 lowercased it, so the
+		// gateway now does too. Only the hex case changes: the version
+		// nibble (1-8), the variant (8, 9, a, b) and the shape are checked
+		// on the lowercased value exactly as before.
+		{[]string{strings.ToUpper(sessionID)}, sessionID, true},
+		{[]string{"0F8FAD5B-d9cb-469F-A165-70867728950e"}, "0f8fad5b-d9cb-469f-a165-70867728950e", true},
+		{[]string{"0F8FAD5B-D9CB-969F-A165-70867728950E"}, "", false}, // version 9, uppercase
+		{[]string{"0F8FAD5B-D9CB-469F-C165-70867728950E"}, "", false}, // variant c, uppercase
+		{[]string{"0F8FAD5B-D9CB-469F-A165-70867728950G"}, "", false}, // non-hex, uppercase
+		{[]string{"0F8FAD5B-D9CB-469F-A165-70867728950\u212a"}, "", false},
+		{[]string{" " + strings.ToUpper(sessionID)}, "", false},
 		{[]string{" " + sessionID}, "", false},
 		{[]string{sessionID + " "}, "", false},
 		{[]string{""}, "", false},
@@ -765,10 +775,30 @@ func TestSessionHeaderCanonicalScanner(t *testing.T) {
 		t.Fatal("two header spellings accepted as one value")
 	}
 	for _, path := range []string{"/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens"} {
+		// Still rejected before any coordinator or registry work.
 		x := newHarness(t)
-		got := x.post(path, modelBody(codexAlias), "X-Claude-Code-Session-Id", strings.ToUpper(sessionID))
+		got := x.post(path, modelBody(codexAlias), "X-Claude-Code-Session-Id", "0F8FAD5B-D9CB-969F-A165-70867728950E")
 		if got.Code != 400 || len(x.coordinator.inputs) != 0 || x.registry.acquired.Load() != 0 {
 			t.Errorf("%s: noncanonical session status=%d events=%q", path, got.Code, x.log.list())
+		}
+		// F-103: the uppercase spelling is served, and every consumer sees the
+		// one lowercase value: the session key and the forwarded header (which
+		// the Codex adapter copies into prompt_cache_key/session-id/thread-id
+		// and the request log reads).
+		x = newHarness(t)
+		got = x.post(path, modelBody(codexAlias), "x-claude-code-session-id", strings.ToUpper(sessionID))
+		if got.Code == 400 || len(x.coordinator.inputs) != 1 {
+			t.Fatalf("%s: uppercase session status=%d events=%q", path, got.Code, x.log.list())
+		}
+		in := x.coordinator.inputs[0]
+		var spellings []string
+		for name, values := range in.Request.Header {
+			if strings.EqualFold(name, "X-Claude-Code-Session-Id") {
+				spellings = append(spellings, name+"="+strings.Join(values, ","))
+			}
+		}
+		if in.SessionID != sessionID || strings.Join(spellings, ";") != "X-Claude-Code-Session-Id="+sessionID {
+			t.Errorf("%s: session=%q header=%q, want %q once", path, in.SessionID, spellings, sessionID)
 		}
 	}
 }

@@ -919,6 +919,9 @@ func (state *messageState) addParseDiagnostics(ctx context.Context, diagnostics 
 	if diagnostics.DroppedCacheControl {
 		state.addDiagnostic(ctx, meter.DiagnosticDroppedCacheControl)
 	}
+	if diagnostics.DroppedSystemBlock {
+		state.addDiagnostic(ctx, meter.DiagnosticDroppedSystemBlock)
+	}
 }
 
 func (state *messageState) addDiagnostic(ctx context.Context, diagnostic string) {
@@ -1261,6 +1264,9 @@ func addCountDiagnostics(ctx context.Context, diagnostics canonical.Diagnostics)
 	if diagnostics.DroppedCacheControl {
 		httpserver.AddRequestDiagnostic(ctx, meter.DiagnosticDroppedCacheControl)
 	}
+	if diagnostics.DroppedSystemBlock {
+		httpserver.AddRequestDiagnostic(ctx, meter.DiagnosticDroppedSystemBlock)
+	}
 }
 
 func statelessTarget(targets []filteredTarget, preferred router.TargetID) (filteredTarget, bool) {
@@ -1298,7 +1304,7 @@ func pipelineContext(resolution router.Resolution, keyID, sessionID string, oneM
 func modelMetadata(models []codex.Model, id string) canonical.ModelMetadata {
 	for _, model := range models {
 		if model.ID == id {
-			return canonical.ModelMetadata{MaxInputTokens: int64(model.MaxInputTokens), MaxOutputTokens: int64(model.MaxOutputTokens), MaxContextTokens: int64(model.MaxContextTokens), ResponsesLite: model.UseResponsesLite}
+			return canonical.ModelMetadata{MaxInputTokens: int64(model.MaxInputTokens), MaxOutputTokens: int64(model.MaxOutputTokens), MaxContextTokens: int64(model.MaxContextTokens), ResponsesLite: model.UseResponsesLite, ReasoningEfforts: model.SupportedReasoningEfforts, ImageInputUnsupported: !model.SupportsImage}
 		}
 	}
 	return canonical.ModelMetadata{}

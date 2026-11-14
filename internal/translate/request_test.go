@@ -428,3 +428,237 @@ func TestTranslationFormattingDoesNotExposeContinuity(t *testing.T) {
 		t.Fatalf("translation JSON exposed request body: %s", encoded)
 	}
 }
+
+// functionOutputs decodes the translated body's function_call_output items by
+// call ID, keeping each output's raw JSON so a string and a content array can
+// be told apart.
+func functionOutputs(t *testing.T, body []byte) map[string]json.RawMessage {
+	t.Helper()
+	var decoded struct {
+		Input []struct {
+			Type   string          `json:"type"`
+			CallID string          `json:"call_id"`
+			Output json.RawMessage `json:"output"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	outputs := make(map[string]json.RawMessage)
+	for _, item := range decoded.Input {
+		if item.Type == "function_call_output" {
+			outputs[item.CallID] = item.Output
+		}
+	}
+	return outputs
+}
+
+func toolResultRequest(t *testing.T, results ...string) canonical.Request {
+	t.Helper()
+	uses := make([]string, 0, len(results))
+	for index := range results {
+		uses = append(uses, `{"type":"tool_use","id":"c`+strconvItoa(index+1)+`","name":"t","input":{}}`)
+	}
+	return parseRequest(t, `{"model":"gpt","messages":[
+  {"role":"assistant","content":[`+strings.Join(uses, ",")+`]},
+  {"role":"user","content":[`+strings.Join(results, ",")+`]}
+],"tools":[{"name":"t","input_schema":{"type":"object"}}]}`, "s")
+}
+
+func strconvItoa(value int) string {
+	encoded, _ := json.Marshal(value)
+	return string(encoded)
+}
+
+// TestTranslateToolResultTextIsPlainAndImagesAreInputImages pins F-105 on the
+// Codex wire. Before the fix the MCP html_snippet result (one text block of 21
+// characters, `<div class="lv">&amp;`) reached Codex as the 65-character JSON
+// text `[{"text":"\u003cdiv class=\"lv\"\u003e\u0026amp;","type":"text"}]`, and a
+// Read of a 52,548-byte PNG (70,064 base64 characters) reached it as ~70K
+// characters of text: 65,510 input tokens instead of 18,110 live. Now text
+// arrives verbatim, several text blocks are joined with "\n", and an image is
+// an input_image item inside a function_call_output content array, which is
+// the shape the Codex CLI itself sends for MCP and view_image results.
+func TestTranslateToolResultTextIsPlainAndImagesAreInputImages(t *testing.T) {
+	store, key := newContinuity(t)
+	const html = "<div class=\"lv\">&amp;\n\ttab \\ 日"
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	request := toolResultRequest(t,
+		`{"type":"tool_result","tool_use_id":"c1","content":[{"type":"text","text":`+quote(html)+`}]}`,
+		`{"type":"tool_result","tool_use_id":"c2","content":[{"type":"text","text":"part-1"},{"type":"text","text":"part-2"},{"type":"text","text":"part-3"}]}`,
+		`{"type":"tool_result","tool_use_id":"c3","content":[{"type":"text","text":"before <b>"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"`+png+`"}},{"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}}]}`,
+		`{"type":"tool_result","tool_use_id":"c4","content":"plain & <raw>"}`,
+		`{"type":"tool_result","tool_use_id":"c5","content":[]}`,
+		`{"type":"tool_result","tool_use_id":"c6","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}`,
+	)
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs := functionOutputs(t, translated.Body)
+	for callID, want := range map[string]string{"c1": html, "c2": "part-1\npart-2\npart-3", "c4": "plain & <raw>", "c5": "", "c6": canonical.OmittedToolResultDocument} {
+		var got string
+		if err := json.Unmarshal(outputs[callID], &got); err != nil || got != want {
+			t.Fatalf("%s output=%s, want plain string %q", callID, outputs[callID], want)
+		}
+	}
+	var items []map[string]string
+	if err := json.Unmarshal(outputs["c3"], &items); err != nil {
+		t.Fatalf("c3 output=%s is not a content array: %v", outputs["c3"], err)
+	}
+	want := []map[string]string{
+		{"type": "input_text", "text": "before <b>"},
+		{"type": "input_image", "image_url": "data:image/png;base64," + png},
+		{"type": "input_image", "image_url": "https://example.invalid/a.png"},
+	}
+	if !reflect.DeepEqual(items, want) {
+		t.Fatalf("c3 items=%#v", items)
+	}
+	if strings.Contains(string(translated.Body), `\"type\":\"text\"`) || strings.Contains(string(translated.Body), `\\u003c`) {
+		t.Fatalf("a JSON envelope or doubly escaped text leaked into an output: %s", translated.Body)
+	}
+}
+
+// TestTranslateToolResultErrorAndImageBounds pins how is_error and the image
+// bounds reach Codex. Responses has no error flag on function_call_output, so
+// an is_error result starts with one fixed marker line: the MCP error_tool
+// result "LV-ERR-77: simulated failure" becomes
+// "[tool_result is_error=true]\nLV-ERR-77: simulated failure" (before the fix
+// the flag was dropped and only the text said so). An image Codex could reject
+// is never forwarded as an image: one upstream 400 would fail every later turn
+// of the conversation because history is replayed each request. So only
+// base64 PNG/JPEG/GIF/WebP with well-formed padded standard base64, and
+// http(s) URLs, become input_image; anything else becomes a short placeholder
+// text instead of its base64 (a 600 KB BMP would otherwise add ~800K
+// characters of text to every later request).
+func TestTranslateToolResultErrorAndImageBounds(t *testing.T) {
+	store, key := newContinuity(t)
+	const png = "iVBORw0KGgo="
+	request := toolResultRequest(t,
+		`{"type":"tool_result","tool_use_id":"c1","content":"LV-ERR-77: simulated failure","is_error":true}`,
+		`{"type":"tool_result","tool_use_id":"c2","content":[],"is_error":true}`,
+		`{"type":"tool_result","tool_use_id":"c3","is_error":true,"content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"`+png+`"}}]}`,
+		`{"type":"tool_result","tool_use_id":"c4","content":[{"type":"image","source":{"type":"base64","media_type":"image/bmp","data":"`+png+`"}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"not base64!"}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo"}},{"type":"image","source":{"type":"url","url":"file:///etc/passwd"}}]}`,
+		`{"type":"tool_result","tool_use_id":"c5","content":[{"type":"image","source":{"type":"base64","media_type":"image/webp","data":"`+png+`"}},{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"`+png+`"}},{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"`+png+`"}}]}`,
+	)
+	translated, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs := functionOutputs(t, translated.Body)
+	const marker = "[tool_result is_error=true]"
+	const omitted = "[image omitted: only PNG, JPEG, GIF, or WebP base64 images and http(s) URLs can be forwarded]"
+	for callID, want := range map[string]string{
+		"c1": marker + "\nLV-ERR-77: simulated failure",
+		"c2": marker,
+		"c4": omitted + "\n" + omitted + "\n" + omitted + "\n" + omitted,
+	} {
+		var got string
+		if err := json.Unmarshal(outputs[callID], &got); err != nil || got != want {
+			t.Fatalf("%s output=%s, want plain string %q", callID, outputs[callID], want)
+		}
+	}
+	for callID, want := range map[string][]map[string]string{
+		"c3": {{"type": "input_text", "text": marker}, {"type": "input_image", "image_url": "data:image/jpeg;base64," + png}},
+		"c5": {
+			{"type": "input_image", "image_url": "data:image/webp;base64," + png},
+			{"type": "input_image", "image_url": "data:image/gif;base64," + png},
+			{"type": "input_text", "text": omitted},
+		},
+	} {
+		var items []map[string]string
+		if err := json.Unmarshal(outputs[callID], &items); err != nil || !reflect.DeepEqual(items, want) {
+			t.Fatalf("%s output=%s, want %#v", callID, outputs[callID], want)
+		}
+	}
+}
+
+func quote(value string) string {
+	encoded, _ := json.Marshal(value)
+	return string(encoded)
+}
+
+// TestTranslateDisabledThinkingUsesLowestEffortAndNoThinkingBlock pins F-102.
+// Live before the fix, `thinking:{"type":"disabled"}` on sol-normal sent no
+// reasoning field, so Sol reasoned at its own default (11 reasoning tokens
+// against 12 for adaptive) and, because the request still asked for a summary
+// and for reasoning.encrypted_content, the reply carried a thinking block
+// (empty text, cdxp1 signature) the client had disabled. Now the request asks
+// for the lowest effort the target model publishes (Sol's catalogue lists
+// low..ultra, so "low"; a model listing "none" gets "none"), requests no
+// summary, and includes no encrypted reasoning: the response has nothing to
+// turn into a thinking block. An explicit output_config effort still sets the
+// level. Without a published effort list the reasoning field stays omitted.
+func TestTranslateDisabledThinkingUsesLowestEffortAndNoThinkingBlock(t *testing.T) {
+	store, key := newContinuity(t)
+	for _, test := range []struct {
+		name    string
+		body    string
+		efforts []string
+		want    string
+	}{
+		{"lowest published", `{"thinking":{"type":"disabled"}}`, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, `"reasoning":{"effort":"low"},`},
+		{"order independent", `{"thinking":{"type":"disabled"}}`, []string{"high", "minimal", "low"}, `"reasoning":{"effort":"minimal"},`},
+		{"none when published", `{"thinking":{"type":"disabled"}}`, []string{"medium", "none"}, `"reasoning":{"effort":"none"},`},
+		{"unknown list omits reasoning", `{"thinking":{"type":"disabled"}}`, nil, `"tool_choice":"auto","prompt_cache_key"`},
+		{"explicit effort kept", `{"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}`, []string{"low", "high"}, `"reasoning":{"effort":"high"},`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := parseRequest(t, `{"model":"gpt","messages":[],`+strings.TrimPrefix(test.body, "{"), "s")
+			context := canonical.PipelineContext{Subscription: "pro", SessionID: "s", Model: canonical.ModelMetadata{ReasoningEfforts: test.efforts}}
+			translated, err := translate.ToResponses(request, context, store, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := string(translated.Body)
+			if !strings.Contains(body, test.want) || !strings.HasSuffix(body, `"include":[]}`) || strings.Contains(body, "summary") || strings.Contains(body, "encrypted_content") {
+				t.Fatalf("body=%s want %s, no summary, include []", body, test.want)
+			}
+		})
+	}
+	// Every other thinking form keeps its mapping and its thinking block.
+	for _, body := range []string{
+		`{"model":"gpt","messages":[],"thinking":{"type":"adaptive"}}`,
+		`{"model":"gpt","messages":[],"output_config":{"effort":"low"}}`,
+	} {
+		translated, err := translate.ToResponses(parseRequest(t, body, "s"), canonical.PipelineContext{Subscription: "pro", SessionID: "s", Model: canonical.ModelMetadata{ReasoningEfforts: []string{"low", "medium"}}}, store, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(translated.Body), `"summary":"auto"},`) || !strings.HasSuffix(string(translated.Body), `"include":["reasoning.encrypted_content"]}`) {
+			t.Fatalf("non-disabled mapping changed: %s", translated.Body)
+		}
+	}
+}
+
+// TestTranslateToolResultImageNeedsImageCapableTarget pins R2-6. A target whose
+// catalogue entry lacks image input (input_modalities ["text"]) would answer
+// 400 to every later turn that replays a Read of a PNG as input_image, until
+// compaction dropped it. Such a target gets a one-line note instead; text items
+// and every other target keep the F-105 behaviour (a metadata zero value means
+// "unknown", which forwards the image as before).
+func TestTranslateToolResultImageNeedsImageCapableTarget(t *testing.T) {
+	store, key := newContinuity(t)
+	request := toolResultRequest(t,
+		`{"type":"tool_result","tool_use_id":"c1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}`,
+	)
+	textOnly := canonical.PipelineContext{Subscription: "pro", SessionID: "s", Model: canonical.ModelMetadata{ImageInputUnsupported: true}}
+	translated, err := translate.ToResponses(request, textOnly, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := json.Unmarshal(functionOutputs(t, translated.Body)["c1"], &got); err != nil || got != "chart\n"+translate.OmittedToolResultImageForTextModel {
+		t.Fatalf("text-only target output=%s err=%v", functionOutputs(t, translated.Body)["c1"], err)
+	}
+	if strings.Contains(string(translated.Body), "input_image") || strings.Contains(string(translated.Body), "iVBORw0KGgo") {
+		t.Fatalf("image reached a text-only target: %s", translated.Body)
+	}
+	unknown, err := translate.ToResponses(request, canonical.PipelineContext{Subscription: "pro", SessionID: "s"}, store, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unknown.Body), `"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="`) {
+		t.Fatalf("image-capable/unknown target lost the image: %s", unknown.Body)
+	}
+}

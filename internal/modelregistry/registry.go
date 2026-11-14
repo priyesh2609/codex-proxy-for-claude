@@ -350,6 +350,9 @@ func (s *CatalogSnapshot) Range(pin *credentials.Subscription, yield func(ModelV
 	}
 }
 
+// Detail returns the record for an advertised ID, or for a callable hidden
+// compatibility spelling the advertised record it routes to (its ID() is the
+// canonical advertised ID). An ID Resolve rejects has no detail.
 func (s *CatalogSnapshot) Detail(model string, pin *credentials.Subscription) (ModelView, bool) {
 	view := s.view(pin)
 	if view == nil {
@@ -540,11 +543,28 @@ func build(cfg config.Config, input map[credentials.Subscription][]codex.Model, 
 			distinct[entry.view.ID] = struct{}{}
 		}
 		sort.Slice(view.records, func(i, j int) bool { return view.records[i].id < view.records[j].id })
+		// Detail answers for exactly the IDs Messages routes (F-101): a
+		// callable hidden spelling borrows the advertised record it resolves
+		// to. Claude Code strips [1m] before a request, so the wire ID
+		// gpt-claude-pro-5-6-sol-normal-extended routes to
+		// ...-extended[1m]; its detail is now that record (id
+		// "...-extended[1m]", max_input_tokens 872000 for Sol) rather than a
+		// 404. Range still lists only advertised IDs, and no record is
+		// encoded twice, so the encoded-bytes limit is unchanged.
+		hidden := make(map[string]*record)
 		for id, selection := range callable {
 			if !provider.ValidModelID(id) || !selection.Valid() {
 				return nil, rejection("invalid_selection", "model registry built an invalid selection")
 			}
 			distinct[id] = struct{}{}
+			if _, advertised := view.detail[id]; !advertised {
+				if shared, ok := view.detail[selection.CanonicalAlias]; ok {
+					hidden[id] = shared
+				}
+			}
+		}
+		for id, shared := range hidden {
+			view.detail[id] = shared
 		}
 		if len(distinct) > limits.MaxAliases {
 			return nil, rejection("alias_limit", "model registry exceeds its alias limit")

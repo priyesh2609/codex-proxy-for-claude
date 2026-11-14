@@ -172,6 +172,9 @@ func (c *Client) relay(parent context.Context, w http.ResponseWriter, spec relay
 	if spec.Observe && !identityEncoded(resp.Header) {
 		// Encoded entity bytes are relayed unchanged but never decoded or
 		// parsed: observation is not applicable and records no row.
+		// Inference reaches this only when the client excluded identity
+		// (Adapter.Serve otherwise asks for it; preferIdentityEncoding) or
+		// the upstream encoded despite that request.
 		spec.Observe = false
 	}
 	if spec.Observe {

@@ -84,6 +84,10 @@ type SourceSummaryInput struct {
 	Bridge       []byte            // coordinator-owned store view, read-only
 	BridgeState  BridgeState
 	Legacy       LegacyDecision // Anthropic source only
+	// RequestTurn is the generator's fixed summary-request text, emitted as
+	// the final user element after the conversation and any active bridge;
+	// empty emits none.
+	RequestTurn string
 }
 
 // Fixed, versioned framing for an already-active prior bridge inside a
@@ -93,12 +97,26 @@ const (
 	priorBridgeEpilogue = "\n[end codex-proxy prior handoff v1]"
 )
 
-// Codex text placeholders for media blocks, whose payloads are not useful as
-// summary text.
+// Fixed placeholders for media blocks, whose payloads are not useful as
+// summary text: a JSON string token for a Codex input_text item, and a text
+// block for Anthropic content and for media nested inside a tool_result.
+// Example (F-401, lane D): a Read of a 44 KB PNG put the base64 bytes into
+// every later summary as escaped tool_result JSON; the Codex-source summary
+// cost 45,849 input tokens instead of about 11K, the Claude-source one 71.7K
+// instead of 16-17K. No media bytes or media type reach a summary request.
 const (
 	codexImagePlaceholder    = `"[image omitted]"`
 	codexDocumentPlaceholder = `"[document omitted]"`
+	textImagePlaceholder     = `{"type":"text","text":"[image omitted]"}`
+	textDocumentPlaceholder  = `{"type":"text","text":"[document omitted]"}`
 )
+
+func mediaPlaceholder(kind blockKind) string {
+	if kind == kindDocument {
+		return textDocumentPlaceholder
+	}
+	return textImagePlaceholder
+}
 
 // ProjectSourceSummary scans the borrowed conversation once with the fixed
 // scratch s and writes the normalized source elements directly into b as one
@@ -119,8 +137,16 @@ const (
 // before "content" in each message (as every Claude client serializes);
 // otherwise the projection fails and summary generation fails open.
 //
+// Claude Code also sends role:"system" entries inside messages (2.1.318 puts
+// one after every user turn and one after the latest). They are projected as
+// user-role elements holding only their text, never with their own role: see
+// message for the live failures behind this. Image and document blocks, at
+// the top level of a message or inside a tool_result, become fixed
+// placeholders.
+//
 // An already-active prior bridge is appended as one final user element; a
-// not-yet-accepted candidate bridge is explicitly excluded. The projector
+// not-yet-accepted candidate bridge is explicitly excluded. A non-empty
+// RequestTurn follows as the very last user element. The projector
 // accepts no target credentials, clones no body, and on every path
 // (success, error, cancellation, panic) zeroes s; on failure it restores b to
 // its prior length and zeroes every byte it wrote.
@@ -161,6 +187,11 @@ func ProjectSourceSummary(ctx context.Context, in SourceSummaryInput, s *Scratch
 			return err
 		}
 	}
+	if in.RequestTurn != "" {
+		if err := w.writeUserText(in.RequestTurn); err != nil {
+			return err
+		}
+	}
 	if err := s.writeByte(']'); err != nil {
 		return err
 	}
@@ -179,6 +210,9 @@ func validSourceSummaryInput(in SourceSummaryInput) bool {
 	if in.Source == provider.KindAnthropic && in.Legacy != LegacyDecisionTreatAsProxy && in.Legacy != LegacyDecisionRejectAmbiguous {
 		return false
 	}
+	if !validRequestText(in.RequestTurn) {
+		return false
+	}
 	switch in.BridgeState {
 	case BridgeNone, BridgeCandidate:
 		return true
@@ -193,10 +227,7 @@ func validSourceSummaryInput(in SourceSummaryInput) bool {
 func validBridgeText(p []byte) bool {
 	for len(p) > 0 {
 		r, n := utf8.DecodeRune(p)
-		if r == utf8.RuneError && n <= 1 {
-			return false
-		}
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || (r >= 0x80 && r <= 0x9f) {
+		if !validTextRune(r, n) {
 			return false
 		}
 		p = p[n:]
@@ -204,18 +235,46 @@ func validBridgeText(p []byte) bool {
 	return true
 }
 
-func (w *requestWalk) writeBridge(bridge []byte) error {
+// validRequestText is validBridgeText for a string.
+func validRequestText(p string) bool {
+	for len(p) > 0 {
+		r, n := utf8.DecodeRuneInString(p)
+		if !validTextRune(r, n) {
+			return false
+		}
+		p = p[n:]
+	}
+	return true
+}
+
+func validTextRune(r rune, n int) bool {
+	if r == utf8.RuneError && n <= 1 {
+		return false
+	}
+	return (r >= 0x20 || r == '\t' || r == '\n' || r == '\r') && (r < 0x80 || r > 0x9f)
+}
+
+// userElement writes the separator and opening of one appended user text
+// element in the walk's format and returns its closing.
+func (w *requestWalk) userElement() (string, error) {
 	s := w.s
 	if w.emitted > 0 {
 		if err := s.writeByte(','); err != nil {
-			return err
+			return "", err
 		}
 	}
+	w.emitted++
 	open, close := `{"content":[{"type":"text","text":"`, `"}],"role":"user"}`
 	if w.format == SummaryFormatCodexResponses {
 		open, close = `{"type":"message","role":"user","content":[{"type":"input_text","text":"`, `"}]}`
 	}
-	if err := s.write(open); err != nil {
+	return close, s.write(open)
+}
+
+func (w *requestWalk) writeBridge(bridge []byte) error {
+	s := w.s
+	close, err := w.userElement()
+	if err != nil {
 		return err
 	}
 	if err := writeEscaped(s, priorBridgePrologue); err != nil {
@@ -228,6 +287,18 @@ func (w *requestWalk) writeBridge(bridge []byte) error {
 		return err
 	}
 	return s.write(close)
+}
+
+// writeUserText appends one user element holding text, escaped.
+func (w *requestWalk) writeUserText(text string) error {
+	close, err := w.userElement()
+	if err != nil {
+		return err
+	}
+	if err := writeEscaped(w.s, text); err != nil {
+		return err
+	}
+	return w.s.write(close)
 }
 
 func escapedLen(c byte) int {
@@ -426,8 +497,13 @@ type requestWalk struct {
 	injected        bool
 	removed         int
 	emitted         int
-	msgCount        int
-	lastIdx         int // index of the final message, -1 when unknown
+	// Summary mode: textOnly drops every non-text block of the content being
+	// walked (a system entry whose role came first); nonText records that a
+	// non-text block was kept, for a system role that arrives after content.
+	textOnly bool
+	nonText  bool
+	msgCount int
+	lastIdx  int // index of the final message, -1 when unknown
 }
 
 func isValueStart(t tokKind) bool {
@@ -617,7 +693,7 @@ func (w *requestWalk) message(idx int) (bool, error) {
 		}
 	}
 	role := ""
-	seenRole, seenContent := false, false
+	seenRole, seenContent, system := false, false, false
 	kept, removedHere := 1, 0
 	for {
 		more, err := w.nextKey()
@@ -642,6 +718,35 @@ func (w *requestWalk) message(idx int) (bool, error) {
 				role = "user"
 			case t == tokString && s.capIs("assistant"):
 				role = "assistant"
+			case summary && t == tokString && s.capIs("system"):
+				// Claude Code 2.1.318 interleaves role:"system" entries
+				// with the turns. Live (F-201/F-104), a Codex->Haiku
+				// switch carried 11 messages, 4 of them system (#1, #4,
+				// #7, #10); rejecting #1 here meant no summary was ever
+				// sent in either direction, reported as "provider".
+				// Keeping the role does not work for Anthropic: it
+				// accepts a system entry only directly before an
+				// assistant message or at the end of messages, and the
+				// summary appends its own user elements after #10, so
+				// Anthropic answered 400 "messages.23: role 'system' must
+				// precede an 'assistant' message or end the array". The
+				// entry is therefore summarized as user-role data in both
+				// formats; it never carries instructions into the summary
+				// request.
+				//
+				// Only its text survives (review R2-1). After a
+				// mid-conversation tool change the entry is
+				// [text, tool_addition(Artifact), tool_addition(
+				// AskUserQuestion)]; copied as user content that is a tool
+				// definition in a summary that must declare none, and a
+				// block Anthropic takes only inside a system entry. With
+				// role first, the content walk drops non-text blocks; with
+				// content first, a non-text block already copied fails the
+				// projection (invalid_request) instead of being sent.
+				role, system = "user", true
+				if seenContent && w.nonText {
+					return false, ErrSourceSummaryInput
+				}
 			case summary:
 				return false, ErrSourceSummaryInput
 			default:
@@ -654,6 +759,7 @@ func (w *requestWalk) message(idx int) (bool, error) {
 				return false, ErrScanDuplicateKey
 			}
 			seenContent = true
+			w.textOnly, w.nonText = system, false
 			switch {
 			case codex:
 				kept, err = w.codexContent(role)
@@ -662,6 +768,7 @@ func (w *requestWalk) message(idx int) (bool, error) {
 			default:
 				kept, removedHere, err = w.anyContent(summary)
 			}
+			w.textOnly = false
 			if err != nil {
 				return false, err
 			}
@@ -880,6 +987,8 @@ func (w *requestWalk) summaryContent() (int, int, error) {
 			s.truncate(mark)
 			w.removed++
 			removed++
+		case w.textOnly && info.kind != kindText:
+			s.truncate(mark) // a system entry keeps only its text
 		case info.kind == kindToolUse || info.kind == kindToolResult:
 			// The summary request declares no tools, and Anthropic rejects
 			// tool blocks without them, so a tool block travels as a text
@@ -887,8 +996,17 @@ func (w *requestWalk) summaryContent() (int, int, error) {
 			if err := s.textBlockInPlace(blockStart); err != nil {
 				return 0, 0, err
 			}
+			w.nonText = true
+			kept++
+		case info.kind == kindImage || info.kind == kindDocument:
+			s.truncate(blockStart)
+			if err := s.write(mediaPlaceholder(info.kind)); err != nil {
+				return 0, 0, err
+			}
+			w.nonText = true
 			kept++
 		default:
+			w.nonText = w.nonText || info.kind != kindText
 			kept++
 		}
 	}
@@ -967,6 +1085,9 @@ func (w *requestWalk) codexContent(role string) (int, error) {
 		case info.class != blockOther:
 			s.truncate(mark)
 			w.removed++
+			continue
+		case w.textOnly && (info.kind != kindText || !info.textOK):
+			s.truncate(mark) // a system entry keeps only its text
 			continue
 		case info.kind == kindText && info.textOK:
 			n := copy(st.out[blockStart:], st.out[info.textStart:info.textEnd])
@@ -1068,6 +1189,22 @@ func (w *requestWalk) block() (blockInfo, error) {
 			} else if err = s.skip(t); err != nil {
 				return info, err
 			}
+		case w.mode == walkSummary && st.recOn && s.capIs("content"):
+			// A tool_result's content is copied into the summary as text
+			// (escaped block JSON); its media elements are swapped for
+			// the fixed placeholders first (F-401).
+			t, err := w.nextValue()
+			if err != nil {
+				return info, err
+			}
+			if t == tokArrStart {
+				err = w.omitNestedMedia()
+			} else {
+				err = s.skip(t)
+			}
+			if err != nil {
+				return info, err
+			}
 		default:
 			if err := w.skipMember(); err != nil {
 				return info, err
@@ -1084,6 +1221,66 @@ func (w *requestWalk) block() (blockInfo, error) {
 		info.class = sig
 	}
 	return info, nil
+}
+
+// omitNestedMedia walks a recorded content array whose '[' was just
+// consumed and rewrites every image or document element, whatever its key
+// order, as the fixed placeholder text block; other elements stay as copied.
+func (w *requestWalk) omitNestedMedia() error {
+	s := w.s
+	st := &s.state
+	for {
+		t, err := w.nextElement()
+		if err != nil {
+			return err
+		}
+		if t == tokArrEnd {
+			return nil
+		}
+		if t != tokObjStart {
+			if err := s.skip(t); err != nil {
+				return err
+			}
+			continue
+		}
+		start := st.outN - int(st.pos-st.tokStart)
+		kind := kindOther
+		for {
+			more, err := w.nextKey()
+			if err != nil {
+				return err
+			}
+			if !more {
+				break
+			}
+			if !s.capIs("type") {
+				if err := w.skipMember(); err != nil {
+					return err
+				}
+				continue
+			}
+			t, err := w.nextValue()
+			if err != nil {
+				return err
+			}
+			switch {
+			case t == tokString && s.capIs("image"):
+				kind = kindImage
+			case t == tokString && s.capIs("document"):
+				kind = kindDocument
+			default:
+				if err := s.skip(t); err != nil {
+					return err
+				}
+			}
+		}
+		if kind == kindImage || kind == kindDocument {
+			s.truncate(start)
+			if err := s.write(mediaPlaceholder(kind)); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // classifySignature classifies the just-decoded signature string: empty or

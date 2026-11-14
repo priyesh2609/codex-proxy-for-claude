@@ -14,7 +14,7 @@ type resourceField struct {
 }
 
 var resourceFields = []resourceField{
-	{"settings", "max_request_body", 10485760, 64 << 20}, {"settings", "protected_request_slots", 12, 64}, {"settings", "max_inbound_connections", 128, 512},
+	{"settings", "max_request_body", 10485760, 64 << 20}, {"settings", "protected_request_slots", 12, 64}, {"settings", "count_request_slots", 8, 63}, {"settings", "max_inbound_connections", 128, 512},
 	{"anthropic", "max_concurrency", 8, 32}, {"anthropic", "discovery_max_concurrency", 2, 8}, {"anthropic", "discovery_max_body_bytes", 2097152, 64 << 20}, {"anthropic", "discovery_max_models", 2048, 8192}, {"anthropic", "discovery_max_response_bytes", 8388608, 64 << 20}, {"anthropic", "local_catalogue_max_aliases", 4096, 4096}, {"anthropic", "local_catalogue_max_bytes", 5242880, 64 << 20}, {"anthropic", "nonstream_observation_bytes", 4194304, 64 << 20}, {"anthropic", "sse_observer_line_bytes", 1048576, 8 << 20}, {"anthropic", "sse_observer_event_bytes", 2097152, 16 << 20}, {"anthropic", "sse_observer_total_bytes", 8388608, 64 << 20},
 	{"handoff", "max_output_tokens", 8192, 65536}, {"handoff", "max_concurrency", 2, 8}, {"handoff", "max_waiters_per_session", 4, 64}, {"handoff", "max_entries", 1024, 4096}, {"handoff", "max_total_bytes", 33554432, 128 << 20}, {"handoff", "max_summary_content_bytes", 65536, 64 << 10}, {"handoff", "max_summary_response_bytes", 262144, 1 << 20}, {"handoff", "max_mutation_overhead_bytes", 262144, 1 << 20},
 }
@@ -122,6 +122,8 @@ func TestMultiProviderFixedOriginAndUnknownKeys(t *testing.T) {
 func TestMultiProviderCrossFields(t *testing.T) {
 	for name, mutate := range map[string]func(*config.Config){
 		"content total": func(c *config.Config) { c.Handoff.MaxTotalBytes = 65535 }, "content response": func(c *config.Config) { c.Handoff.MaxSummaryResponseBytes = 65536 }, "handoff slots": func(c *config.Config) { c.Settings.ProtectedRequestSlots = 1 }, "waiter slots": func(c *config.Config) { c.Handoff.MaxWaitersPerSession = 13 }, "line event": func(c *config.Config) { c.Anthropic.SSEObserverLineBytes = 2097153 }, "event total": func(c *config.Config) { c.Anthropic.SSEObserverTotalBytes = 2097151 }, "discovery reserve": func(c *config.Config) { c.Anthropic.DiscoveryMaxResponseBytes = 7405567 }, "mutation escape": func(c *config.Config) { c.Handoff.MaxMutationOverheadBytes = 147455 }, "inbound reserve": func(c *config.Config) { c.Settings.MaxInboundConnections = 17 },
+		// F-203: counts may hold at most P-1 protected slots, so inference always keeps one.
+		"count slots": func(c *config.Config) { c.Settings.CountRequestSlots = c.Settings.ProtectedRequestSlots },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := defaultFixture(t)
@@ -137,6 +139,7 @@ func TestMultiProviderCrossFields(t *testing.T) {
 	c.Handoff.MaxConcurrency = 2
 	c.Handoff.MaxWaitersPerSession = 2
 	c.Settings.ProtectedRequestSlots = 2
+	c.Settings.CountRequestSlots = 1
 	c.Settings.MaxInboundConnections = 8
 	c.Handoff.MaxMutationOverheadBytes = 147456
 	c.Anthropic.DiscoveryMaxResponseBytes = 7405568
@@ -219,5 +222,26 @@ func TestMultiProviderProviderConcurrencyCannotBypassLocalBounds(t *testing.T) {
 	c.Anthropic.MaxConcurrency = 57
 	if c.Validate() == nil {
 		t.Fatal("accepted combined concurrency above 64")
+	}
+}
+
+// TestCountSlotsLeaveTheRetainedEnvelopeUnchanged pins the F-203 memory
+// argument: count slots are a subset of the protected slots and a waiting
+// count has read no body, so K adds no retained bytes. At defaults the
+// envelope stays 509.9765625 MiB for K = 1, 8, and 11.
+func TestCountSlotsLeaveTheRetainedEnvelopeUnchanged(t *testing.T) {
+	c := defaultFixture(t)
+	want, err := c.RetainedBufferBytes()
+	if err != nil || want != 534749184 {
+		t.Fatalf("default envelope = %d, %v (want 509.9765625 MiB = 534749184)", want, err)
+	}
+	for _, k := range []int{1, 8, 11} {
+		c.Settings.CountRequestSlots = k
+		if got, err := c.RetainedBufferBytes(); err != nil || got != want {
+			t.Fatalf("K=%d envelope %d, %v", k, got, err)
+		}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("K=%d: %v", k, err)
+		}
 	}
 }

@@ -25,6 +25,9 @@ const (
 	DiagnosticThinkingContinuityMiss  = "thinking_continuity_miss"
 	DiagnosticUnknownResponseEvent    = "unknown_response_event"
 	DiagnosticImageUnsupported        = "image_unsupported"
+	// DiagnosticDroppedSystemBlock: a system block of an unknown type, or a
+	// malformed tool_addition, was skipped (F-304). Content is never logged.
+	DiagnosticDroppedSystemBlock = "dropped_system_block"
 )
 
 var (
@@ -284,7 +287,8 @@ func validDiagnostics(values []string) bool {
 	for _, value := range values {
 		switch value {
 		case DiagnosticDroppedDocument, DiagnosticDroppedRedactedThinking, DiagnosticDroppedCacheControl,
-			DiagnosticThinkingContinuityMiss, DiagnosticUnknownResponseEvent, DiagnosticImageUnsupported:
+			DiagnosticThinkingContinuityMiss, DiagnosticUnknownResponseEvent, DiagnosticImageUnsupported,
+			DiagnosticDroppedSystemBlock:
 		default:
 			return false
 		}

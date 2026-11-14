@@ -218,3 +218,122 @@ func trailerNamesCost(t http.Header) int64 {
 	}
 	return n
 }
+
+// preferIdentityEncoding makes native inference observable (F-002). The
+// usage observer never decodes (no decoder window, no zip-bomb surface), so
+// it can only meter an unencoded reply, yet Claude Code 2.1.318 sends
+// "Accept-Encoding: gzip, deflate, br, zstd" on every turn. Forwarded
+// unchanged, Anthropic compressed the 200 claude-haiku-5-5 reply, relay set
+// the observer aside, and the turn logged observer_outcome=not_applicable
+// with no usage row (live request 01M7B3V1E0H2J1BHBNMHR5FTA8; zero native
+// rows, so `usage summary` had no Anthropic inference group at all). Asking
+// for identity, the same stream arrives as plain SSE: a message_start with
+// input 3,412, cache read 9,000 and cache write 640, then a final
+// message_delta with output 57, becomes one row with exactly those counters.
+//
+// The client loses nothing it can observe semantically: a reply without
+// Content-Encoding is acceptable to every Accept-Encoding that does not
+// exclude identity (RFC 9110 section 12.5.3), its entity bytes are the ones
+// Anthropic produced before compression, and the loopback hop to the client
+// gains nothing from compression. The cost is bandwidth on the Anthropic hop
+// only: a 500-token answer streamed as 125 text deltas is about 17 KB of SSE
+// instead of a few KB gzipped, while the same turn's request body is already
+// uploaded uncompressed and is usually several times larger. A client that
+// excludes identity ("identity;q=0", or "*;q=0" without a positive identity
+// entry), or whose field this parser rejects, keeps its own field: its encoded
+// reply is still relayed byte for byte and stays unmetered, as before. Count
+// and model detail never meter and keep the client's negotiation; only
+// Adapter.Serve calls this, on the header nativeRequestHeaders built.
+func preferIdentityEncoding(h http.Header) {
+	if !identityAcceptable(headerValues(h, "Accept-Encoding")) {
+		return
+	}
+	for k := range h {
+		if strings.EqualFold(k, "Accept-Encoding") {
+			delete(h, k)
+		}
+	}
+	h["Accept-Encoding"] = []string{"identity"}
+}
+
+// identityAcceptable applies RFC 9110 section 12.5.3 to every value of one
+// Accept-Encoding field: identity is acceptable unless the field says
+// identity;q=0, or *;q=0 without a more specific identity entry. An absent or
+// empty field admits it. A repeated identity or * entry counts as excluded if
+// any copy has q=0. Any element outside the coding[;q=qvalue] grammar makes
+// the answer false, so the caller keeps the client's field unchanged.
+func identityAcceptable(values []string) bool {
+	const unseen, excluded, admitted = 0, 1, 2
+	identity, star := unseen, unseen
+	for _, v := range values {
+		for _, elem := range strings.Split(v, ",") {
+			if elem = strings.TrimSpace(elem); elem == "" {
+				continue // empty list elements are permitted (RFC 9110 section 5.6.1)
+			}
+			coding, weight, weighted := strings.Cut(elem, ";")
+			coding = strings.ToLower(strings.TrimRight(coding, " \t"))
+			positive := true
+			if weighted {
+				w := strings.TrimLeft(weight, " \t")
+				if len(w) < 2 || (w[0] != 'q' && w[0] != 'Q') || w[1] != '=' {
+					return false
+				}
+				var ok bool
+				if positive, ok = qvaluePositive(w[2:]); !ok {
+					return false
+				}
+			}
+			if !validToken(coding) {
+				return false
+			}
+			state := admitted
+			if !positive {
+				state = excluded
+			}
+			switch {
+			case coding == "identity" && identity != excluded:
+				identity = state
+			case coding == "*" && star != excluded:
+				star = state
+			}
+		}
+	}
+	switch {
+	case identity != unseen:
+		return identity == admitted
+	case star != unseen:
+		return star == admitted
+	}
+	return true
+}
+
+// qvaluePositive parses qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+// and reports whether it is above zero.
+func qvaluePositive(s string) (positive, ok bool) {
+	whole, frac, _ := strings.Cut(s, ".")
+	if (whole != "0" && whole != "1") || len(frac) > 3 {
+		return false, false
+	}
+	for i := 0; i < len(frac); i++ {
+		c := frac[i]
+		if c < '0' || c > '9' || (whole == "1" && c != '0') {
+			return false, false
+		}
+		positive = positive || c != '0'
+	}
+	return whole == "1" || positive, true
+}
+
+// validToken reports an RFC 9110 token (section 5.6.2).
+func validToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return false
+		}
+	}
+	return true
+}

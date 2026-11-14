@@ -53,6 +53,7 @@ settings:
   debug_body_max_bytes: 4096     # should-have
   max_request_body: 10485760
   protected_request_slots: 12
+  count_request_slots: 8         # of the protected slots, the most count_tokens may hold; counts wait (bounded) when busy
   max_inbound_connections: 128
   breaker_strike_threshold: 5
   circuit_open_ms: 5000

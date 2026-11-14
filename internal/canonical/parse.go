@@ -56,15 +56,17 @@ func ParseAnthropic(data []byte, sessionID string) (Request, Diagnostics, error)
 			return Request{}, diagnostics, invalidRequest()
 		}
 	}
-	if err := parseSystem(wire.System, &request, &diagnostics); err != nil {
+	var added addedTools
+	if err := parseSystem(wire.System, &request, &diagnostics, &added); err != nil {
 		return Request{}, diagnostics, invalidRequest()
 	}
-	if err := parseMessages(wire.Messages, &request, &diagnostics); err != nil {
+	if err := parseMessages(wire.Messages, &request, &diagnostics, &added); err != nil {
 		return Request{}, diagnostics, invalidRequest()
 	}
 	if err := parseTools(wire.Tools, &request, &diagnostics); err != nil {
 		return Request{}, diagnostics, invalidRequest()
 	}
+	added.mergeInto(&request)
 	if err := parseToolChoice(wire.ToolChoice, &request); err != nil {
 		return Request{}, diagnostics, invalidRequest()
 	}
@@ -151,7 +153,20 @@ func requiredString(raw json.RawMessage, target *string) error {
 	return nil
 }
 
-func parseSystem(raw json.RawMessage, request *Request, diagnostics *Diagnostics) error {
+// parseSystem folds system text into instructions, both for the top-level
+// system field and for role:"system" messages (F-304). Interactive Claude
+// Code 2.1.318 (beta mid-conversation-tool-changes-2026-07-01) adds a tool
+// mid-conversation as a system message
+// [{"type":"text",...},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{name,description,input_schema}}}]
+// and does not repeat the tool in tools[]. Before, any non-text block was a
+// local 400, and because that message is resent with the history, every later
+// turn and /compact of the conversation failed (live: 6 x 400 per prompt). A
+// tool_addition now adds its definition to the request's tools; a block of
+// any type this parser does not know, or a malformed tool_addition, is skipped
+// and reported only as DroppedSystemBlock, never with its content. A malformed
+// text block, or a known message block such as tool_use, is still invalid, as
+// before.
+func parseSystem(raw json.RawMessage, request *Request, diagnostics *Diagnostics, added *addedTools) error {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -163,23 +178,41 @@ func parseSystem(raw json.RawMessage, request *Request, diagnostics *Diagnostics
 		request.System = append(request.System, text)
 		return nil
 	}
-	var blocks []struct {
-		Type         string          `json:"type"`
-		Text         json.RawMessage `json:"text"`
-		CacheControl json.RawMessage `json:"cache_control"`
-	}
+	var blocks []json.RawMessage
 	if json.Unmarshal(raw, &blocks) != nil || blocks == nil {
 		return errors.New("invalid system")
 	}
-	for _, block := range blocks {
-		if block.Type != "text" {
+	for _, rawBlock := range blocks {
+		var block struct {
+			Type         json.RawMessage `json:"type"`
+			Text         json.RawMessage `json:"text"`
+			CacheControl json.RawMessage `json:"cache_control"`
+		}
+		var kind string
+		if json.Unmarshal(rawBlock, &block) != nil || json.Unmarshal(block.Type, &kind) != nil {
+			diagnostics.DroppedSystemBlock = true
+			continue
+		}
+		switch kind {
+		case "text":
+			var value string
+			if strictString(block.Text, &value) != nil {
+				return errors.New("invalid system text")
+			}
+			request.System = append(request.System, value)
+		case "tool_addition":
+			if !added.add(rawBlock) {
+				diagnostics.DroppedSystemBlock = true
+				continue
+			}
+		case "image", "document", "tool_use", "tool_result", "thinking", "redacted_thinking":
+			// A known message block in a system message stays a role
+			// violation, exactly as before.
 			return errors.New("invalid system block")
+		default:
+			diagnostics.DroppedSystemBlock = true
+			continue
 		}
-		var value string
-		if strictString(block.Text, &value) != nil {
-			return errors.New("invalid system text")
-		}
-		request.System = append(request.System, value)
 		if len(block.CacheControl) != 0 {
 			diagnostics.DroppedCacheControl = true
 		}
@@ -187,7 +220,71 @@ func parseSystem(raw json.RawMessage, request *Request, diagnostics *Diagnostics
 	return nil
 }
 
-func parseMessages(raw json.RawMessage, request *Request, diagnostics *Diagnostics) error {
+// addedTools collects tool_addition definitions in order of first appearance;
+// a later addition of the same name replaces the earlier definition in place
+// (the conversation's most recent definition wins).
+type addedTools struct {
+	tools []Tool
+	index map[string]int
+}
+
+// add accepts exactly {"tool":{"type":"tool_definition","definition":{"name":
+// non-blank string,"input_schema":JSON object,"description":string or absent
+// or null}}}, the shape Claude Code sends; anything else reports false.
+func (added *addedTools) add(raw json.RawMessage) bool {
+	var block struct {
+		Tool struct {
+			Type       string `json:"type"`
+			Definition struct {
+				Name        json.RawMessage `json:"name"`
+				Description json.RawMessage `json:"description"`
+				InputSchema json.RawMessage `json:"input_schema"`
+			} `json:"definition"`
+		} `json:"tool"`
+	}
+	if json.Unmarshal(raw, &block) != nil || block.Tool.Type != "tool_definition" {
+		return false
+	}
+	definition := block.Tool.Definition
+	var name, description string
+	if strictString(definition.Name, &name) != nil || strings.TrimSpace(name) == "" || !validJSONObject(definition.InputSchema) {
+		return false
+	}
+	if len(definition.Description) != 0 && !isJSONNull(definition.Description) && strictString(definition.Description, &description) != nil {
+		return false
+	}
+	tool := Tool{Name: name, Description: description, InputSchema: compactJSON(definition.InputSchema)}
+	if position, exists := added.index[name]; exists {
+		added.tools[position] = tool
+		return true
+	}
+	if added.index == nil {
+		added.index = make(map[string]int)
+	}
+	added.index[name] = len(added.tools)
+	added.tools = append(added.tools, tool)
+	return true
+}
+
+// mergeInto appends the added tools after tools[], skipping any name tools[]
+// already defines: with tools [Read] and additions [Read, Artifact], Codex
+// receives [Read (the tools[] definition), Artifact].
+func (added *addedTools) mergeInto(request *Request) {
+	if len(added.tools) == 0 {
+		return
+	}
+	defined := make(map[string]struct{}, len(request.Tools))
+	for _, tool := range request.Tools {
+		defined[tool.Name] = struct{}{}
+	}
+	for _, tool := range added.tools {
+		if _, exists := defined[tool.Name]; !exists {
+			request.Tools = append(request.Tools, tool)
+		}
+	}
+}
+
+func parseMessages(raw json.RawMessage, request *Request, diagnostics *Diagnostics, added *addedTools) error {
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return errors.New("messages required")
 	}
@@ -203,7 +300,7 @@ func parseMessages(raw json.RawMessage, request *Request, diagnostics *Diagnosti
 			if len(message.Content) == 0 {
 				return errors.New("system message content required")
 			}
-			if err := parseSystem(message.Content, request, diagnostics); err != nil {
+			if err := parseSystem(message.Content, request, diagnostics, added); err != nil {
 				return errors.New("invalid system message")
 			}
 			continue
@@ -260,29 +357,9 @@ func parsePart(raw json.RawMessage, diagnostics *Diagnostics) (Part, bool, error
 		}
 		return Part{Kind: PartText, Text: text}, true, nil
 	case "image":
-		var block struct {
-			Source struct {
-				Type      string          `json:"type"`
-				URL       json.RawMessage `json:"url"`
-				MediaType json.RawMessage `json:"media_type"`
-				Data      json.RawMessage `json:"data"`
-			} `json:"source"`
-		}
-		if json.Unmarshal(raw, &block) != nil {
-			return Part{}, false, errors.New("invalid image block")
-		}
-		image := Image{}
-		switch block.Source.Type {
-		case "url":
-			if requiredString(block.Source.URL, &image.URL) != nil {
-				return Part{}, false, errors.New("invalid image URL")
-			}
-		case "base64":
-			if requiredString(block.Source.MediaType, &image.MediaType) != nil || requiredString(block.Source.Data, &image.Data) != nil {
-				return Part{}, false, errors.New("invalid image data")
-			}
-		default:
-			return Part{}, false, errors.New("unsupported image source")
+		image, err := parseImage(raw)
+		if err != nil {
+			return Part{}, false, err
 		}
 		return Part{Kind: PartImage, Image: image}, true, nil
 	case "tool_use":
@@ -299,15 +376,16 @@ func parsePart(raw json.RawMessage, diagnostics *Diagnostics) (Part, bool, error
 		var block struct {
 			ToolUseID string          `json:"tool_use_id"`
 			Content   json.RawMessage `json:"content"`
+			IsError   json.RawMessage `json:"is_error"`
 		}
 		if json.Unmarshal(raw, &block) != nil || strings.TrimSpace(block.ToolUseID) == "" || len(block.Content) == 0 || !validJSONValue(block.Content) {
 			return Part{}, false, errors.New("invalid tool result")
 		}
-		var text string
-		if json.Unmarshal(block.Content, &text) == nil {
-			return Part{Kind: PartToolResult, ToolUseID: block.ToolUseID, ToolResult: json.RawMessage(strconvQuote(text))}, true, nil
-		}
-		return Part{Kind: PartToolResult, ToolUseID: block.ToolUseID, ToolResult: compactJSON(block.Content)}, true, nil
+		return Part{
+			Kind: PartToolResult, ToolUseID: block.ToolUseID,
+			ToolResultContent: parseToolResultContent(block.Content, diagnostics),
+			ToolResultIsError: bytes.Equal(bytes.TrimSpace(block.IsError), []byte("true")),
+		}, true, nil
 	case "thinking":
 		var block struct {
 			Thinking  json.RawMessage `json:"thinking"`
@@ -330,6 +408,100 @@ func parsePart(raw json.RawMessage, diagnostics *Diagnostics) (Part, bool, error
 	default:
 		return Part{}, false, errors.New("unsupported content block")
 	}
+}
+
+func parseImage(raw json.RawMessage) (Image, error) {
+	var block struct {
+		Source struct {
+			Type      string          `json:"type"`
+			URL       json.RawMessage `json:"url"`
+			MediaType json.RawMessage `json:"media_type"`
+			Data      json.RawMessage `json:"data"`
+		} `json:"source"`
+	}
+	if json.Unmarshal(raw, &block) != nil {
+		return Image{}, errors.New("invalid image block")
+	}
+	image := Image{}
+	switch block.Source.Type {
+	case "url":
+		if requiredString(block.Source.URL, &image.URL) != nil {
+			return Image{}, errors.New("invalid image URL")
+		}
+	case "base64":
+		if requiredString(block.Source.MediaType, &image.MediaType) != nil || requiredString(block.Source.Data, &image.Data) != nil {
+			return Image{}, errors.New("invalid image data")
+		}
+	default:
+		return Image{}, errors.New("unsupported image source")
+	}
+	return image, nil
+}
+
+// OmittedToolResultDocument replaces a document block inside a tool_result.
+const OmittedToolResultDocument = "[document omitted: documents in tool results cannot be forwarded to this model]"
+
+// parseToolResultContent keeps a tool_result's content as ordered items so an
+// adapter can deliver text as text and images as images (F-105). Before, any
+// non-string content became one compact JSON string: Claude Code's Read of a
+// 52,548-byte PNG reached Codex as the text
+// `[{"source":{"data":"iVBOR...` (70,064 base64 characters, about 47,400
+// extra input tokens on every later turn), and the MCP text `<div>` as
+// `[{"text":"\u003cdiv\u003e","type":"text"}]`.
+//
+// It never fails, so every body the parser accepted before still parses: a
+// string is one text item; in an array, a well-formed text block keeps its
+// exact text, a well-formed image block becomes an image, a document is
+// dropped like a top-level document (DroppedDocument) but leaves
+// OmittedToolResultDocument in its place, so a Read of a PDF does not look
+// like a tool that returned nothing (before, its base64 was sent as text),
+// and any other block (a
+// search_result, a malformed image, `{"type":"text","text":7}`) keeps its
+// information as its own compact JSON text; any other JSON value (an object)
+// is one compact JSON text item. JSON text here is never HTML-escaped.
+// Memory stays within the request body: each item holds at most the decoded
+// bytes of its own block.
+func parseToolResultContent(content json.RawMessage, diagnostics *Diagnostics) []Part {
+	var whole string
+	if json.Unmarshal(content, &whole) == nil {
+		return []Part{{Kind: PartText, Text: whole}}
+	}
+	var blocks []json.RawMessage
+	if json.Unmarshal(content, &blocks) != nil {
+		return []Part{{Kind: PartText, Text: compactJSONText(content)}}
+	}
+	items := make([]Part, 0, len(blocks))
+	for _, block := range blocks {
+		var header struct {
+			Type         string          `json:"type"`
+			CacheControl json.RawMessage `json:"cache_control"`
+		}
+		if json.Unmarshal(block, &header) == nil && len(header.CacheControl) != 0 {
+			diagnostics.DroppedCacheControl = true
+		}
+		switch header.Type {
+		case "text":
+			var value struct {
+				Text json.RawMessage `json:"text"`
+			}
+			var text string
+			if json.Unmarshal(block, &value) == nil && strictString(value.Text, &text) == nil {
+				items = append(items, Part{Kind: PartText, Text: text})
+				continue
+			}
+		case "image":
+			if image, err := parseImage(block); err == nil {
+				items = append(items, Part{Kind: PartImage, Image: image})
+				continue
+			}
+		case "document":
+			diagnostics.DroppedDocument = true
+			items = append(items, Part{Kind: PartText, Text: OmittedToolResultDocument})
+			continue
+		}
+		items = append(items, Part{Kind: PartText, Text: compactJSONText(block)})
+	}
+	return items
 }
 
 func parseTools(raw json.RawMessage, request *Request, diagnostics *Diagnostics) error {
@@ -425,6 +597,13 @@ func parseEffort(outputConfig, thinking json.RawMessage, request *Request) error
 				return errors.New("unknown effort")
 			}
 			request.Effort = normalized
+			// The explicit effort sets the level; thinking is still not
+			// validated here (a malformed value is ignored, as before), but a
+			// well-formed disabled value still disables the thinking block.
+			var value struct {
+				Type string `json:"type"`
+			}
+			request.ThinkingDisabled = json.Unmarshal(thinking, &value) == nil && value.Type == "disabled"
 			return nil
 		}
 	}
@@ -444,7 +623,10 @@ func parseEffort(outputConfig, thinking json.RawMessage, request *Request) error
 	case "adaptive", "enabled":
 		request.Effort = EffortMedium
 	case "disabled":
+		// EffortNone leaves the level to the adapter: the Codex adapter sends
+		// the target's lowest published effort and no thinking block (F-102).
 		request.Effort = EffortNone
+		request.ThinkingDisabled = true
 	default:
 		return errors.New("invalid thinking type")
 	}
@@ -606,7 +788,22 @@ func compactJSON(raw json.RawMessage) json.RawMessage {
 	return encoded
 }
 
-func strconvQuote(value string) string {
-	encoded, _ := json.Marshal(value)
-	return string(encoded)
+// compactJSONText is compactJSON (keys sorted, numbers kept) as text a model
+// reads, so `<`, `>` and `&` stay literal instead of becoming `\u003c`,
+// `\u003e` and `\u0026`. The input is already validated JSON; should decoding
+// fail anyway, the trimmed input is returned unchanged.
+func compactJSONText(raw json.RawMessage) string {
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
+		return string(bytes.TrimSpace(raw))
+	}
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(value) != nil {
+		return string(bytes.TrimSpace(raw))
+	}
+	return strings.TrimSuffix(buffer.String(), "\n")
 }

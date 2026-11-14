@@ -276,6 +276,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) (err error) {
 	if err != nil {
 		return errors.New("anthropic transport configuration invalid")
 	}
+	anthropicOptions.CountMaxConcurrency = cfg.Settings.CountRequestSlots
 	trace("config")
 
 	var cleanup cleanupStack
@@ -479,6 +480,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) (err error) {
 	trace("registry")
 
 	native, err := anthropictransport.NewNativeWithOptions(anthropicClient, pools.discovery, pools.native, anthropictransport.NativeOptions{
+		Count:                  pools.count,
 		Usage:                  nativeUsageReporter(recorder),
 		Dispatch:               nativeDispatchReporter,
 		SummaryMaxOutputTokens: cfg.Handoff.MaxOutputTokens,
@@ -580,7 +582,13 @@ func serve(ctx context.Context, options Options, stderr io.Writer) (err error) {
 		RuntimeEvidence: runtimeEvidence, BreakerSnapshot: routes.BreakerSnapshot, BreakerTargets: configuredTargets(cfg),
 		RequestComplete: runtimeLog.request,
 		ProtectedSlots:  cfg.Settings.ProtectedRequestSlots,
-		Readiness:       readiness,
+		// F-203: counts hold at most count_request_slots protected slots and
+		// may queue; the waiter cap keeps the inbound reserve that validation
+		// guarantees: 128 - 12 - 2 - 4 = 110 waiters at the defaults, enough
+		// for the 86-count /context burst seen live (86 - 8 = 78 waiters).
+		CountSlots:   cfg.Settings.CountRequestSlots,
+		CountWaiters: cfg.Settings.MaxInboundConnections - cfg.Settings.ProtectedRequestSlots - cfg.Anthropic.DiscoveryMaxConcurrency - 4,
+		Readiness:    readiness,
 	})
 	inflight := &inflightRequests{}
 	trace("serve")
@@ -771,17 +779,19 @@ func (t *capacityToken) Release() {
 }
 
 // providerPools are the shared capacity pools: exactly one normal native
-// pool (native inference, native count, native model detail, and the
-// Anthropic-source summary), a dedicated discovery pool, and the global
-// handoff-generation semaphore. The one normal pool per Codex subscription
-// is the shared meter limiter.
+// pool (native inference, native model detail, and the Anthropic-source
+// summary), native count's own pool (settings.count_request_slots, F-203: a
+// /context burst never takes native inference capacity), a dedicated
+// discovery pool, and the global handoff-generation semaphore. The one normal
+// pool per Codex subscription is the shared meter limiter.
 type providerPools struct {
-	native, discovery, handoff *capacityPool
+	native, count, discovery, handoff *capacityPool
 }
 
 func newProviderPools(cfg config.Config) providerPools {
 	return providerPools{
 		native:    newCapacityPool(cfg.Anthropic.MaxConcurrency),
+		count:     newCapacityPool(cfg.Settings.CountRequestSlots),
 		discovery: newCapacityPool(cfg.Anthropic.DiscoveryMaxConcurrency),
 		handoff:   newCapacityPool(cfg.Handoff.MaxConcurrency),
 	}

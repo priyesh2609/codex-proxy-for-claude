@@ -24,6 +24,8 @@ func (cfg Config) RetainedBufferBytes() (int64, error) {
 	}
 	j := c.add(4096, c.mul(32, int64(a.DiscoveryMaxModels)))
 	n := c.add(
+		// Count slots (settings.count_request_slots) are a subset of p and a
+		// waiting count has read no body, so they add no term (F-203).
 		c.mul(r, p),               // original request bodies
 		c.mul(c.add(m, 16384), p), // dispatch clone plus request scanner
 		c.mul(m, hc),              // summary-generation clones

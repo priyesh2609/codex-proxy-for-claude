@@ -46,6 +46,14 @@ type HandlerOptions struct {
 	// ProtectedSlots bounds concurrently admitted protected POST requests;
 	// zero selects the configuration default.
 	ProtectedSlots int
+	// CountSlots (settings.count_request_slots, K < ProtectedSlots) is how
+	// many protected slots count_tokens requests may hold at once;
+	// CountWaiters bounds the count requests waiting for one, each for at most
+	// CountWait (zero: DefaultCountWait). Zero CountSlots keeps the old
+	// immediate 429 for counts. See admission.
+	CountSlots   int
+	CountWaiters int
+	CountWait    time.Duration
 	// Readiness, when set, selects the provider-independent local readiness
 	// contract of spec section 11.2 for GET /ready. A handler built without
 	// it keeps the legacy Codex-account readiness answer; the composed
@@ -339,7 +347,8 @@ func allowedDiagnostic(value string) bool {
 	switch value {
 	case meter.DiagnosticDroppedDocument, meter.DiagnosticDroppedRedactedThinking,
 		meter.DiagnosticDroppedCacheControl, meter.DiagnosticThinkingContinuityMiss,
-		meter.DiagnosticUnknownResponseEvent, meter.DiagnosticImageUnsupported:
+		meter.DiagnosticUnknownResponseEvent, meter.DiagnosticImageUnsupported,
+		meter.DiagnosticDroppedSystemBlock:
 		return true
 	default:
 		return false
@@ -495,7 +504,16 @@ func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, opti
 	// the Anthropic handler sees. Recovery sits inside the audit
 	// fallback so a precommit panic is audited as its fixed 500.
 	chain := withProtectedBody(maxRequestBody, options.Recorder, mux)
-	chain = withProtectedSlots(make(chan struct{}, slots), options.Recorder, chain)
+	gate := &admission{slots: make(chan struct{}, slots)}
+	if options.CountSlots > 0 && options.CountSlots < slots {
+		gate.countSlots = make(chan struct{}, options.CountSlots)
+		gate.countWaiters = make(chan struct{}, max(options.CountWaiters, 0))
+		gate.countWait = options.CountWait
+		if gate.countWait <= 0 {
+			gate.countWait = DefaultCountWait
+		}
+	}
+	chain = withProtectedSlots(gate, options.Recorder, chain)
 	chain = withClientKey(options.Keys, options.Recorder, chain)
 	chain = withRecovery(chain)
 	chain = withAuditFallback(options.Recorder, options.RequestComplete, chain)

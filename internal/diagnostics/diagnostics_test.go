@@ -61,6 +61,39 @@ func TestSummarizeResponsesCapturesShapeWithoutContent(t *testing.T) {
 	}
 }
 
+// TestSummarizeResponsesCountsContentArrayToolOutput covers the F-105 wire
+// form: a tool result carrying an image is a function_call_output whose output
+// is an input_text/input_image array. Its text bytes count as tool output
+// (6 + 12 = 18 here), each input_image counts as an image part, and nothing is
+// reported missing; before, an array output was reported as a missing
+// `input[0].output` and counted 0 bytes.
+func TestSummarizeResponsesCountsContentArrayToolOutput(t *testing.T) {
+	shape, err := diagnostics.SummarizeResponses([]byte(`{
+  "model":"gpt-5.6-sol","stream":true,"tool_choice":"auto","prompt_cache_key":"k","parallel_tool_calls":true,"store":false,"include":[],
+  "input":[
+    {"type":"function_call_output","call_id":"call-1","output":[{"type":"input_text","text":"SECRET"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"},{"type":"input_text","text":"OTHER_SECRET"}]},
+    {"type":"function_call_output","call_id":"call-2","output":[{"type":"input_image"},{"type":"input_file","file_data":"x"}]}
+  ]
+}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shape.FunctionOutputs != 2 || shape.ToolOutputBytes != len("SECRET")+len("OTHER_SECRET") || shape.ImageParts != 2 || shape.TextParts != 0 {
+		t.Fatalf("counts=%#v", shape)
+	}
+	want := []string{"input[1].output[0].image_url", "input[1].output[1].type"}
+	if strings.Join(shape.MissingRequired, ",") != strings.Join(want, ",") {
+		t.Fatalf("missing=%q want=%q", shape.MissingRequired, want)
+	}
+	encoded, err := json.Marshal(shape)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "SECRET") || strings.Contains(string(encoded), "AAAA") {
+		t.Fatalf("shape leaked tool output: %s", encoded)
+	}
+}
+
 func TestSummarizeResponsesNamesMissingRequiredFields(t *testing.T) {
 	shape, err := diagnostics.SummarizeResponses([]byte(`{
   "model":"gpt-5.6-sol","input":[
@@ -408,7 +441,7 @@ func TestDiagnosticClosedEnumsSurviveAndUnknownValuesDrop(t *testing.T) {
 		"account_route":        {"pro", "enterprise", "active-oauth"},
 		"transition_direction": {"none", "anthropic_to_openai", "openai_to_anthropic"},
 		"handoff_outcome":      {"not_needed", "generated", "reused", "disabled", "failed_open"},
-		"handoff_failure": {"none", "timeout", "capacity", "invalid_output", "credential_missing", "provider",
+		"handoff_failure": {"none", "timeout", "capacity", "invalid_output", "invalid_request", "credential_missing", "provider",
 			"anchor_missing", "anchor_mismatch", "evicted", "canceled"},
 		"commit_state": {"precommit", "committed"},
 		"transport_outcome": {"not_dispatched", "complete", "upstream_error", "connect_error", "tls_error", "header_timeout",

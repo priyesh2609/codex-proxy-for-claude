@@ -165,10 +165,13 @@ func parseAuth(raw []byte) (*Credential, error) {
 			ID      string `json:"id_token"`
 			Account string `json:"account_id"`
 		} `json:"tokens"`
-		LastRefresh string `json:"last_refresh"`
 	}
+	// Codex adds auth.json members over time (0.165 added tokens.login_owner_id
+	// and tokens.oauth_provenance), so members other than the ones above are
+	// skipped, never decoded or persisted. Duplicates anywhere are still
+	// rejected by rejectDuplicateKeys above, including case-variant duplicates
+	// of the members this struct decodes.
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&wire); err != nil {
 		return nil, ErrInvalidCredential
 	}
@@ -192,12 +195,29 @@ func parseAuth(raw []byte) (*Credential, error) {
 	}, nil
 }
 
+// keyScope says how strictly visitJSONValue compares an object's member names.
+type keyScope int
+
+const (
+	// exactKeys rejects only identical duplicate names (after JSON
+	// unescaping). It applies to every object parseAuth skips, so a future
+	// Codex member holding {"version": 1, "Version": 2} still imports.
+	exactKeys keyScope = iota
+	// rootKeys and tokensKeys are the two objects parseAuth decodes into
+	// struct fields. encoding/json matches names to fields case-insensitively,
+	// so a later "openai_api_key": null would silently overwrite an earlier
+	// "OPENAI_API_KEY": "sk-..." and pass the API-key guard. These scopes
+	// therefore compare names folded the way encoding/json folds them.
+	rootKeys
+	tokensKeys
+)
+
 func rejectDuplicateKeys(raw []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	return visitJSONValue(decoder)
+	return visitJSONValue(decoder, rootKeys)
 }
 
-func visitJSONValue(decoder *json.Decoder) error {
+func visitJSONValue(decoder *json.Decoder, scope keyScope) error {
 	token, err := decoder.Token()
 	if err != nil {
 		return err
@@ -218,17 +238,24 @@ func visitJSONValue(decoder *json.Decoder) error {
 			if !ok {
 				return errors.New("invalid object key")
 			}
+			if scope != exactKeys {
+				key = foldJSONKey(key)
+			}
 			if _, exists := seen[key]; exists {
 				return errors.New("duplicate object key")
 			}
 			seen[key] = struct{}{}
-			if err := visitJSONValue(decoder); err != nil {
+			child := exactKeys
+			if scope == rootKeys && key == foldedTokensKey {
+				child = tokensKeys
+			}
+			if err := visitJSONValue(decoder, child); err != nil {
 				return err
 			}
 		}
 	case '[':
 		for decoder.More() {
-			if err := visitJSONValue(decoder); err != nil {
+			if err := visitJSONValue(decoder, exactKeys); err != nil {
 				return err
 			}
 		}
@@ -237,6 +264,26 @@ func visitJSONValue(decoder *json.Decoder) error {
 	}
 	_, err = decoder.Token()
 	return err
+}
+
+var foldedTokensKey = foldJSONKey("tokens")
+
+// foldJSONKey returns the name encoding/json uses to match an object member to
+// a struct field when no field matches exactly: every rune becomes the
+// smallest rune in its Unicode simple case-folding orbit. Two names fold
+// equal exactly when strings.EqualFold reports them equal, so "KEY", "key"
+// and "\u212aEY" (Kelvin sign) all reach the same field.
+func foldJSONKey(key string) string {
+	var folded strings.Builder
+	folded.Grow(len(key))
+	for _, r := range key {
+		smallest := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			smallest = min(smallest, next)
+		}
+		folded.WriteRune(smallest)
+	}
+	return folded.String()
 }
 
 func planFromJWT(token string) string {

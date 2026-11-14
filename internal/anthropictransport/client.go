@@ -49,8 +49,11 @@ type Report struct {
 // Options are the validated transport limits, normally from
 // config.Anthropic via OptionsFromConfig.
 type Options struct {
-	MaxConcurrency            int
-	DiscoveryMaxConcurrency   int
+	MaxConcurrency          int
+	DiscoveryMaxConcurrency int
+	// CountMaxConcurrency is the separate native count pool size
+	// (settings.count_request_slots); zero when count shares MaxConcurrency.
+	CountMaxConcurrency       int
 	DiscoveryTimeout          time.Duration
 	DiscoveryMaxBodyBytes     int64
 	DiscoveryMaxModels        int
@@ -193,7 +196,7 @@ func newTransport(opts Options) *http.Transport {
 		ForceAttemptHTTP2:      true,
 		MaxIdleConns:           maxIdleConns,
 		MaxIdleConnsPerHost:    maxIdleConns,
-		MaxConnsPerHost:        opts.MaxConcurrency + opts.DiscoveryMaxConcurrency,
+		MaxConnsPerHost:        opts.MaxConcurrency + opts.DiscoveryMaxConcurrency + max(opts.CountMaxConcurrency, 0),
 		IdleConnTimeout:        idleConnTimeout,
 		MaxResponseHeaderBytes: MaxResponseMetadataBytes,
 	}

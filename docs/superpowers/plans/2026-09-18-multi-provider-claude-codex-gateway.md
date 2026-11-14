@@ -31,7 +31,7 @@ fixtures.
 **Binding design:**
 `docs/superpowers/specs/2026-09-18-multi-provider-claude-codex-gateway-design.md`
 at SHA-256
-`369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7`.
+`15baad81ec7e2d4b646797dea81316449072e5da1a90e6ac128de2a5263a8e1e`.
 
 **Review record:**
 `docs/superpowers/reviews/2026-09-18-multi-provider-gateway-review.md`.
@@ -180,7 +180,7 @@ branches are retained until final completion for recovery.
 Run:
 
 ```sh
-test "$(shasum -a 256 docs/superpowers/specs/2026-09-18-multi-provider-claude-codex-gateway-design.md | awk '{print $1}')" = "369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7"
+test "$(shasum -a 256 docs/superpowers/specs/2026-09-18-multi-provider-claude-codex-gateway-design.md | awk '{print $1}')" = "15baad81ec7e2d4b646797dea81316449072e5da1a90e6ac128de2a5263a8e1e"
 git diff --check
 mise exec -- go test ./...
 ```

@@ -71,9 +71,30 @@ type responseRequest struct {
 	Include           []string              `json:"include"`
 }
 
+// responseReasoning.Summary is omitted only for disabled thinking (F-102);
+// every other request sends "auto" exactly as before.
 type responseReasoning struct {
 	Effort  canonical.Effort `json:"effort"`
-	Summary string           `json:"summary"`
+	Summary string           `json:"summary,omitempty"`
+}
+
+// reasoningEffortOrder ranks every effort a Codex catalogue may publish
+// (codex.knownReasoningEffort), lowest first.
+var reasoningEffortOrder = []canonical.Effort{"none", "minimal", canonical.EffortLow, canonical.EffortMedium, canonical.EffortHigh, canonical.EffortXHigh, canonical.EffortMax, "ultra"}
+
+// lowestReasoningEffort returns the lowest effort in a target's published
+// list whatever its order: ["high","minimal","low"] gives "minimal", Sol's
+// ["low",...,"ultra"] gives "low". An empty or unrecognized list gives
+// EffortNone, which omits the reasoning field (the model default applies).
+func lowestReasoningEffort(published []string) canonical.Effort {
+	for _, effort := range reasoningEffortOrder {
+		for _, candidate := range published {
+			if candidate == string(effort) {
+				return effort
+			}
+		}
+	}
+	return canonical.EffortNone
 }
 
 type responseTool struct {
@@ -104,10 +125,12 @@ type responseFunctionCall struct {
 	Status    string `json:"status"`
 }
 
+// responseFunctionOutput.Output is a string, or a []responseContent of
+// input_text/input_image items when the tool result carries an image.
 type responseFunctionOutput struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
-	Output string `json:"output"`
+	Output any    `json:"output"`
 }
 
 type responseSummary struct {
@@ -144,8 +167,22 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 		instructions = &joined
 	}
 	var reasoning *responseReasoning
-	if request.Effort != canonical.EffortNone {
-		reasoning = &responseReasoning{Effort: request.Effort, Summary: "auto"}
+	include := []string{"reasoning.encrypted_content"}
+	effort := request.Effort
+	if request.ThinkingDisabled {
+		// F-102: no summary and no encrypted reasoning leaves the response
+		// nothing to emit as a thinking block, and an implicit effort becomes
+		// the target's lowest published one (Sol: "low") instead of the model
+		// default. Encrypted continuity is not needed: no block carries it.
+		include = []string{}
+		if effort == canonical.EffortNone {
+			effort = lowestReasoningEffort(context.Model.ReasoningEfforts)
+		}
+		if effort != canonical.EffortNone {
+			reasoning = &responseReasoning{Effort: effort}
+		}
+	} else if effort != canonical.EffortNone {
+		reasoning = &responseReasoning{Effort: effort, Summary: "auto"}
 	}
 	cacheKey := context.PromptCacheKey
 	if cacheKey == "" {
@@ -168,13 +205,13 @@ func ToResponses(request canonical.Request, context canonical.PipelineContext, s
 		ToolChoice: responseToolChoice(request.ToolChoice, names), Reasoning: reasoning,
 		ServiceTier:    context.ResolvedServiceTier,
 		PromptCacheKey: cacheKey, ParallelToolCalls: parallel, Store: false,
-		Include: []string{"reasoning.encrypted_content"},
+		Include: include,
 	}
 	body, err := json.Marshal(bodyObject)
 	if err != nil {
 		return Translation{}, errors.New("encode upstream request")
 	}
-	prefix, err := marshalPrefix(instructions, input, tools, request.Effort, context.ResolvedServiceTier)
+	prefix, err := marshalPrefix(instructions, input, tools, effort, context.ResolvedServiceTier)
 	if err != nil {
 		return Translation{}, errors.New("encode request prefix")
 	}
@@ -287,11 +324,7 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 				input = append(input, responseFunctionCall{Type: "function_call", CallID: part.ToolUseID, Name: name, Arguments: string(part.ToolInput), Status: "completed"})
 			case canonical.PartToolResult:
 				flush()
-				var output string
-				if json.Unmarshal(part.ToolResult, &output) != nil {
-					output = string(part.ToolResult)
-				}
-				input = append(input, responseFunctionOutput{Type: "function_call_output", CallID: part.ToolUseID, Output: output})
+				input = append(input, responseFunctionOutput{Type: "function_call_output", CallID: part.ToolUseID, Output: toolResultOutput(part, !context.Model.ImageInputUnsupported)})
 			case canonical.PartReasoning:
 				flush()
 				encrypted, ok := store.Lookup(part.Signature, context.Subscription, hmacKey, context.DropContinuity)
@@ -314,6 +347,117 @@ func responseInput(request canonical.Request, names ToolNameMap, context canonic
 		flush()
 	}
 	return input, continuityMiss, nil
+}
+
+// ToolResultErrorMarker is the first line of a function_call_output whose
+// Anthropic tool_result had `"is_error":true`: Responses has no error flag on
+// function_call_output, so the MCP error_tool result
+// "LV-ERR-77: simulated failure" reaches Codex as
+// "[tool_result is_error=true]\nLV-ERR-77: simulated failure".
+const ToolResultErrorMarker = "[tool_result is_error=true]"
+
+// OmittedToolResultImage replaces a tool-result image Codex could reject.
+const OmittedToolResultImage = "[image omitted: only PNG, JPEG, GIF, or WebP base64 images and http(s) URLs can be forwarded]"
+
+// OmittedToolResultImageForTextModel replaces every tool-result image when the
+// target's catalogue entry lacks image input (R2-6).
+const OmittedToolResultImageForTextModel = "[image omitted: the selected model does not accept image input]"
+
+// toolResultOutput renders one tool result the way the Codex CLI renders its
+// own MCP and view_image results (F-105):
+//
+//   - Without an image the output is one plain string: text items joined with
+//     "\n" in order, verbatim (no JSON envelope, no HTML escaping). MCP
+//     multi_content n=3 becomes "part-1\npart-2\npart-3"; html_snippet's 21
+//     characters `<div class="lv">&amp;` stay those 21 characters.
+//   - With an image the output is a content array: an input_text item per text
+//     item and an input_image item per image, in order. A Read of a 52,548-byte
+//     PNG then costs Codex image tokens instead of 70,064 characters of base64
+//     text (live before the fix: 65,510 input tokens versus 18,110 without it).
+//
+// is_error adds ToolResultErrorMarker as the first line (string) or first
+// item (array). An image whose media type or encoding Codex could reject is
+// never forwarded: one upstream 400 would fail every later turn of the
+// conversation, because each request replays the whole history. It becomes
+// OmittedToolResultImage text instead, which also keeps a 600 KB BMP from
+// adding ~800K characters of base64 to every later request. For the same
+// reason a target whose catalogue lacks image input (imagesAllowed false)
+// gets OmittedToolResultImageForTextModel for every image: a Read of a PNG
+// followed by a switch to a text-only model would otherwise be a 400 on each
+// later turn until compaction (R2-6); before F-105 it was base64 text.
+func toolResultOutput(part canonical.Part, imagesAllowed bool) any {
+	items := make([]responseContent, 0, len(part.ToolResultContent)+1)
+	text := func(value string) responseContent {
+		return responseContent{Type: "input_text", Text: &value}
+	}
+	if part.ToolResultIsError {
+		items = append(items, text(ToolResultErrorMarker))
+	}
+	images := false
+	for _, item := range part.ToolResultContent {
+		if item.Kind != canonical.PartImage {
+			items = append(items, text(item.Text))
+			continue
+		}
+		if !imagesAllowed {
+			items = append(items, text(OmittedToolResultImageForTextModel))
+			continue
+		}
+		url, ok := toolResultImageURL(item.Image)
+		if !ok {
+			items = append(items, text(OmittedToolResultImage))
+			continue
+		}
+		items = append(items, responseContent{Type: "input_image", ImageURL: &url})
+		images = true
+	}
+	if images {
+		return items
+	}
+	texts := make([]string, len(items))
+	for index, item := range items {
+		texts[index] = *item.Text
+	}
+	return strings.Join(texts, "\n")
+}
+
+// toolResultImageURL accepts exactly the image inputs the Responses API
+// documents: an http(s) URL, or a PNG, JPEG, GIF, or WebP data URL whose
+// payload is non-empty padded standard base64. The check is one pass over the
+// bytes with no decoding or allocation.
+func toolResultImageURL(image canonical.Image) (string, bool) {
+	if image.URL != "" {
+		lower := strings.ToLower(image.URL)
+		if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
+			return image.URL, true
+		}
+		return "", false
+	}
+	switch image.MediaType {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+	default:
+		return "", false
+	}
+	if !paddedStandardBase64(image.Data) {
+		return "", false
+	}
+	return "data:" + image.MediaType + ";base64," + image.Data, true
+}
+
+func paddedStandardBase64(data string) bool {
+	if data == "" || len(data)%4 != 0 {
+		return false
+	}
+	last := len(data) - 1
+	for index := 0; index < len(data); index++ {
+		switch character := data[index]; {
+		case character >= 'A' && character <= 'Z', character >= 'a' && character <= 'z', character >= '0' && character <= '9', character == '+', character == '/':
+		case character == '=' && (index == last || (index == last-1 && data[last] == '=')):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func responseToolChoice(choice canonical.ToolChoice, names ToolNameMap) any {

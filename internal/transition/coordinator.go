@@ -47,9 +47,28 @@ const agentHeader = "X-Claude-Code-Agent-Id"
 const (
 	summaryErrCapacity provider.Error = "summary_capacity_exhausted" // source provider capacity exhausted
 	summaryErrOutput   provider.Error = "summary_output_invalid"     // envelope/content bound or shape violation
+	summaryErrInput    provider.Error = "summary_input_invalid"      // generator input cannot form a request
+	summaryErrRequest  provider.Error = "summary_request_too_large"  // summary request exceeds its bound
 )
 
-// classifySummaryError maps a generator error to the closed §13 failure class.
+// summaryRequestErrors are the errors that mean the summary request could
+// not be built from the incoming conversation, so the source provider was
+// never called: the generators' input and size rejections, and every
+// projector and scanner error (ValidateSummary returns only
+// ErrSummarySchema, so a scanner error here always comes from reading the
+// conversation).
+var summaryRequestErrors = [...]error{
+	summaryErrInput, summaryErrRequest, ErrSourceSummaryInput, ErrLegacyThinkingProvenanceUnavailable,
+	ErrBuilderOverflow, ErrRequestBodyInvalid, ErrScanSyntax, ErrScanDepth, ErrScanObjectMembers,
+	ErrScanTotalMembers, ErrScanDuplicateKey, ErrScanUTF8, ErrScanControl, ErrScanOffset, ErrScanRead,
+}
+
+// classifySummaryError maps a generator error to the closed §13 failure
+// class. "provider" is left for a call the source provider actually failed
+// (transport, upstream status, or an unrecognized error). Live (F-201/F-104)
+// every Claude Code boundary reported "provider" although the projector had
+// rejected the conversation before any provider call; that is now
+// invalid_request.
 func classifySummaryError(err error, timedOut bool) HandoffFailure {
 	switch {
 	case timedOut || errors.Is(err, context.DeadlineExceeded):
@@ -58,6 +77,11 @@ func classifySummaryError(err error, timedOut bool) HandoffFailure {
 		return HandoffFailureCapacity
 	case errors.Is(err, summaryErrOutput), errors.Is(err, ErrSummarySchema):
 		return HandoffFailureInvalidOutput
+	}
+	for _, request := range summaryRequestErrors {
+		if errors.Is(err, request) {
+			return HandoffFailureInvalidRequest
+		}
 	}
 	return HandoffFailureProvider
 }
@@ -138,6 +162,7 @@ const (
 	HandoffFailureTimeout           HandoffFailure = "timeout"
 	HandoffFailureCapacity          HandoffFailure = "capacity"
 	HandoffFailureInvalidOutput     HandoffFailure = "invalid_output"
+	HandoffFailureInvalidRequest    HandoffFailure = "invalid_request"
 	HandoffFailureCredentialMissing HandoffFailure = "credential_missing"
 	HandoffFailureProvider          HandoffFailure = "provider"
 	HandoffFailureAnchorMissing     HandoffFailure = "anchor_missing"
@@ -149,7 +174,7 @@ const (
 func (f HandoffFailure) Valid() bool {
 	switch f {
 	case HandoffFailureNone, HandoffFailureTimeout, HandoffFailureCapacity, HandoffFailureInvalidOutput,
-		HandoffFailureCredentialMissing, HandoffFailureProvider, HandoffFailureAnchorMissing,
+		HandoffFailureInvalidRequest, HandoffFailureCredentialMissing, HandoffFailureProvider, HandoffFailureAnchorMissing,
 		HandoffFailureAnchorMismatch, HandoffFailureEvicted, HandoffFailureCanceled:
 		return true
 	}

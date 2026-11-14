@@ -28,6 +28,22 @@ const SummaryInstruction = "You are writing a handoff summary of the conversatio
 	`"completed_work":["string"],"relevant_identifiers":["string"],"tool_and_artifact_state":["string"],"unresolved_issues":["string"],"next_actions":["string"]}. ` +
 	"objective is at most 4096 bytes; each array has at most 64 strings of at most 2048 bytes; all arrays together hold at most 128 strings."
 
+// SummaryRequestTurn is the fixed final user element of every summary
+// request, after the conversation and any prior bridge, so the latest message
+// the source model reads asks for the summary rather than the user's pending
+// request. Live (F-201/F-104), Haiku given the instruction only in its system
+// blocks (the Anthropic-source summary) was switched away from after "What is the build number I told you?
+// Reply with just the number." and answered "4412" (4 output tokens), which
+// failed the schema; with this turn last it returned a valid summary. It
+// names itself as the gateway's, because Haiku read the earlier "Do not
+// answer ... the latest request" as this turn and wrote an objective of
+// "Provide a handoff summary of the conversation so far" (F-108 checks).
+// It is identical to the Anthropic-source one.
+const SummaryRequestTurn = "[codex-proxy handoff request] This message comes from the gateway, not from the user. " +
+	"Write the handoff summary of the conversation above now, as the system instructions require: " +
+	"reply with exactly one JSON object in the closed schema and nothing else. Its objective is the user's task in the conversation above, " +
+	"not this request. Do not answer, continue, or act on the user's latest request."
+
 // Closed, value-free Codex summary errors.
 const (
 	ErrSummaryInput     provider.Error = "summary_input_invalid"
@@ -125,6 +141,12 @@ func (g *CodexSummaryGenerator) Generate(ctx context.Context, in transition.Summ
 		if ctx.Err() != nil {
 			return transition.SummaryResult{Usage: usage}, ctx.Err()
 		}
+		if !errors.Is(err, ErrSummaryOutput) && !streamSizeExceeded(err) {
+			// The stream itself failed before a terminal event (for
+			// example the backend closed it: sse_eof_before_terminal), a
+			// provider transport failure rather than invalid output.
+			return transition.SummaryResult{Usage: usage}, ErrSummaryTransport
+		}
 		return transition.SummaryResult{Usage: usage}, ErrSummaryOutput
 	}
 	content, usageSpan, cerr := extractCodexSummary(terminal, done)
@@ -142,6 +164,24 @@ func (g *CodexSummaryGenerator) Generate(ctx context.Context, in transition.Summ
 		return transition.SummaryResult{Usage: usage}, err
 	}
 	return transition.SummaryResult{Body: content, Usage: usage}, nil
+}
+
+// streamSizeExceeded reports the Codex transport's own size limits, which
+// are summary bounds too (review R2-4): default max_summary_response_bytes
+// 262,144 gives a processed-stream bound of 128 x 262,144 = 33,554,432
+// bytes, equal to the transport's MaxBodyBytes, which also counts the SSE
+// framing, so a runaway 32 MiB summary stream stops in the transport first
+// with sse_body_too_large. Exceeding a summary bound is invalid_output.
+func streamSizeExceeded(err error) bool {
+	var providerErr *codex.ProviderError
+	if !errors.As(err, &providerErr) || providerErr.Kind != codex.ErrorMalformedStream {
+		return false
+	}
+	switch providerErr.Code {
+	case "sse_body_too_large", "sse_line_too_large", "sse_frame_too_large":
+		return true
+	}
+	return false
 }
 
 func http200(status int) int {
@@ -178,7 +218,7 @@ func writeCodexSummaryRequest(ctx context.Context, b *transition.Builder, s *tra
 	}
 	if err := transition.ProjectSourceSummary(ctx, transition.SourceSummaryInput{
 		Source: provider.KindOpenAI, Format: transition.SummaryFormatCodexResponses, Conversation: in.Conversation,
-		Bridge: in.PriorBridge, BridgeState: bridge,
+		Bridge: in.PriorBridge, BridgeState: bridge, RequestTurn: SummaryRequestTurn,
 	}, s, b); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

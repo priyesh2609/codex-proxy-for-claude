@@ -1,6 +1,8 @@
 package anthropictransport
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -481,5 +483,191 @@ func TestMeteringIntegrationNativeHeaderViewIsClosedCallScopedAndRedacted(t *tes
 	}
 	if err := NewNativeHeaderView(nil).Apply(http.Header{}); err == nil {
 		t.Fatal("nil request view applied")
+	}
+}
+
+// negotiatingUpstream answers like Anthropic's edge: it gzips the reply
+// whenever the request's Accept-Encoding offers gzip, and sends the plain
+// bytes otherwise. It records every Accept-Encoding value it received.
+func negotiatingUpstream(t *testing.T, contentType, reply string, seen chan<- []string) *httptest.Server {
+	t.Helper()
+	return startUpstream(t, false, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		values := r.Header.Values("Accept-Encoding")
+		seen <- values
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Request-Id", "req_negotiated")
+		w.Header().Set("Vary", "Accept-Encoding")
+		offered := strings.ToLower(strings.Join(values, ","))
+		if strings.Contains(offered, "gzip") && !strings.Contains(offered, "gzip;q=0") {
+			w.Header().Set("Content-Encoding", "gzip")
+			zw := gzip.NewWriter(w)
+			_, _ = io.WriteString(zw, reply)
+			_ = zw.Close()
+			return
+		}
+		_, _ = io.WriteString(w, reply)
+	})
+}
+
+func gzipped(t *testing.T, s string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	zw := gzip.NewWriter(&b)
+	if _, err := io.WriteString(zw, s); err != nil || zw.Close() != nil {
+		t.Fatal("gzip")
+	}
+	return b.Bytes()
+}
+
+// TestAdapterMetersGzipRequestingClient is the F-002 regression. Claude
+// Code 2.1.318 sends "Accept-Encoding: gzip, deflate, br, zstd". Forwarded
+// unchanged, Anthropic compressed the 200 reply, the observer (which never
+// decodes) reported not_applicable, and no usage row was ever written for
+// a native turn. Inference now asks for identity, so the same reply is
+// observed and metered with its exact counters, and the client still
+// receives the identical, valid entity (JSON object or SSE stream) without
+// a Content-Encoding it would have had to undo.
+func TestAdapterMetersGzipRequestingClient(t *testing.T) {
+	sse := string(readStreamFixture(t, "sse_cumulative_usage.txt"))
+	for _, tc := range []struct {
+		name, contentType, reply string
+		stream                   bool
+		want                     provider.UsageObservation
+	}{
+		{"buffered", "application/json", nonstreamReply, false,
+			provider.UsageObservation{Input: 11, Output: 7, CacheRead: 2, CacheWrite: 1, Status: 200, UpstreamRequestID: "req_negotiated"}},
+		{"streaming", "text/event-stream", sse, true,
+			provider.UsageObservation{Input: 120, Output: 15, CacheRead: 400, CacheWrite: 30, Status: 200, UpstreamRequestID: "req_negotiated"}},
+	} {
+		seen := make(chan []string, 1)
+		up := negotiatingUpstream(t, tc.contentType, tc.reply, seen)
+		var reports []provider.UsageObservation
+		var dispatch []DispatchReport
+		n, err := NewNativeWithOptions(testClient(t, testOptions(), up), newTestPool(1), newTestPool(1), NativeOptions{
+			Usage: func(_ context.Context, _ provider.Binding, u provider.UsageObservation) error {
+				reports = append(reports, u)
+				return nil
+			},
+			Dispatch: func(_ context.Context, rep DispatchReport) { dispatch = append(dispatch, rep) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		observer := &recordingObserver{accept: provider.AcceptCommitted, reject: provider.RejectRecorded}
+		run := runServe(t, n.Adapter, observer, `{"model":"claude-haiku-5-5","messages":[]}`,
+			pairsHeader([][2]string{{"Authorization", "Bearer oauth"}, {"Accept-Encoding", "gzip, deflate, br, zstd"}}))
+		if got := <-seen; len(got) != 1 || got[0] != "identity" {
+			t.Fatalf("%s: upstream Accept-Encoding = %q, want exactly identity", tc.name, got)
+		}
+		if run.err != nil || run.status != 200 || run.header.Get("Content-Encoding") != "" || run.body != tc.reply {
+			t.Fatalf("%s: client got status=%d encoding=%q body=%q err=%v", tc.name, run.status, run.header.Get("Content-Encoding"), run.body, run.err)
+		}
+		if !tc.stream && !json.Valid([]byte(run.body)) {
+			t.Fatalf("%s: client body is not valid JSON", tc.name)
+		}
+		if tc.stream && !isEventStream(run.header.Get("Content-Type")) {
+			t.Fatalf("%s: client content type %q", tc.name, run.header.Get("Content-Type"))
+		}
+		if len(reports) != 1 || reports[0] != tc.want {
+			t.Fatalf("%s: usage reports = %+v, want %+v", tc.name, reports, tc.want)
+		}
+		if len(dispatch) != 1 || dispatch[0].Observer != ObservationRecorded || dispatch[0].Transport != TransportComplete ||
+			dispatch[0].CacheRead != tc.want.CacheRead || dispatch[0].CacheWrite != tc.want.CacheWrite {
+			t.Fatalf("%s: dispatch = %+v", tc.name, dispatch)
+		}
+	}
+}
+
+// TestAdapterKeepsEncodingWhenClientExcludesIdentity: a client that says
+// identity;q=0 cannot be sent an unencoded body, so its field is forwarded
+// unchanged, the encoded bytes are relayed byte for byte, nothing is ever
+// decoded, and that one response stays unmetered (no row, not_applicable).
+func TestAdapterKeepsEncodingWhenClientExcludesIdentity(t *testing.T) {
+	seen := make(chan []string, 1)
+	up := negotiatingUpstream(t, "application/json", nonstreamReply, seen)
+	var reports int
+	var dispatch []DispatchReport
+	n, err := NewNativeWithOptions(testClient(t, testOptions(), up), newTestPool(1), newTestPool(1), NativeOptions{
+		Usage:    func(context.Context, provider.Binding, provider.UsageObservation) error { reports++; return nil },
+		Dispatch: func(_ context.Context, rep DispatchReport) { dispatch = append(dispatch, rep) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := &recordingObserver{accept: provider.AcceptCommitted, reject: provider.RejectRecorded}
+	run := runServe(t, n.Adapter, observer, `{"model":"claude-haiku-5-5","messages":[]}`,
+		pairsHeader([][2]string{{"Authorization", "Bearer oauth"}, {"Accept-Encoding", "gzip, identity;q=0"}}))
+	if got := <-seen; len(got) != 1 || got[0] != "gzip, identity;q=0" {
+		t.Fatalf("upstream Accept-Encoding = %q, want the client's own value", got)
+	}
+	if run.status != 200 || run.header.Get("Content-Encoding") != "gzip" || run.body != string(gzipped(t, nonstreamReply)) {
+		t.Fatalf("encoded relay changed: status=%d encoding=%q", run.status, run.header.Get("Content-Encoding"))
+	}
+	if reports != 0 || len(dispatch) != 1 || dispatch[0].Observer != ObservationNotApplicable || dispatch[0].Transport != TransportComplete {
+		t.Fatalf("reports=%d dispatch=%+v", reports, dispatch)
+	}
+}
+
+// TestCountKeepsClientEncodingNegotiation: only inference is metered, so
+// count_tokens (and model detail, which shares serveNative) still forwards
+// the client's Accept-Encoding unchanged and relays whatever encoding
+// Anthropic chose.
+func TestCountKeepsClientEncodingNegotiation(t *testing.T) {
+	seen := make(chan []string, 2)
+	up := negotiatingUpstream(t, "application/json", `{"input_tokens":42}`, seen)
+	c := testClient(t, testOptions(), up)
+	run := runCount(t, NewCounter(c, newTestPool(1)), countRequest(`{"model":"claude-haiku-5-5"}`,
+		pairsHeader([][2]string{{"Authorization", "Bearer oauth"}, {"Accept-Encoding", "gzip, deflate, br, zstd"}})))
+	if got := <-seen; len(got) != 1 || got[0] != "gzip, deflate, br, zstd" {
+		t.Fatalf("count upstream Accept-Encoding = %q", got)
+	}
+	if run.err != nil || run.resp.Header.Get("Content-Encoding") != "gzip" || !bytes.Equal(run.body, gzipped(t, `{"input_tokens":42}`)) {
+		t.Fatalf("count relay changed: err=%v encoding=%q", run.err, run.resp.Header.Get("Content-Encoding"))
+	}
+}
+
+// TestNativeCountUsesItsOwnPool pins F-203: with NativeOptions.Count set,
+// native count_tokens draws from its own pool (sized
+// settings.count_request_slots) instead of anthropic.max_concurrency. Before,
+// 8 native inference streams in flight made every native count a local 429
+// "native provider capacity exhausted"; here the one native token is held and
+// the count is still relayed, and the native pool is never touched by it.
+func TestNativeCountUsesItsOwnPool(t *testing.T) {
+	var hits atomic.Int32
+	up := startUpstream(t, false, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"input_tokens":7}`)
+	})
+	c := testClient(t, testOptions(), up)
+	discovery, native, count := newTestPool(1), newTestPool(1), newTestPool(1)
+	for _, bad := range []provider.CapacityPool{native, discovery} {
+		if _, err := NewNativeWithOptions(c, discovery, native, NativeOptions{Count: bad}); err == nil {
+			t.Fatal("count pool shared with another pool accepted")
+		}
+	}
+	n, err := NewNativeWithOptions(c, discovery, native, NativeOptions{Count: count})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Counter.native != provider.CapacityPool(count) || n.Adapter.native != provider.CapacityPool(native) ||
+		n.Models.native != provider.CapacityPool(native) || n.Summary.native != provider.CapacityPool(native) {
+		t.Fatal("count pool wiring")
+	}
+	held, result := native.Acquire(context.Background())
+	if result != provider.CapacityAcquired {
+		t.Fatal("could not hold the native token")
+	}
+	defer held.Release()
+	run := runCount(t, n.Counter, countRequest(`{"model":"claude-haiku-5-5"}`, nil))
+	if run.resp.StatusCode != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("count with native capacity exhausted: status=%d hits=%d result=%+v", run.resp.StatusCode, hits.Load(), run.result)
+	}
+	if _, acquired, _ := native.counts(); acquired != 1 {
+		t.Fatalf("count drew from the native pool: acquired=%d", acquired)
+	}
+	if _, acquired, released := count.counts(); acquired != 1 || released != 1 {
+		t.Fatalf("count pool acquired=%d released=%d", acquired, released)
 	}
 }

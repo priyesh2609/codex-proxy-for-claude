@@ -192,3 +192,65 @@ func TestResponseHeadersKeepLocalIdentity(t *testing.T) {
 		t.Fatalf("headers = %v", dst)
 	}
 }
+
+// TestInferenceAcceptEncodingPrefersIdentity pins the F-002 negotiation
+// rule (RFC 9110 section 12.5.3): native inference asks Anthropic for an
+// unencoded response whenever the client's own Accept-Encoding still admits
+// identity, so the usage observer can read the relayed bytes; a client that
+// excludes identity, or whose field cannot be parsed, keeps its field
+// unchanged (and that response stays unobserved, as before).
+func TestInferenceAcceptEncodingPrefersIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		in       []string // nil: field absent
+		identity bool
+	}{
+		{"absent", nil, true},
+		{"claude_code_2_1_318", []string{"gzip, deflate, br, zstd"}, true},
+		{"gzip_only", []string{"gzip"}, true},
+		{"empty_value", []string{""}, true},
+		{"identity", []string{"identity"}, true},
+		{"identity_uppercase_q", []string{"IDENTITY;Q=0.001"}, true},
+		{"identity_positive_beats_star_zero", []string{"gzip;q=1.0, identity; q=0.5, *;q=0"}, true},
+		{"star_zero_then_identity", []string{"*;q=0, identity;q=0.1"}, true},
+		{"split_lines", []string{"gzip", "br"}, true},
+		{"empty_elements", []string{" , gzip ,, br ,"}, true},
+		{"q_one_three_zeros", []string{"gzip;q=1.000"}, true},
+		{"identity_zero", []string{"identity;q=0"}, false},
+		{"identity_zero_point_000", []string{"gzip, identity;q=0.000"}, false},
+		{"star_zero", []string{"gzip, *;q=0"}, false},
+		{"identity_zero_on_second_line", []string{"gzip", "identity;q=0"}, false},
+		{"repeated_identity_zero_first", []string{"identity;q=0, identity"}, false},
+		{"repeated_identity_zero_last", []string{"identity, identity;q=0"}, false},
+		{"two_weights", []string{"gzip;q=0.5;q=1"}, false},
+		{"space_around_equals", []string{"gzip;q = 1"}, false},
+		{"q_above_one", []string{"gzip;q=2"}, false},
+		{"q_too_precise", []string{"gzip;q=0.0001"}, false},
+		{"q_not_number", []string{"gzip;q=abc"}, false},
+		{"q_exponent", []string{"gzip;q=1e0"}, false},
+		{"unknown_parameter", []string{"gzip;level=9"}, false},
+		{"empty_coding", []string{";q=1"}, false},
+	} {
+		h := http.Header{"Authorization": {"Bearer oauth"}, "Anthropic-Beta": {"one", "two"}}
+		if tc.in != nil {
+			h["Accept-Encoding"] = append([]string(nil), tc.in...)
+		}
+		want := h.Clone()
+		if tc.identity {
+			want["Accept-Encoding"] = []string{"identity"}
+		}
+		preferIdentityEncoding(h)
+		if !equalHeader(h, want) {
+			t.Errorf("%s: got %v, want %v", tc.name, h, want)
+		}
+	}
+	// Every case variant is read, and none survives beside the replacement.
+	h := http.Header{"accept-encoding": {"gzip"}, "ACCEPT-ENCODING": {"br"}}
+	if preferIdentityEncoding(h); !equalHeader(h, http.Header{"Accept-Encoding": {"identity"}}) {
+		t.Errorf("case variants: got %v", h)
+	}
+	h = http.Header{"accept-encoding": {"gzip"}, "ACCEPT-ENCODING": {"identity;q=0"}}
+	if preferIdentityEncoding(h); !equalHeader(h, http.Header{"accept-encoding": {"gzip"}, "ACCEPT-ENCODING": {"identity;q=0"}}) {
+		t.Errorf("excluded identity in a case variant: got %v", h)
+	}
+}

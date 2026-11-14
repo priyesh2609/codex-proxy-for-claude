@@ -119,10 +119,22 @@ func TestSummarySchemaRejects(t *testing.T) {
 		"not object":         `["x"]`,
 		"empty":              ``,
 		"too large":          summaryDoc(map[string]string{"objective": `"` + strings.Repeat(" ", 4000) + `"`, "decisions": strArray(60, strings.Repeat("d", 1100))}),
+		// Live F-201/F-104 shapes: a source model that answers the latest
+		// request instead of summarizing returns prose or a bare value.
+		"prose answer":  "BLUE-HERON-7731",
+		"bare number":   "4412",
+		"prose prefix":  "Sure! " + doc,
+		"deep nesting":  strings.Repeat("[", 80) + strings.Repeat("]", 80),
+		"unclosed root": `{"version":1,`,
 	}
 	for name, content := range cases {
-		if _, err := ValidateSummary([]byte(content), &s); err == nil {
-			t.Errorf("%s: accepted", name)
+		// Every rejection is the closed schema error, so the coordinator
+		// reports it as invalid_output. Before F-201/F-104 a document that
+		// did not even tokenize (prose such as "BLUE-HERON-7731") returned
+		// the raw scanner error json_syntax_invalid, which the coordinator
+		// reported as handoff_failure "provider".
+		if _, err := ValidateSummary([]byte(content), &s); !errors.Is(err, ErrSummarySchema) {
+			t.Errorf("%s: error = %v, want %v", name, err, ErrSummarySchema)
 		}
 		if !scratchIsZero(&s) {
 			t.Errorf("%s: scratch not zeroed", name)

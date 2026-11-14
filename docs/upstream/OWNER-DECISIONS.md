@@ -52,7 +52,7 @@ file was copied verbatim from
 ## Multi-provider gateway execution freeze
 
 The multi-provider gateway design is frozen at SHA-256
-`369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7`.
+`15baad81ec7e2d4b646797dea81316449072e5da1a90e6ac128de2a5263a8e1e`.
 Its status header is historical and non-normative; this owner decision and the
 frozen execution plan control implementation. The owner directed amendment
 S109 (migration-12 NULL-safe checks) on 2026-09-27; it superseded the prior
@@ -68,13 +68,25 @@ and amendment S114 (background calls, summary identity, TTL sweep) superseded
 and amendment S115 (agent-keyed sessions, settings restore) superseded
 `e204dd4104ec7f7a5698997f847c7d006ca5780147dba80c11a15ff0c7f658f2`,
 and amendment S116 (no Claude Code version pin) superseded
-`0bdd06cf924ac587e4c868101d99e844b95ad251334e61dd4b30195782f3977c`.
+`0bdd06cf924ac587e4c868101d99e844b95ad251334e61dd4b30195782f3977c`,
+and amendment S118 (native inference identity encoding for metering) superseded
+`369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7`,
+and amendment S119 (Claude Code system entries and truthful summary failures) superseded
+`50f77bef3ec0b6638c9993979458ad9e6446d02e67897b0296df248b9d9c7e36`,
+and amendment S120 (model detail resolves callable hidden aliases) superseded
+`3f8dff9dfa24042cbd995e44e8e70ecdc5668ec889ac7ca89afeae2e1cd2c503`,
+and amendment S121 (summary system entries keep only text; media placeholders) superseded
+`302fda2c45ca5d07c7933c90eced464f002c97b72da8c91344730c62a8443ac9`,
+and amendment S122 (structured-output Anthropic summaries; request turn names the user task) superseded
+`aed27eaafa38aa6d605c87a6c7a957b5a122c41755083693935e1afb97349c31`,
+and amendment S123 (separate count capacity; session ID case like v1) superseded
+`ec95ac0d39919319f9dda5ca94f85f23af3ac8287a624183afc6e231d6e7efcd`.
 
 - No Enterprise live inference is authorized.
 - Pro auth is read-only.
 - Isolated ports are required; port 10001 is forbidden for this work.
 - No global settings mutation is authorized.
 - The reviewed execution plan is frozen at SHA-256
-  `2c453af187df8bdfb1df150c1463c06d136534804dbbc439ff868735af119a90` and
+  `4f8ed0d1e5cd6c35eadbd664487529be428f222aa522881c508291181e010da4` and
   its review record is frozen at SHA-256
-  `c83284d5a3694329a7fa8cea31f469ce41fe3ee874b99dc132e369b5bfd9ed17`.
+  `d8b12947a156f1c521ac987a11fc216f4d038ef88e2ebfc63ea235ab5f13f2fb`.

@@ -37,14 +37,20 @@ type Image struct {
 }
 
 type Part struct {
-	Kind       PartKind
-	Text       string
-	Image      Image
-	ToolUseID  string
-	ToolName   string
-	ToolInput  json.RawMessage
-	ToolResult json.RawMessage
-	Signature  string
+	Kind      PartKind
+	Text      string
+	Image     Image
+	ToolUseID string
+	ToolName  string
+	ToolInput json.RawMessage
+	// ToolResultContent is a tool_result's content in client order: PartText
+	// items (text blocks verbatim; any other kept block or non-array content
+	// as its compact JSON text, a document as OmittedToolResultDocument) and
+	// PartImage items.
+	ToolResultContent []Part
+	// ToolResultIsError is true only for a literal `"is_error":true`.
+	ToolResultIsError bool
+	Signature         string
 }
 
 type Message struct {
@@ -73,18 +79,21 @@ type ToolChoice struct {
 }
 
 type Request struct {
-	Model             string
-	Stream            bool
-	System            []string
-	Messages          []Message
-	Tools             []Tool
-	ToolChoice        ToolChoice
-	MaxTokens         *int64
-	MaxOutputTokens   *int64
-	Temperature       *float64
-	TopP              *float64
-	StopSequences     []string
-	Effort            Effort
+	Model           string
+	Stream          bool
+	System          []string
+	Messages        []Message
+	Tools           []Tool
+	ToolChoice      ToolChoice
+	MaxTokens       *int64
+	MaxOutputTokens *int64
+	Temperature     *float64
+	TopP            *float64
+	StopSequences   []string
+	Effort          Effort
+	// ThinkingDisabled records `thinking:{"type":"disabled"}`, also next to an
+	// explicit output_config effort (which still sets Effort).
+	ThinkingDisabled  bool
 	SessionID         string
 	ParallelToolCalls bool
 }
@@ -94,6 +103,12 @@ type ModelMetadata struct {
 	MaxOutputTokens  int64
 	MaxContextTokens int64
 	ResponsesLite    bool
+	// ReasoningEfforts is the target's published effort list (borrowed from
+	// the catalogue snapshot; never modified). Nil when unknown.
+	ReasoningEfforts []string
+	// ImageInputUnsupported is true only when the target's catalogue entry
+	// lacks image input; the zero value (also "unknown") forwards images.
+	ImageInputUnsupported bool
 }
 
 type PipelineContext struct {
@@ -156,4 +171,7 @@ type Diagnostics struct {
 	DroppedDocument         bool
 	DroppedRedactedThinking bool
 	DroppedCacheControl     bool
+	// DroppedSystemBlock reports a skipped non-text system block (unknown
+	// type or malformed tool_addition); its content is never kept (F-304).
+	DroppedSystemBlock bool
 }

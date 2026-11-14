@@ -137,6 +137,7 @@ const (
 	HandoffFailureTimeout           HandoffFailure = "timeout"
 	HandoffFailureCapacity          HandoffFailure = "capacity"
 	HandoffFailureInvalidOutput     HandoffFailure = "invalid_output"
+	HandoffFailureInvalidRequest    HandoffFailure = "invalid_request"
 	HandoffFailureCredentialMissing HandoffFailure = "credential_missing"
 	HandoffFailureProvider          HandoffFailure = "provider"
 	HandoffFailureAnchorMissing     HandoffFailure = "anchor_missing"
@@ -290,7 +291,7 @@ func (shape *RequestShape) summarizeInput(index int, item map[string]json.RawMes
 		}
 		if output, ok := decodedString(item["output"]); ok {
 			shape.ToolOutputBytes += len(output)
-		} else {
+		} else if !shape.summarizeOutputItems(index, item["output"]) {
 			shape.addMissing(fmt.Sprintf("input[%d].output", index))
 		}
 	case "reasoning":
@@ -302,6 +303,35 @@ func (shape *RequestShape) summarizeInput(index int, item map[string]json.RawMes
 			shape.addMissing(fmt.Sprintf("input[%d].summary", index))
 		}
 	}
+}
+
+// summarizeOutputItems counts a function_call_output whose output is a content
+// array (a tool result carrying an image): input_text bytes add to
+// ToolOutputBytes and each input_image adds one ImageParts. It reports false
+// when the output is not an array, so the caller names it missing.
+func (shape *RequestShape) summarizeOutputItems(index int, raw json.RawMessage) bool {
+	var items []map[string]json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || items == nil {
+		return false
+	}
+	for itemIndex, item := range items {
+		switch decodedSafeString(item["type"]) {
+		case "input_text":
+			if text, ok := decodedString(item["text"]); ok {
+				shape.ToolOutputBytes += len(text)
+			} else {
+				shape.addMissing(fmt.Sprintf("input[%d].output[%d].text", index, itemIndex))
+			}
+		case "input_image":
+			shape.ImageParts++
+			if !nonemptyString(item["image_url"]) {
+				shape.addMissing(fmt.Sprintf("input[%d].output[%d].image_url", index, itemIndex))
+			}
+		default:
+			shape.addMissing(fmt.Sprintf("input[%d].output[%d].type", index, itemIndex))
+		}
+	}
+	return true
 }
 
 func (shape *RequestShape) addMissing(value string) {
@@ -979,7 +1009,7 @@ func (v HandoffOutcome) Valid() bool {
 func (v HandoffFailure) Valid() bool {
 	switch v {
 	case HandoffFailureNone, HandoffFailureTimeout, HandoffFailureCapacity, HandoffFailureInvalidOutput,
-		HandoffFailureCredentialMissing, HandoffFailureProvider, HandoffFailureAnchorMissing,
+		HandoffFailureInvalidRequest, HandoffFailureCredentialMissing, HandoffFailureProvider, HandoffFailureAnchorMissing,
 		HandoffFailureAnchorMismatch, HandoffFailureEvicted, HandoffFailureCanceled:
 		return true
 	}

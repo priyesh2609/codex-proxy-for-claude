@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -47,10 +48,11 @@ func summaryConversation(t testing.TB) string {
 
 // summaryGolden carries tool_use/tool_result blocks as text blocks holding
 // their escaped block JSON: the summary request declares no tools, and
-// Anthropic rejects tool blocks in a request without them.
+// Anthropic rejects tool blocks in a request without them. Image and document
+// blocks become the fixed placeholder text blocks (F-401).
 const summaryGolden = `[{"content":"hello","role":"user"},` +
 	`{"content":[{"type":"text","text":"answer"},{"type":"text","text":"{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"path\":\"/a\"}}"}],"role":"assistant"},` +
-	`{"content":[{"type":"text","text":"{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"file\"}]}"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBO"}},{"type":"document","source":{"type":"text","media_type":"text/plain","data":"doc"}}],"role":"user"},` +
+	`{"content":[{"type":"text","text":"{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"file\"}]}"},{"type":"text","text":"[image omitted]"},{"type":"text","text":"[document omitted]"}],"role":"user"},` +
 	`{"content":[{"type" : "text", "text":"spaced"}],"role":"assistant"},` +
 	`{"content":[{"type":"text","text":"latest","cache_control":{"type":"ephemeral"}}],"role":"user"}]`
 
@@ -184,7 +186,12 @@ func TestSourceSummaryProjectionRejects(t *testing.T) {
 		"messages object":    `{"messages":{}}`,
 		"message string":     `{"messages":["x"]}`,
 		"missing role":       `{"messages":[{"content":"x"}]}`,
-		"system role":        `{"messages":[{"role":"system","content":"x"}]}`,
+		"tool role":          `{"messages":[{"role":"tool","content":"x"}]}`,
+		"developer role":     `{"messages":[{"role":"developer","content":"x"}]}`,
+		"cased system role":  `{"messages":[{"role":"System","content":"x"}]}`,
+		"system role array":  `{"messages":[{"role":["system"],"content":"x"}]}`,
+		"system no content":  `{"messages":[{"role":"system"}]}`,
+		"system content num": `{"messages":[{"role":"system","content":1}]}`,
 		"missing content":    `{"messages":[{"role":"user"}]}`,
 		"content number":     `{"messages":[{"role":"user","content":1}]}`,
 		"duplicate messages": `{"messages":[],"messages":[]}`,
@@ -348,6 +355,129 @@ func TestSourceSummaryProjectionCodexGolden(t *testing.T) {
 		t.Fatalf("content-before-role codex error = %v", err)
 	}
 	assertRestored(t, s, b)
+}
+
+// claudeCodeSystemConversation has the message shape Claude Code 2.1.318
+// sends (live F-201 capture, values replaced): besides user and assistant
+// turns, the messages array carries role:"system" entries, one with an extra
+// output_config member, one with string content after every user turn, and a
+// final one with a cache_control text block after the latest user turn.
+const claudeCodeSystemConversation = `{"model":"claude-haiku-5-5","max_tokens":32000,"stream":true,"messages":[` +
+	`{"role":"user","content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":"Remember: codename BLUE-HERON-7731."}]},` +
+	`{"role":"system","content":"session notes","output_config":{"effort":"low"}},` +
+	`{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"` + nativeSignature + `"},{"type":"text","text":"NOTED"}]},` +
+	`{"role":"user","content":"What is the codename?"},` +
+	`{"role":"system","content":[{"type":"text","text":"turn \"notes\"","cache_control":{"type":"ephemeral"}}]}` +
+	`]}`
+
+// F-201/F-104, live on Claude Code 2.1.318 (session a5e4b6be): turn 1 on
+// gpt-claude-pro-5-6-sol-normal, turn 2 resumed on Haiku. Turn 2's body held
+// 11 messages, 4 of them role:"system" (#1, #4, #7, #10). The projector
+// rejected #1 with ErrSourceSummaryInput, so no summary request was ever
+// sent in either direction and every boundary logged handoff_failure
+// "provider". A system entry cannot simply keep its role either: Anthropic
+// answered such a summary request with 400 "messages.23: role 'system' must
+// precede an 'assistant' message or end the array", because the summary
+// appends its own user elements (prior bridge, request turn) after the
+// conversation's trailing system entry. So a system entry is projected as
+// user-role conversation data in both formats; the summary request's own
+// fixed instruction stays its only instruction channel.
+func TestSourceSummaryProjectionKeepsClaudeCodeSystemMessages(t *testing.T) {
+	wantAnthropic := `[{"content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":"Remember: codename BLUE-HERON-7731."}],"role":"user"},` +
+		`{"content":"session notes","role":"user"},` +
+		`{"content":[{"type":"text","text":"NOTED"}],"role":"assistant"},` +
+		`{"content":"What is the codename?","role":"user"},` +
+		`{"content":[{"type":"text","text":"turn \"notes\"","cache_control":{"type":"ephemeral"}}],"role":"user"}]`
+	wantCodex := `[{"type":"message","role":"user","content":[{"type":"input_text","text":"<system-reminder>ctx</system-reminder>"},{"type":"input_text","text":"Remember: codename BLUE-HERON-7731."}]},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"session notes"}]},` +
+		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"NOTED"}]},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"What is the codename?"}]},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"turn \"notes\""}]}]`
+	for _, tc := range []struct {
+		name   string
+		source provider.Kind
+		format SummaryFormat
+		want   string
+	}{
+		{"anthropic source", provider.KindAnthropic, SummaryFormatAnthropic, wantAnthropic},
+		{"codex source", provider.KindOpenAI, SummaryFormatCodexResponses, wantCodex},
+	} {
+		body := newTestBody(claudeCodeSystemConversation)
+		got, err, s, _ := runSummary(t, SourceSummaryInput{Source: tc.source, Format: tc.format, Conversation: body, BridgeState: BridgeNone, Legacy: LegacyDecisionRejectAmbiguous})
+		if err != nil || got != summaryPrefix+tc.want {
+			t.Fatalf("%s projection = %v\n%s\nwant\n%s", tc.name, err, got, summaryPrefix+tc.want)
+		}
+		if !json.Valid([]byte(got[len(summaryPrefix):])) || !scratchIsZero(s) || body.clones != 0 || string(body.b) != claudeCodeSystemConversation {
+			t.Fatalf("%s: invalid JSON, dirty scratch, or touched body", tc.name)
+		}
+		if strings.Contains(got, `"system"`) || strings.Contains(got, "output_config") {
+			t.Fatalf("%s: system role or non-content member survived: %s", tc.name, got)
+		}
+	}
+	// Codex format still needs "role" before "content", system included.
+	_, err, s, b := runSummary(t, SourceSummaryInput{Source: provider.KindOpenAI, Format: SummaryFormatCodexResponses,
+		Conversation: newTestBody(`{"messages":[{"content":"x","role":"system"}]}`), BridgeState: BridgeNone})
+	if !errors.Is(err, ErrSourceSummaryInput) {
+		t.Fatalf("content-before-role system message error = %v", err)
+	}
+	assertRestored(t, s, b)
+	// A directive-only system entry (content []) carries no conversation
+	// text and is dropped like any message left without content.
+	got, err, _, _ := runSummary(t, SourceSummaryInput{Source: provider.KindOpenAI, Format: SummaryFormatAnthropic,
+		Conversation: newTestBody(`{"messages":[{"role":"user","content":"q"},{"role":"system","content":[],"output_config":{"effort":"low"}}]}`), BridgeState: BridgeNone})
+	if want := summaryPrefix + `[{"content":"q","role":"user"}]`; err != nil || got != want {
+		t.Fatalf("directive-only system entry = %v %s", err, got)
+	}
+}
+
+// The request turn is the summary request's fixed final user element, after
+// the conversation and any active prior bridge. Live (F-201/F-104), Haiku
+// given only the system-block instruction answered the conversation's latest
+// request instead: asked "What is the build number I told you? Reply with
+// just the number.", the summary came back as the 4 bytes "4412" (handoff row
+// output_tokens 4) and failed the schema. With the request turn last, the
+// latest message the source model sees asks for the summary.
+func TestSourceSummaryProjectionRequestTurn(t *testing.T) {
+	const turn = "Write the \"summary\" now.\n"
+	conv := `{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"},{"role":"system","content":"notes"}]}`
+	for _, tc := range []struct {
+		format SummaryFormat
+		bridge string
+		want   string
+	}{
+		{SummaryFormatAnthropic, "", `[{"content":"q","role":"user"},{"content":"a","role":"assistant"},{"content":"notes","role":"user"},` +
+			`{"content":[{"type":"text","text":"` + jsonEscapeForTest(turn) + `"}],"role":"user"}]`},
+		{SummaryFormatAnthropic, "{}", `[{"content":"q","role":"user"},{"content":"a","role":"assistant"},{"content":"notes","role":"user"},` +
+			`{"content":[{"type":"text","text":"` + jsonEscapeForTest(priorBridgePrologue+"{}"+priorBridgeEpilogue) + `"}],"role":"user"},` +
+			`{"content":[{"type":"text","text":"` + jsonEscapeForTest(turn) + `"}],"role":"user"}]`},
+		{SummaryFormatCodexResponses, "{}", `[{"type":"message","role":"user","content":[{"type":"input_text","text":"q"}]},` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},` +
+			`{"type":"message","role":"user","content":[{"type":"input_text","text":"notes"}]},` +
+			`{"type":"message","role":"user","content":[{"type":"input_text","text":"` + jsonEscapeForTest(priorBridgePrologue+"{}"+priorBridgeEpilogue) + `"}]},` +
+			`{"type":"message","role":"user","content":[{"type":"input_text","text":"` + jsonEscapeForTest(turn) + `"}]}]`},
+	} {
+		in := SourceSummaryInput{Source: provider.KindOpenAI, Format: tc.format, Conversation: newTestBody(conv), BridgeState: BridgeNone, RequestTurn: turn}
+		if tc.bridge != "" {
+			in.Bridge, in.BridgeState = []byte(tc.bridge), BridgeActive
+		}
+		got, err, _, _ := runSummary(t, in)
+		if err != nil || got != summaryPrefix+tc.want || !json.Valid([]byte(got[len(summaryPrefix):])) {
+			t.Fatalf("format %d bridge %q = %v\n%s\nwant\n%s", tc.format, tc.bridge, err, got, summaryPrefix+tc.want)
+		}
+	}
+	// An empty conversation still ends with the request turn.
+	got, err, _, _ := runSummary(t, SourceSummaryInput{Source: provider.KindOpenAI, Conversation: newTestBody(`{"messages":[]}`), BridgeState: BridgeNone, RequestTurn: "go"})
+	if want := summaryPrefix + `[{"content":[{"type":"text","text":"go"}],"role":"user"}]`; err != nil || got != want {
+		t.Fatalf("empty conversation = %v %s", err, got)
+	}
+	// A request turn the summary validator would not admit is rejected.
+	for _, bad := range []string{"a\x00", "a\x01", "a\xff"} {
+		_, err, s, b := runSummary(t, SourceSummaryInput{Source: provider.KindOpenAI, Conversation: newTestBody(conv), BridgeState: BridgeNone, RequestTurn: bad})
+		if !errors.Is(err, ErrSourceSummaryInput) {
+			t.Fatalf("request turn %q error = %v", bad, err)
+		}
+		assertRestored(t, s, b)
+	}
 }
 
 func TestSourceSummaryProjectionCodexOverflow(t *testing.T) {
@@ -892,4 +1022,168 @@ func TestLegacyUserAgentRoutingMatrix(t *testing.T) {
 			}
 		}
 	}
+}
+
+// claudeCodeToolAddition is a sanitized copy of the recorded interactive
+// Claude Code 2.1.318 body LV state/body-B20b-pM_withTA.json: every string
+// value except type, role, name, and ttl is replaced by a same-length run of
+// x. Message 4 is the role:"system" entry Claude Code sends after a
+// mid-conversation tool change: [text(107), tool_addition(Artifact),
+// tool_addition(AskUserQuestion, cache_control ttl 1h)].
+func claudeCodeToolAddition(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("testdata/claude-code-tool-addition.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(bytes.TrimSpace(b))
+}
+
+// R2-1 (review round 2): after a tool change, the summary of that session
+// copied message 4 into the Anthropic-source summary as a user message with
+// blocks [text, tool_addition, tool_addition]: tool definitions in a summary
+// request that must declare none, and a block Anthropic accepts only inside
+// a system entry (expected 400, so failed_open/provider again). The Codex
+// format escaped both tool definitions into input_text (about 15 KB here,
+// 21.6 KB for the real Artifact description). A system entry now keeps only
+// its text, in both formats.
+func TestSourceSummaryProjectionKeepsOnlySystemText(t *testing.T) {
+	conv := claudeCodeToolAddition(t)
+	text107 := strings.Repeat("x", 107)
+	for _, tc := range []struct {
+		name   string
+		source provider.Kind
+		format SummaryFormat
+		want   string // projected message 4
+	}{
+		{"anthropic", provider.KindAnthropic, SummaryFormatAnthropic, `{"content":[{"type":"text","text":"` + text107 + `"}],"role":"user"}`},
+		{"codex", provider.KindOpenAI, SummaryFormatCodexResponses, `{"type":"message","role":"user","content":[{"type":"input_text","text":"` + text107 + `"}]}`},
+	} {
+		s := new(Scratch)
+		b, _ := NewBuilder(1 << 20)
+		_ = b.Append([]byte(summaryPrefix))
+		err := ProjectSourceSummary(context.Background(), SourceSummaryInput{Source: tc.source, Format: tc.format,
+			Conversation: newTestBody(conv), BridgeState: BridgeNone, Legacy: LegacyDecisionRejectAmbiguous}, s, b)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got := string(b.Bytes()[len(summaryPrefix):])
+		for _, forbidden := range []string{"tool_addition", "tool_definition", "Artifact", "AskUserQuestion", "input_schema"} {
+			if strings.Contains(got, forbidden) {
+				t.Fatalf("%s: projection carries %q", tc.name, forbidden)
+			}
+		}
+		var elements []json.RawMessage
+		if err := json.Unmarshal([]byte(got), &elements); err != nil || len(elements) != 5 {
+			t.Fatalf("%s: %d elements, err %v", tc.name, len(elements), err)
+		}
+		if string(elements[4]) != tc.want {
+			t.Fatalf("%s: system entry projected as\n%s\nwant\n%s", tc.name, elements[4], tc.want)
+		}
+		if tc.format == SummaryFormatAnthropic {
+			// Anthropic receives only text blocks: tool blocks became text
+			// (as before), thinking was removed, tool_addition dropped.
+			var messages []struct {
+				Content json.RawMessage `json:"content"`
+			}
+			_ = json.Unmarshal([]byte(got), &messages)
+			for i, m := range messages {
+				var blocks []struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(m.Content, &blocks) == nil {
+					for _, block := range blocks {
+						if block.Type != "text" {
+							t.Fatalf("message %d keeps a %q block", i, block.Type)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// A system entry holding only non-text blocks leaves no element.
+	only := `{"messages":[{"role":"user","content":"q"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"T","input_schema":{}}}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBO"}}]}]}`
+	for _, f := range []SummaryFormat{SummaryFormatAnthropic, SummaryFormatCodexResponses} {
+		got, err, _, _ := runSummary(t, SourceSummaryInput{Source: provider.KindOpenAI, Format: f, Conversation: newTestBody(only), BridgeState: BridgeNone})
+		want := summaryPrefix + `[{"content":"q","role":"user"}]`
+		if f == SummaryFormatCodexResponses {
+			want = summaryPrefix + `[{"type":"message","role":"user","content":[{"type":"input_text","text":"q"}]}]`
+		}
+		if err != nil || got != want {
+			t.Fatalf("format %d non-text-only system entry = %v %s", f, err, got)
+		}
+	}
+
+	// Anthropic format accepts content before role, but a system entry
+	// whose non-text block was already copied cannot be filtered then, so
+	// the projection fails (invalid_request) rather than send it.
+	_, err, s, b := runSummary(t, SourceSummaryInput{Source: provider.KindOpenAI, Format: SummaryFormatAnthropic, BridgeState: BridgeNone,
+		Conversation: newTestBody(`{"messages":[{"content":[{"type":"text","text":"a"},{"type":"tool_addition","tool":{}}],"role":"system"}]}`)})
+	if !errors.Is(err, ErrSourceSummaryInput) {
+		t.Fatalf("content-before-role system entry with tool_addition error = %v", err)
+	}
+	assertRestored(t, s, b)
+	got, err, _, _ := runSummary(t, SourceSummaryInput{Source: provider.KindOpenAI, Format: SummaryFormatAnthropic, BridgeState: BridgeNone,
+		Conversation: newTestBody(`{"messages":[{"content":[{"type":"text","text":"a"}],"role":"system"}]}`)})
+	if want := summaryPrefix + `[{"content":[{"type":"text","text":"a"}],"role":"user"}]`; err != nil || got != want {
+		t.Fatalf("content-before-role text-only system entry = %v %s", err, got)
+	}
+}
+
+// F-401 (lane D): a tool result carrying a 44 KB PNG made the Codex-source
+// summary cost 45,849 input tokens instead of about 11K, and the
+// Claude-source summary 71.7K instead of 16-17K, because the tool_result
+// travelled as escaped block JSON with the base64 bytes inside. Image and
+// document blocks, top-level or inside a tool_result, now project as the
+// fixed placeholders, so the summary request stays text-sized.
+func TestSourceSummaryProjectionOmitsMedia(t *testing.T) {
+	png := strings.Repeat("iVBORw0KGgo", 4000) // 44,000 base64 bytes
+	conv := `{"messages":[` +
+		`{"role":"user","content":"read the chart"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_9","name":"Read","input":{"file_path":"chart.png"}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9","content":[` +
+		`{"type":"text","text":"chart.png"},` +
+		`{"source":{"type":"base64","media_type":"image/png","data":"` + png + `"},"type":"image"},` +
+		`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + png + `"}}]},` +
+		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + png + `"}},` +
+		`{"type":"text","text":"what does it show?"}]}]}`
+	wantResult := `{"type":"tool_result","tool_use_id":"toolu_9","content":[{"type":"text","text":"chart.png"},{"type":"text","text":"[image omitted]"},{"type":"text","text":"[document omitted]"}]}`
+	for _, tc := range []struct {
+		format SummaryFormat
+		want   string
+	}{
+		{SummaryFormatAnthropic, `[{"content":"read the chart","role":"user"},` +
+			`{"content":[{"type":"text","text":"` + jsonEscapeForTest(`{"type":"tool_use","id":"toolu_9","name":"Read","input":{"file_path":"chart.png"}}`) + `"}],"role":"assistant"},` +
+			`{"content":[{"type":"text","text":"` + jsonEscapeForTest(wantResult) + `"},{"type":"text","text":"[image omitted]"},{"type":"text","text":"what does it show?"}],"role":"user"}]`},
+		{SummaryFormatCodexResponses, `[{"type":"message","role":"user","content":[{"type":"input_text","text":"read the chart"}]},` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + jsonEscapeForTest(`{"type":"tool_use","id":"toolu_9","name":"Read","input":{"file_path":"chart.png"}}`) + `"}]},` +
+			`{"type":"message","role":"user","content":[{"type":"input_text","text":"` + jsonEscapeForTest(wantResult) + `"},{"type":"input_text","text":"[image omitted]"},{"type":"input_text","text":"what does it show?"}]}]`},
+	} {
+		got, err, s, _ := runSummaryCap(t, SourceSummaryInput{Source: provider.KindOpenAI, Format: tc.format, Conversation: newTestBody(conv), BridgeState: BridgeNone}, 1<<20)
+		if err != nil || got != summaryPrefix+tc.want {
+			t.Fatalf("format %d = %v\n%s\nwant\n%s", tc.format, err, got, summaryPrefix+tc.want)
+		}
+		// 132 KB of base64 in, well under 1 KB of projection out.
+		if len(conv) < 130_000 || len(got) > 1024 || strings.Contains(got, "iVBOR") || strings.Contains(got, "image/png") {
+			t.Fatalf("format %d: %d-byte conversation projected to %d bytes", tc.format, len(conv), len(got))
+		}
+		if !scratchIsZero(s) {
+			t.Fatal("scratch not zeroed")
+		}
+	}
+}
+
+func runSummaryCap(t *testing.T, in SourceSummaryInput, capacity int) (string, error, *Scratch, *Builder) {
+	t.Helper()
+	s := new(Scratch)
+	b, err := NewBuilder(capacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Append([]byte(summaryPrefix)); err != nil {
+		t.Fatal(err)
+	}
+	err = ProjectSourceSummary(context.Background(), in, s, b)
+	return string(b.Bytes()), err, s, b
 }

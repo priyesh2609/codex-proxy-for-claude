@@ -95,6 +95,7 @@ func (cfg Config) validateMultiProvider() error {
 	}{
 		{"settings.max_request_body", s.MaxRequestBody, 64 << 20},
 		{"settings.protected_request_slots", int64(s.ProtectedRequestSlots), 64},
+		{"settings.count_request_slots", int64(s.CountRequestSlots), 63},
 		{"settings.max_inbound_connections", int64(s.MaxInboundConnections), 512},
 		{"anthropic.max_concurrency", int64(a.MaxConcurrency), 32},
 		{"anthropic.discovery_max_concurrency", int64(a.DiscoveryMaxConcurrency), 8},
@@ -152,6 +153,10 @@ func (cfg Config) validateMultiProvider() error {
 		{a.LocalCatalogueMaxBytes+a.DiscoveryMaxBodyBytes+65536 > a.DiscoveryMaxResponseBytes, "discovery response envelope reserve"},
 		{h.MaxMutationOverheadBytes < 2*h.MaxSummaryContentBytes+16384, "mutation overhead escape reserve"},
 		{s.MaxInboundConnections < s.ProtectedRequestSlots+a.DiscoveryMaxConcurrency+4, "inbound connection reserve"},
+		// F-203: counts hold at most count_request_slots of the protected
+		// slots; at least one must stay free of counts for inference (default
+		// 8 of 12 leaves 4).
+		{s.CountRequestSlots >= s.ProtectedRequestSlots, "count_request_slots must be below protected_request_slots"},
 	} {
 		if rule.invalid {
 			return fmt.Errorf("cross-field: %s", rule.name)

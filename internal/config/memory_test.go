@@ -37,6 +37,9 @@ func TestRetainedBufferBytesOverflowAndNoConfiguredAllocation(t *testing.T) {
 		if f.block == "anthropic" && (f.key == "local_catalogue_max_aliases" || f.key == "sse_observer_total_bytes") {
 			continue
 		}
+		if f.block == "settings" && f.key == "count_request_slots" {
+			continue // a subset of protected_request_slots: no envelope term (F-203)
+		}
 		t.Run(f.block+f.key, func(t *testing.T) {
 			c := defaultFixture(t)
 			fieldValue(&c, f.block, f.key).SetInt(math.MaxInt64)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -193,8 +194,14 @@ func TestLegacyGeneratedIDsRemainCallableButHidden(t *testing.T) {
 		if strings.Contains(listed.Body.String(), legacyID) {
 			t.Fatalf("legacy ID %q was advertised: %s", legacyID, listed.Body.String())
 		}
-		if detail := h.request(http.MethodGet, "/anthropic/v1/models/"+legacyID, nil); detail.Code != http.StatusNotFound {
+		// F-101: detail resolves what Messages routes; a hidden spelling
+		// returns the advertised record it routes to, never a cross-account one.
+		if detail := h.request(http.MethodGet, "/anthropic/v1/models/"+url.PathEscape(legacyID), nil); detail.Code != http.StatusOK ||
+			!strings.Contains(detail.Body.String(), `"id":"gpt-claude-pro-5-6-sol-normal-extended[1m]"`) || !strings.Contains(detail.Body.String(), `"max_input_tokens":872000`) {
 			t.Fatalf("legacy ID %q detail=%d body=%s", legacyID, detail.Code, detail.Body.String())
+		}
+		if detail := h.request(http.MethodGet, "/s/enterprise/anthropic/v1/models/"+url.PathEscape(legacyID), nil); detail.Code != http.StatusNotFound {
+			t.Fatalf("legacy ID %q cross-account detail=%d body=%s", legacyID, detail.Code, detail.Body.String())
 		}
 		response := h.request(http.MethodPost, "/s/pro/anthropic/v1/messages", []byte(`{"model":"`+legacyID+`","messages":[{"role":"user","content":"hi"}]}`))
 		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "legacy") {

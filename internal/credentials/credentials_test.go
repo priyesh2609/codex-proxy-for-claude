@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -380,6 +382,366 @@ func TestImportDropsUnsafePlanMetadataFromMaskedStatus(t *testing.T) {
 	if status.Plan != "" {
 		t.Fatal("unsafe plan metadata reached operator status")
 	}
+}
+
+func TestImportToleratesAdditiveCodexAuthFieldsAndPersistsOnlyTokens(t *testing.T) {
+	for _, shape := range []struct {
+		name   string
+		mutate func(string) string
+	}{
+		{"codex 0.165 shape", nil},
+		{"api key absent", func(document string) string {
+			return strings.Replace(document, `"OPENAI_API_KEY": null,`, "", 1)
+		}},
+		{"unused last_refresh changes type", func(document string) string {
+			return strings.Replace(document, `"2026-11-01T00:00:00.000000Z"`, `{"at": 1793491200}`, 1)
+		}},
+		// The folded duplicate check covers only the top level and tokens, the
+		// two objects decoded into struct fields. These keep importing.
+		{"tokens key differs in case", func(document string) string {
+			return strings.Replace(document, `"tokens": {`, `"Tokens": {`, 1)
+		}},
+		{"case-variant keys inside an unknown member", func(document string) string {
+			return strings.Replace(document, `{"version": "0.165.0"}`, `{"version": "0.165.0", "Version": "0.166.0"}`, 1)
+		}},
+		{"case-variant unknown keys inside an ignored top-level member", func(document string) string {
+			return strings.Replace(document, `{"nested": "value"}`, `{"nested": "value", "NESTED": "other"}`, 1)
+		}},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			database := openStore(t, dir)
+			manager, err := Open(ctx, database, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tokens := newCodexAuthTokens(t)
+			document := codex0165Document(tokens)
+			if shape.mutate != nil {
+				mutated := shape.mutate(document)
+				if mutated == document {
+					t.Fatal("fixture mutation did not apply")
+				}
+				document = mutated
+			}
+			source := writeSource(t, []byte(document))
+
+			status, err := manager.ImportFile(ctx, Pro, source)
+			if err != nil {
+				t.Fatalf("import of additive Codex auth fields failed: %v", err)
+			}
+			if status.Subscription != Pro || status.Status != StatusOK || status.Plan != "pro" || status.Generation != 1 {
+				t.Fatalf("unexpected imported status: subscription=%s status=%s plan=%s generation=%d", status.Subscription, status.Status, status.Plan, status.Generation)
+			}
+			if strings.Contains(fmt.Sprintf("%+v", status), "synthetic") {
+				t.Fatal("import status echoed an additive auth field")
+			}
+			gotSource, err := os.ReadFile(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotSource) != document {
+				t.Fatal("source file contents changed")
+			}
+
+			snapshot, err := manager.Snapshot(ctx, Pro)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snapshot.Destroy()
+			if string(snapshot.AccessToken) != tokens.access || string(snapshot.RefreshToken) != tokens.refresh ||
+				string(snapshot.IDToken) != tokens.id || string(snapshot.AccountID) != tokens.account {
+				t.Fatal("decrypted snapshot differs from the four imported token fields")
+			}
+
+			var envelope, schema int
+			var nonce, ciphertext []byte
+			if err := database.QueryRowContext(ctx, "SELECT envelope_version, schema_version, nonce, ciphertext FROM encrypted_credentials WHERE subscription = 'pro'").Scan(&envelope, &schema, &nonce, &ciphertext); err != nil {
+				t.Fatal(err)
+			}
+			plaintext, err := manager.decrypt(Pro, envelope, schema, nonce, ciphertext)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer zero(plaintext)
+			var stored map[string]json.RawMessage
+			if err := json.Unmarshal(plaintext, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if len(stored) != 4 {
+				t.Fatalf("stored payload has %d members, want exactly the four token fields", len(stored))
+			}
+			for _, field := range []string{"access_token", "refresh_token", "id_token", "account_id"} {
+				if _, ok := stored[field]; !ok {
+					t.Fatalf("stored payload is missing %s", field)
+				}
+			}
+			for _, leaked := range []string{"login_owner_id", "oauth_provenance", "synthetic_future_field", "last_refresh", syntheticLoginOwnerMarker, syntheticProvenanceMarker, syntheticFutureMarker} {
+				if bytes.Contains(plaintext, []byte(leaked)) {
+					t.Fatalf("stored payload persisted additive auth content %q", leaked)
+				}
+			}
+		})
+	}
+}
+
+func TestImportStillRejectsUnsafeCodexAuthShapes(t *testing.T) {
+	ctx := context.Background()
+	tokens := newCodexAuthTokens(t)
+	base := codex0165Document(tokens)
+
+	type mutation struct{ name, from, to string }
+	mutations := []mutation{
+		{"wrong auth_mode", `"auth_mode": "chatgpt"`, `"auth_mode": "apikey"`},
+		{"auth_mode differs in case", `"auth_mode": "chatgpt"`, `"auth_mode": "ChatGPT"`},
+		{"auth_mode missing", `"auth_mode": "chatgpt",`, ``},
+		{"auth_mode null", `"auth_mode": "chatgpt"`, `"auth_mode": null`},
+		{"auth_mode not a string", `"auth_mode": "chatgpt"`, `"auth_mode": 1`},
+		{"api key present", `"OPENAI_API_KEY": null`, `"OPENAI_API_KEY": "sk-synthetic-not-a-key"`},
+		{"api key empty string", `"OPENAI_API_KEY": null`, `"OPENAI_API_KEY": ""`},
+		{"api key object", `"OPENAI_API_KEY": null`, `"OPENAI_API_KEY": {}`},
+		{"api key false", `"OPENAI_API_KEY": null`, `"OPENAI_API_KEY": false`},
+		{"duplicate top-level key", `"auth_mode": "chatgpt",`, `"auth_mode": "chatgpt", "auth_mode": "chatgpt",`},
+		{"duplicate api key hiding a value", `"OPENAI_API_KEY": null`, `"OPENAI_API_KEY": "sk-synthetic-not-a-key", "OPENAI_API_KEY": null`},
+		{"duplicate tokens object", `"last_refresh":`, `"tokens": {}, "last_refresh":`},
+		{"duplicate token key", `"refresh_token": "` + tokens.refresh + `",`, `"refresh_token": "` + tokens.refresh + `", "refresh_token": "` + tokens.refresh + `",`},
+		{"duplicate login_owner_id", `"login_owner_id": "`, `"login_owner_id": "other", "login_owner_id": "`},
+		{"duplicate key inside oauth_provenance", `{"version": "0.165.0"}`, `{"version": "0.165.0", "version": "0.166.0"}`},
+		{"duplicate key inside unknown top-level field", `{"nested": "value"}`, `{"nested": "value", "nested": "other"}`},
+		// encoding/json matches member names to struct fields with Unicode
+		// case folding, so a later case-variant key overwrites the field an
+		// earlier key set. Each case below imported before the folded
+		// duplicate check existed.
+		{"api key hidden by lower-case duplicate", `"OPENAI_API_KEY": null`, `"OPENAI_API_KEY": "sk-synthetic-not-a-key", "openai_api_key": null`},
+		{"api key hidden by Kelvin-sign duplicate", `"OPENAI_API_KEY": null`, "\"OPENAI_API_KEY\": \"sk-synthetic-not-a-key\", \"OPENAI_API_KEY\": null"},
+		{"api key hidden by escaped Kelvin-sign duplicate", `"OPENAI_API_KEY": null`, `"OPENAI_API_KEY": "sk-synthetic-not-a-key", "OPENAI_API_KEY": null`},
+		{"auth_mode overridden by case-variant duplicate", `"auth_mode": "chatgpt"`, `"auth_mode": "apikey", "Auth_Mode": "chatgpt"`},
+		{"tokens overridden by upper-case duplicate", `"last_refresh":`, `"TOKENS": {"access_token": "a2"}, "last_refresh":`},
+		{"token key overridden by case-variant duplicate", `"access_token": "` + tokens.access + `",`, `"access_token": "` + tokens.access + `", "ACCESS_TOKEN": "a2",`},
+		{"token key overridden by Kelvin-sign duplicate", `"access_token": "` + tokens.access + `",`, `"access_token": "` + tokens.access + `", "access_toKen": "a2",`},
+		{"token key overridden by long-s duplicate", `"access_token": "` + tokens.access + `",`, "\"access_token\": \"" + tokens.access + "\", \"acceſſ_token\": \"a2\","},
+		{"case-variant duplicate inside case-variant tokens key", `"tokens": {`, `"Tokens": {"Refresh_Token": "r2",`},
+	}
+	for _, token := range []struct{ name, value string }{
+		{"access_token", tokens.access},
+		{"refresh_token", tokens.refresh},
+		{"id_token", tokens.id},
+		{"account_id", tokens.account},
+	} {
+		field := `"` + token.name + `": "` + token.value + `"`
+		mutations = append(mutations,
+			mutation{token.name + " missing", field + ",", ""},
+			mutation{token.name + " empty", field, `"` + token.name + `": ""`},
+			mutation{token.name + " whitespace only", field, `"` + token.name + `": "  "`},
+			mutation{token.name + " contains space", field, `"` + token.name + `": "` + token.value + ` x"`},
+			mutation{token.name + " contains tab", field, `"` + token.name + `": "` + token.value + `\tx"`},
+			mutation{token.name + " contains newline", field, `"` + token.name + `": "` + token.value + `\nx"`},
+			mutation{token.name + " contains carriage return", field, `"` + token.name + `": "` + token.value + `\rx"`},
+			mutation{token.name + " not a string", field, `"` + token.name + `": 12345`},
+			mutation{token.name + " null", field, `"` + token.name + `": null`},
+		)
+	}
+	documents := make(map[string]string, len(mutations)+9)
+	for _, m := range mutations {
+		mutated := strings.Replace(base, m.from, m.to, 1)
+		if mutated == base {
+			t.Fatalf("%s: fixture mutation did not apply", m.name)
+		}
+		documents[m.name] = mutated
+	}
+	documents["top-level array"] = "[" + base + "]"
+	documents["top-level null"] = "null"
+	documents["tokens null"] = `{"auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": null}`
+	documents["tokens array"] = `{"auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": []}`
+	documents["tokens missing"] = `{"auth_mode": "chatgpt", "OPENAI_API_KEY": null}`
+	documents["trailing value"] = base + " {}"
+	documents["trailing garbage"] = base + "x"
+	documents["truncated"] = base[:len(base)-1]
+	documents["empty"] = ""
+
+	secrets := []string{tokens.access, tokens.refresh, tokens.id, tokens.account}
+	for name, document := range documents {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			database := openStore(t, dir)
+			manager, err := Open(ctx, database, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = manager.ImportFile(ctx, Pro, writeSource(t, []byte(document)))
+			if !errors.Is(err, ErrInvalidCredential) {
+				t.Fatalf("import error = %v, want invalid credential", err)
+			}
+			for _, secret := range secrets {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatal("import error disclosed credential material")
+				}
+			}
+			if _, err := manager.Snapshot(ctx, Pro); !errors.Is(err, ErrNotImported) {
+				t.Fatalf("rejected import left a credential row: %v", err)
+			}
+		})
+	}
+}
+
+// TestFoldJSONKeyMatchesEncodingJSONFieldMatching pins foldJSONKey to the
+// decoder it guards: a member name reaches a tagged struct field exactly when
+// it folds to the same key as the tag.
+func TestFoldJSONKeyMatchesEncodingJSONFieldMatching(t *testing.T) {
+	fields := []string{"auth_mode", "OPENAI_API_KEY", "tokens", "access_token", "refresh_token", "id_token", "account_id"}
+	var candidates []string
+	for _, field := range fields {
+		candidates = append(candidates,
+			field,
+			strings.ToLower(field),
+			strings.ToUpper(field),
+			strings.ToUpper(field[:1])+field[1:],
+			strings.NewReplacer("k", "K", "K", "K").Replace(field), // Kelvin sign
+			strings.NewReplacer("s", "ſ", "S", "ſ").Replace(field), // long s
+			strings.ReplaceAll(field, "_", "-"),
+			strings.ReplaceAll(field, "_", ""),
+			field+" ",
+			field[:len(field)-1],
+		)
+	}
+	candidates = append(candidates, "ŧokens", "tokens\u0000", "")
+	for _, field := range fields {
+		structType := reflect.StructOf([]reflect.StructField{{
+			Name: "F",
+			Type: reflect.TypeOf(0),
+			Tag:  reflect.StructTag(`json:"` + field + `"`),
+		}})
+		for _, candidate := range candidates {
+			name, err := json.Marshal(candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := reflect.New(structType)
+			if err := json.Unmarshal([]byte(`{`+string(name)+`: 1}`), target.Interface()); err != nil {
+				t.Fatal(err)
+			}
+			decoded := target.Elem().Field(0).Int() == 1
+			folded := foldJSONKey(candidate) == foldJSONKey(field)
+			if decoded != folded {
+				t.Errorf("member %q into field %q: encoding/json matched=%v, foldJSONKey matched=%v", candidate, field, decoded, folded)
+			}
+			if folded != strings.EqualFold(candidate, field) {
+				t.Errorf("member %q into field %q: foldJSONKey disagrees with strings.EqualFold", candidate, field)
+			}
+		}
+	}
+}
+
+func TestImportByteLimitAppliesToAdditiveCodexAuthFields(t *testing.T) {
+	ctx := context.Background()
+	tokens := newCodexAuthTokens(t)
+	base := codex0165Document(tokens)
+	padded := func(size int) []byte {
+		prefix := `{"synthetic_padding": "`
+		suffix := `",` + strings.TrimPrefix(base, "{")
+		return []byte(prefix + strings.Repeat("a", size-len(prefix)-len(suffix)) + suffix)
+	}
+	for _, size := range []int{maxAuthBytes, maxAuthBytes + 1} {
+		dir := t.TempDir()
+		database := openStore(t, dir)
+		manager, err := Open(ctx, database, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		document := padded(size)
+		if len(document) != size {
+			t.Fatalf("padded fixture is %d bytes, want %d", len(document), size)
+		}
+		_, err = manager.ImportFile(ctx, Pro, writeSource(t, document))
+		if size <= maxAuthBytes && err != nil {
+			t.Fatalf("import at the byte limit failed: %v", err)
+		}
+		if size > maxAuthBytes {
+			if err == nil {
+				t.Fatal("import above the byte limit succeeded")
+			}
+			if _, err := manager.Snapshot(ctx, Pro); !errors.Is(err, ErrNotImported) {
+				t.Fatalf("oversize import left a credential row: %v", err)
+			}
+		}
+	}
+}
+
+func TestImportRejectsNonRegularCodexAuthSources(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	database := openStore(t, dir)
+	manager, err := Open(ctx, database, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document := []byte(codex0165Document(newCodexAuthTokens(t)))
+	target := writeSource(t, document)
+	link := filepath.Join(t.TempDir(), "link.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{"symlink": link, "directory": t.TempDir()} {
+		if _, err := manager.ImportFile(ctx, Pro, path); err == nil {
+			t.Fatalf("%s source was imported", name)
+		}
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, document) {
+		t.Fatal("symlink target changed")
+	}
+	if _, err := manager.Snapshot(ctx, Pro); !errors.Is(err, ErrNotImported) {
+		t.Fatalf("rejected source left a credential row: %v", err)
+	}
+}
+
+// Markers for the inert values of the additive auth.json members. None of them
+// may reach the encrypted payload or any status output.
+const (
+	syntheticLoginOwnerMarker = "synthetic-login-owner-marker"
+	syntheticProvenanceMarker = "synthetic-oauth-provenance-marker"
+	syntheticFutureMarker     = "synthetic-future-field-marker"
+)
+
+type codexAuthTokens struct {
+	access, refresh, id, account string
+}
+
+func newCodexAuthTokens(t *testing.T) codexAuthTokens {
+	t.Helper()
+	claims, err := json.Marshal(map[string]any{
+		"https://api.openai.com/auth": map[string]string{"chatgpt_plan_type": "pro"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return codexAuthTokens{
+		access:  base64.RawURLEncoding.EncodeToString(randomBytes(t, 32)),
+		refresh: base64.RawURLEncoding.EncodeToString(randomBytes(t, 32)),
+		id:      "x." + base64.RawURLEncoding.EncodeToString(claims) + ".y",
+		account: base64.RawURLEncoding.EncodeToString(randomBytes(t, 24)),
+	}
+}
+
+// codex0165Document is a synthetic auth.json shaped like the file Codex CLI
+// 0.165 writes (tokens.login_owner_id and tokens.oauth_provenance are additive
+// members), plus one unknown top-level member standing in for a later client's
+// additions. Every value is random or an inert marker.
+func codex0165Document(tokens codexAuthTokens) string {
+	return `{
+  "auth_mode": "chatgpt",
+  "OPENAI_API_KEY": null,
+  "tokens": {
+    "id_token": "` + tokens.id + `",
+    "access_token": "` + tokens.access + `",
+    "refresh_token": "` + tokens.refresh + `",
+    "account_id": "` + tokens.account + `",
+    "login_owner_id": "` + syntheticLoginOwnerMarker + `",
+    "oauth_provenance": {"source": "` + syntheticProvenanceMarker + `", "client": {"version": "0.165.0"}, "steps": [{"kind": "browser"}]}
+  },
+  "last_refresh": "2026-11-01T00:00:00.000000Z",
+  "synthetic_future_field": {"marker": "` + syntheticFutureMarker + `", "items": [1, true, null, {"nested": "value"}]}
+}`
 }
 
 func openStore(t *testing.T, dir string) *store.Store {

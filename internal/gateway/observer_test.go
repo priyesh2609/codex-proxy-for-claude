@@ -404,7 +404,7 @@ func TestObserverHandoffDiagnosticsCoversEveryReport(t *testing.T) {
 	outcomes := []transition.HandoffOutcome{transition.HandoffNotNeeded, transition.HandoffGenerated, transition.HandoffReused,
 		transition.HandoffDisabled, transition.HandoffFailedOpen}
 	failures := []transition.HandoffFailure{transition.HandoffFailureNone, transition.HandoffFailureTimeout,
-		transition.HandoffFailureCapacity, transition.HandoffFailureInvalidOutput, transition.HandoffFailureCredentialMissing,
+		transition.HandoffFailureCapacity, transition.HandoffFailureInvalidOutput, transition.HandoffFailureInvalidRequest, transition.HandoffFailureCredentialMissing,
 		transition.HandoffFailureProvider, transition.HandoffFailureAnchorMissing, transition.HandoffFailureAnchorMismatch,
 		transition.HandoffFailureEvicted, transition.HandoffFailureCanceled}
 	for _, d := range directions {

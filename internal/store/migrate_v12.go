@@ -289,9 +289,12 @@ const (
 'https://api.anthropic.com/v1/messages', 'https://api.anthropic.com/v1/messages/count_tokens',
 'https://api.anthropic.com/v1/models', 'https://api.anthropic.com/v1/models/{model}'`
 	// migration12LegacyDiagnostics is the closed vocabulary legacy rows can
-	// hold; it equals the meter's Diagnostic* constants at schema 11.
+	// hold: the meter's Diagnostic* constants at schema 11, plus
+	// dropped_system_block (F-304), which a v1 binary with the F-304 backport
+	// writes while its database stays at schema 11. Without it, one such row
+	// stops gateway startup with "request_log diagnostics=1" (R2-2).
 	migration12LegacyDiagnostics = `'dropped_document', 'dropped_redacted_thinking', 'dropped_cache_control',
-'thinking_continuity_miss', 'unknown_response_event', 'image_unsupported'`
+'thinking_continuity_miss', 'unknown_response_event', 'image_unsupported', 'dropped_system_block'`
 )
 
 type migration12Check struct {

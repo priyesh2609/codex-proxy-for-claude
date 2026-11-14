@@ -821,6 +821,24 @@ func TestSwitchSummaryErrorClassification(t *testing.T) {
 		{provider.Error("summary_transport_failed"), HandoffFailureProvider},
 		{errors.New("other"), HandoffFailureProvider},
 		{context.DeadlineExceeded, HandoffFailureTimeout},
+		// F-201/F-104: the summary request could not be built from the
+		// incoming conversation, so the source provider was never called.
+		// These used to be reported as "provider".
+		{ErrSourceSummaryInput, HandoffFailureInvalidRequest},
+		{fmt.Errorf("wrapped: %w", ErrSourceSummaryInput), HandoffFailureInvalidRequest},
+		{provider.Error("summary_input_invalid"), HandoffFailureInvalidRequest},
+		{provider.Error("summary_request_too_large"), HandoffFailureInvalidRequest},
+		{ErrLegacyThinkingProvenanceUnavailable, HandoffFailureInvalidRequest},
+		{ErrBuilderOverflow, HandoffFailureInvalidRequest},
+		{ErrScanSyntax, HandoffFailureInvalidRequest},
+		{ErrScanDuplicateKey, HandoffFailureInvalidRequest},
+		{ErrScanDepth, HandoffFailureInvalidRequest},
+		{ErrScanObjectMembers, HandoffFailureInvalidRequest},
+		{ErrScanTotalMembers, HandoffFailureInvalidRequest},
+		{ErrScanUTF8, HandoffFailureInvalidRequest},
+		{ErrScanControl, HandoffFailureInvalidRequest},
+		{ErrScanOffset, HandoffFailureInvalidRequest},
+		{ErrScanRead, HandoffFailureInvalidRequest},
 	} {
 		h := newCoord(t)
 		h.mustCommit(h.input(sessA, "key-1", anthropicTarget("claude-a"), conv("claude-a", user("one"))))
