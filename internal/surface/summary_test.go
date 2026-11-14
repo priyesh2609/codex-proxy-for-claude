@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -74,11 +76,19 @@ func (r *readerBody) Len() int          { return len(r.b) }
 func (r *readerBody) Reader() io.Reader { return bytes.NewReader(r.b) }
 func (r *readerBody) Clone() []byte     { return append([]byte(nil), r.b...) }
 
+// summaryFrames streams each item of output as its own
+// response.output_item.done event, as the Codex backend does, followed by a
+// terminal event whose output array is empty (the backend never populates it).
 func summaryFrames(output string, status string, usage string) []codex.Frame {
-	return []codex.Frame{
-		{Event: "response.output_item.done", Data: []byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"r","type":"reasoning","summary":[{"type":"summary_text","text":"hidden-reasoning"}]}}`)},
-		{Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"id":"resp","status":"` + status + `","output":` + output + `,"usage":` + usage + `}}`)},
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(output), &items); err != nil {
+		panic(err)
 	}
+	frames := make([]codex.Frame, 0, len(items)+1)
+	for i, item := range items {
+		frames = append(frames, codex.Frame{Event: "response.output_item.done", Data: []byte(`{"type":"response.output_item.done","output_index":` + strconv.Itoa(i) + `,"item":` + string(item) + `}`)})
+	}
+	return append(frames, codex.Frame{Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"id":"resp","status":"` + status + `","output":[],"usage":` + usage + `}}`)})
 }
 
 func messageItem(texts ...string) string {
@@ -241,7 +251,7 @@ func TestCodexSummaryBoundsCapacityAndCancellation(t *testing.T) {
 	}
 	in = codexSummaryInput(credentials.Pro, nil)
 	in.MaxContentBytes = 4000
-	if res, err := gen.Generate(context.Background(), in); err == nil || res.Body != nil || res.Usage == nil {
+	if res, err := gen.Generate(context.Background(), in); err == nil || res.Body != nil || res.Usage != nil {
 		t.Fatalf("content overflow: %v %+v", err, res)
 	}
 	calls := len(f.bodies[credentials.Pro])
@@ -350,7 +360,8 @@ func TestCodexSummaryReadsStreamedOutputItems(t *testing.T) {
 		ok     bool
 	}{
 		{"reasoning, split message, reasoning", []codex.Frame{done(reasoningItem), done(messageItem(codexSummaryDoc[:half], codexSummaryDoc[half:])), done(`{"id":"r2","type":"reasoning","summary":[]}`), terminal("completed")}, true},
-		{"populated terminal stays authoritative", []codex.Frame{done(msg), {Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"status":"completed","output":[` + msg + `],"usage":` + summaryUsage + `}}`)}}, true},
+		{"populated terminal output is ignored", []codex.Frame{done(msg), {Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"status":"completed","output":[` + messageItem("ignored") + `,` + call + `],"usage":` + summaryUsage + `}}`)}}, true},
+		{"terminal output never supplies the message", []codex.Frame{done(reasoningItem), {Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"status":"completed","output":[` + msg + `],"usage":` + summaryUsage + `}}`)}}, false},
 		{"two messages", []codex.Frame{done(msg), done(strings.Replace(msg, `"id":"m"`, `"id":"m2"`, 1)), terminal("completed")}, false},
 		{"function call before the message", []codex.Frame{done(call), done(msg), terminal("completed")}, false},
 		{"function call after the message", []codex.Frame{done(msg), done(call), terminal("completed")}, false},
@@ -362,7 +373,6 @@ func TestCodexSummaryReadsStreamedOutputItems(t *testing.T) {
 		{"unknown item", []codex.Frame{done(`{"id":"w","type":"web_search_call"}`), done(msg), terminal("completed")}, false},
 		{"duplicate item key", []codex.Frame{{Event: "response.output_item.done", Data: []byte(`{"type":"response.output_item.done","item":` + msg + `,"item":` + msg + `}`)}, terminal("completed")}, false},
 		{"incomplete terminal", []codex.Frame{done(msg), terminal("incomplete")}, false},
-		{"content over the bound", []codex.Frame{done(messageItem(strings.Repeat("x", 70000))), terminal("completed")}, false},
 		{"streamed function call, populated terminal", []codex.Frame{done(call), {Event: "response.completed", Data: []byte(`{"type":"response.completed","response":{"status":"completed","output":[` + msg + `],"usage":` + summaryUsage + `}}`)}}, false},
 	}
 	for _, tc := range cases {
@@ -409,4 +419,163 @@ func TestCodexSummaryZeroesRequestBuilder(t *testing.T) {
 	if !bytes.Equal(sent, make([]byte, len(sent))) {
 		t.Fatalf("summary request builder not zeroed after Generate: %d of %d bytes non-zero", len(sent)-bytes.Count(sent, []byte{0}), len(sent))
 	}
+}
+
+// goldenSummaryText is a fenced handoff document of about 4 KB, the size the
+// spec's amplification figure was observed at.
+func goldenSummaryText() string {
+	facts := make([]string, 12)
+	for i := range facts {
+		facts[i] = fmt.Sprintf("%q", fmt.Sprintf("fact %02d: %s", i, strings.Repeat("the gateway keeps subscriptions isolated ", 6)))
+	}
+	doc := `{"version":1,"objective":"` + strings.Repeat("finish the handoff work ", 40) + `","established_facts":[` + strings.Join(facts, ",") +
+		`],"decisions":["stream"],"constraints":[],"completed_work":[],"relevant_identifiers":["S113"],"tool_and_artifact_state":[],"unresolved_issues":[],"next_actions":["verify"]}`
+	return "```json\n" + doc + "\n```"
+}
+
+// goldenSummaryStream is the event sequence the Codex backend sends for one
+// summary: lifecycle events, a reasoning item, one per-token
+// response.output_text.delta per 4 bytes of text (each repeating the item
+// envelope), the text again in output_text.done, content_part.done, and
+// output_item.done, and a terminal event whose output array is empty.
+func goldenSummaryStream(text, terminal string) []codex.Frame {
+	seq := 0
+	frame := func(event, body string) codex.Frame {
+		seq++
+		return codex.Frame{Event: event, Data: []byte(`{"type":"` + event + `","sequence_number":` + strconv.Itoa(seq) + `,` + body + `}`)}
+	}
+	quoted, _ := json.Marshal(text)
+	msgItem := `{"id":"msg_0123456789abcdef","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":` + string(quoted) + `}],"role":"assistant"}`
+	frames := []codex.Frame{
+		frame("response.created", `"response":{"id":"resp","object":"response","status":"in_progress","output":[],"usage":null}`),
+		frame("response.in_progress", `"response":{"id":"resp","object":"response","status":"in_progress","output":[],"usage":null}`),
+		frame("response.output_item.added", `"output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}`),
+		frame("response.output_item.done", `"output_index":0,"item":`+reasoningItem),
+		frame("response.output_item.added", `"output_index":1,"item":{"id":"msg_0123456789abcdef","type":"message","status":"in_progress","content":[],"role":"assistant"}`),
+		frame("response.content_part.added", `"item_id":"msg_0123456789abcdef","output_index":1,"content_index":0,"part":{"type":"output_text","annotations":[],"logprobs":[],"text":""}`),
+	}
+	for i := 0; i < len(text); i += 4 {
+		token, _ := json.Marshal(text[i:min(i+4, len(text))])
+		frames = append(frames, frame("response.output_text.delta", `"item_id":"msg_0123456789abcdef","output_index":1,"content_index":0,"delta":`+string(token)+`,"logprobs":[],"obfuscation":"q7Rk2PzX9w"`))
+	}
+	frames = append(frames,
+		frame("response.output_text.done", `"item_id":"msg_0123456789abcdef","output_index":1,"content_index":0,"text":`+string(quoted)+`,"logprobs":[]`),
+		frame("response.content_part.done", `"item_id":"msg_0123456789abcdef","output_index":1,"content_index":0,"part":{"type":"output_text","annotations":[],"logprobs":[],"text":`+string(quoted)+`}`),
+		frame("response.output_item.done", `"output_index":1,"item":`+msgItem),
+		frame(terminal, `"response":{"id":"resp","object":"response","status":"`+strings.TrimPrefix(terminal, "response.")+`","output":[],"usage":`+summaryUsage+`}`),
+	)
+	return frames
+}
+
+func frameBytes(frames []codex.Frame) (largest, total int) {
+	for _, frame := range frames {
+		size := len(frame.Event) + len(frame.Data)
+		largest, total = max(largest, size), total+size
+	}
+	return largest, total
+}
+
+func runSummaryStream(t *testing.T, frames []codex.Frame, maxResponse, maxContent int) (transition.SummaryResult, error) {
+	t.Helper()
+	f := newSummaryFixture(t)
+	f.frames = func() []codex.Frame {
+		cloned := make([]codex.Frame, len(frames))
+		for i, frame := range frames {
+			cloned[i] = codex.Frame{Event: frame.Event, Data: append([]byte(nil), frame.Data...)}
+		}
+		return cloned
+	}
+	in := codexSummaryInput(credentials.Pro, nil)
+	in.MaxResponseBytes, in.MaxContentBytes = maxResponse, maxContent
+	return surface.NewCodexSummaryGenerator(f.handler).Generate(context.Background(), in)
+}
+
+// The golden stream is far larger than max_summary_response_bytes in total
+// (the per-token deltas repeat the text), yet every event fits it, the
+// processed total fits 128x it, and the fenced text fits the content bound.
+func TestCodexSummaryGoldenSSEStream(t *testing.T) {
+	text := goldenSummaryText()
+	frames := goldenSummaryStream(text, "response.completed")
+	largest, total := frameBytes(frames)
+	if len(text) < 4000 || total < 40*len(text) || total <= largest*8 {
+		t.Fatalf("fixture: text=%d largest=%d total=%d is not a realistic amplified stream", len(text), largest, total)
+	}
+	t.Logf("text=%d bytes, %d events, largest event=%d bytes, stream=%d bytes", len(text), len(frames), largest, total)
+	res, err := runSummaryStream(t, frames, largest, len(text))
+	if err != nil || string(res.Body) != text {
+		t.Fatalf("golden stream: err=%v body=%d bytes", err, len(res.Body))
+	}
+	if res.Usage == nil || res.Usage.Input != 50 || res.Usage.Output != 9 || res.Usage.Status != 200 {
+		t.Fatalf("usage = %+v", res.Usage)
+	}
+	// A non-completed terminal after a valid stream still returns usage.
+	for _, terminal := range []string{"response.incomplete", "response.failed"} {
+		res, err := runSummaryStream(t, goldenSummaryStream(text, terminal), largest, len(text))
+		if !errors.Is(err, surface.ErrSummaryOutput) || res.Body != nil || res.Usage == nil || res.Usage.Input != 50 {
+			t.Fatalf("%s: err=%v body=%q usage=%+v, want summary_output_invalid with usage", terminal, err, res.Body, res.Usage)
+		}
+	}
+}
+
+// Each bound, exceeded by one byte, fails before the terminal event arrives,
+// so no usage is observed.
+func TestCodexSummaryStreamBoundsOneByteOverflow(t *testing.T) {
+	text := goldenSummaryText()
+	frames := goldenSummaryStream(text, "response.completed")
+	largest, _ := frameBytes(frames)
+	wantNoUsage := func(name string, res transition.SummaryResult, err error) {
+		t.Helper()
+		if !errors.Is(err, surface.ErrSummaryOutput) || res.Body != nil || res.Usage != nil {
+			t.Fatalf("%s: err=%v body=%d usage=%+v, want summary_output_invalid without usage", name, err, len(res.Body), res.Usage)
+		}
+	}
+	// Per-event: the largest event (a non-terminal output_item.done) is one
+	// byte over.
+	res, err := runSummaryStream(t, frames, largest-1, len(text))
+	wantNoUsage("per-event", res, err)
+
+	// Content: the fence bytes count, so one byte short of the fenced text
+	// fails although the unfenced document would fit.
+	res, err = runSummaryStream(t, frames, largest, len(text)-1)
+	wantNoUsage("content", res, err)
+
+	// Processed stream: pad with delta events (each within the per-event
+	// bound) so the events before the terminal total exactly 128 x max,
+	// then one byte more.
+	const maxEvent = 4096
+	small := goldenSummaryStream(`{"version":1,"objective":"ship","established_facts":[],"decisions":[],"constraints":[],"completed_work":[],"relevant_identifiers":[],"tool_and_artifact_state":[],"unresolved_issues":[],"next_actions":[]}`, "response.completed")
+	body, terminal := small[:len(small)-1], small[len(small)-1]
+	padded := func(target int) []codex.Frame {
+		_, used := frameBytes(body)
+		out := append([]codex.Frame(nil), body...)
+		const event = "response.output_text.delta"
+		empty := len(event) + len(`{"type":"response.output_text.delta","delta":""}`)
+		for remaining := target - used; remaining > 0; {
+			n := min(remaining, maxEvent) - empty
+			if n < 0 {
+				t.Fatalf("padding remainder %d is below one event", remaining)
+			}
+			if remaining-(n+empty) > 0 && remaining-(n+empty) < empty {
+				n -= empty // leave room for one more whole event
+			}
+			out = append(out, codex.Frame{Event: event, Data: []byte(`{"type":"response.output_text.delta","delta":"` + strings.Repeat("x", n) + `"}`)})
+			remaining -= n + empty
+		}
+		return append(out, terminal)
+	}
+	limit := 128 * maxEvent
+	_, termSize := frameBytes([]codex.Frame{terminal})
+	exact := padded(limit - termSize)
+	if _, total := frameBytes(exact); total != limit {
+		t.Fatalf("fixture: exact stream is %d bytes, want %d", total, limit)
+	}
+	if res, err := runSummaryStream(t, exact, maxEvent, 1024); err != nil || res.Usage == nil {
+		t.Fatalf("processed stream at the bound: err=%v usage=%+v", err, res.Usage)
+	}
+	over := padded(limit + 1)
+	if _, total := frameBytes(over[:len(over)-1]); total != limit+1 {
+		t.Fatalf("fixture: pre-terminal stream is %d bytes, want %d", total, limit+1)
+	}
+	res, err = runSummaryStream(t, over, maxEvent, 1024)
+	wantNoUsage("processed stream", res, err)
 }

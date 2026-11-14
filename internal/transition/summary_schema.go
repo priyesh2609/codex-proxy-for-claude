@@ -153,3 +153,33 @@ func trimJSONSpace(b []byte) []byte {
 	}
 	return b
 }
+
+// Target bridge block framing: {"type":"text","text":"<escaped prologue,
+// summary, epilogue>"}. The summary validator admits only text whose
+// shortest escaping (quote, backslash, tab, CR, LF as two bytes; every other
+// byte raw) at most doubles it, so a validated summary of n bytes yields a
+// block of at most bridgeBlockFixed + 2n bytes.
+const (
+	bridgeBlockOpen  = `{"type":"text","text":"`
+	bridgeBlockClose = `"}`
+)
+
+var bridgeBlockFixed = len(bridgeBlockOpen) + escapedTextLen(targetBridgePrologue) +
+	escapedTextLen(targetBridgeEpilogue) + len(bridgeBlockClose)
+
+// escapedTextLen is the encoded length of p under the mutator's escaping.
+func escapedTextLen[T string | []byte](p T) int {
+	n := 0
+	for i := 0; i < len(p); i++ {
+		n += escapedLen(p[i])
+	}
+	return n
+}
+
+// bridgeBlockLen is the exact encoded size of the bridge block for doc.
+func bridgeBlockLen(doc []byte) int { return bridgeBlockFixed + escapedTextLen(doc) }
+
+// BridgeBlockBound is the maximum encoded bridge block size for a validated
+// summary of n bytes; handoff.max_mutation_overhead_bytes must cover it plus
+// the string-content container growth (see targetStringWrapBytes).
+func BridgeBlockBound(n int) int { return bridgeBlockFixed + 2*n }

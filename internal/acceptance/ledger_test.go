@@ -22,7 +22,7 @@ func TestConsumeArmDurablyPreventsRerunWithoutStoringNonce(t *testing.T) {
 	armPath := writeArm(t, dataDir, ScenarioEnterprisePinned, testStartupID, testArmNonce)
 	state := RuntimeState{StartupID: testStartupID, ProRPMLimit: 99, ProRPMUsed: 37}
 
-	if err := ConsumeArm(dataDir, armPath, ScenarioEnterprisePinned, state); err != nil {
+	if err := consumeHistoricalArm(dataDir, armPath, ScenarioEnterprisePinned, state); err != nil {
 		t.Fatalf("ConsumeArm: %v", err)
 	}
 	if _, err := os.Lstat(armPath); !errors.Is(err, os.ErrNotExist) {
@@ -51,7 +51,7 @@ func TestConsumeArmDurablyPreventsRerunWithoutStoringNonce(t *testing.T) {
 	}
 
 	secondArm := writeArm(t, dataDir, ScenarioEnterprisePinned, testStartupID, strings.Repeat("ab", 32))
-	err = ConsumeArm(dataDir, secondArm, ScenarioEnterprisePinned, state)
+	err = consumeHistoricalArm(dataDir, secondArm, ScenarioEnterprisePinned, state)
 	assertErrorCode(t, err, ErrorAlreadyRun)
 }
 
@@ -61,8 +61,8 @@ func TestTargetedEnterpriseRetryHasAnIndependentOneShotLedger(t *testing.T) {
 	state := RuntimeState{StartupID: testStartupID}
 	for _, scenario := range []Scenario{ScenarioEnterprisePinned, ScenarioEnterprisePinnedRetry} {
 		armPath := writeArm(t, dataDir, scenario, testStartupID, strings.Repeat("ab", 32))
-		if err := ConsumeArm(dataDir, armPath, scenario, state); err != nil {
-			t.Fatalf("ConsumeArm(%s): %v", scenario, err)
+		if err := consumeHistoricalArm(dataDir, armPath, scenario, state); err != nil {
+			t.Fatalf("consumeHistoricalArm(%s): %v", scenario, err)
 		}
 		if _, err := os.Stat(filepath.Join(dataDir, acceptanceLedgerDirectory, string(scenario)+".json")); err != nil {
 			t.Fatalf("ledger(%s): %v", scenario, err)
@@ -74,7 +74,7 @@ func TestTargetedEnterpriseRetryRequiresOriginalAttemptLedger(t *testing.T) {
 	t.Parallel()
 	dataDir := privateDirectory(t)
 	armPath := writeArm(t, dataDir, ScenarioEnterprisePinnedRetry, testStartupID, testArmNonce)
-	err := ConsumeArm(dataDir, armPath, ScenarioEnterprisePinnedRetry, RuntimeState{StartupID: testStartupID})
+	err := consumeHistoricalArm(dataDir, armPath, ScenarioEnterprisePinnedRetry, RuntimeState{StartupID: testStartupID})
 	assertErrorCode(t, err, ErrorArming)
 	if _, statErr := os.Stat(filepath.Join(dataDir, acceptanceLedgerDirectory, string(ScenarioEnterprisePinnedRetry)+".json")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("retry without original attempt created a ledger: %v", statErr)
@@ -144,7 +144,7 @@ func TestTargetedEnterpriseRetryRejectsMalformedOriginalLedger(t *testing.T) {
 			}
 			test.mutate(t, ledgerDir, originalPath)
 			armPath := writeArm(t, dataDir, ScenarioEnterprisePinnedRetry, testStartupID, testArmNonce)
-			err := ConsumeArm(dataDir, armPath, ScenarioEnterprisePinnedRetry, RuntimeState{StartupID: testStartupID})
+			err := consumeHistoricalArm(dataDir, armPath, ScenarioEnterprisePinnedRetry, RuntimeState{StartupID: testStartupID})
 			assertErrorCode(t, err, ErrorArming)
 		})
 	}
@@ -167,7 +167,7 @@ func TestConsumeArmUsesExclusiveCreationUnderConcurrency(t *testing.T) {
 			defer finished.Done()
 			ready.Done()
 			<-start
-			if err := ConsumeArm(dataDir, armPath, ScenarioEnterprisePinned, state); err == nil {
+			if err := consumeHistoricalArm(dataDir, armPath, ScenarioEnterprisePinned, state); err == nil {
 				successes.Add(1)
 			} else {
 				failures.Add(1)
@@ -211,7 +211,7 @@ func TestConsumeArmRejectsInvalidOrMismatchedArmingWithoutLedger(t *testing.T) {
 			if err := os.WriteFile(armPath, body, test.mode); err != nil {
 				t.Fatal(err)
 			}
-			err = ConsumeArm(dataDir, armPath, test.scenario, test.state)
+			err = consumeHistoricalArm(dataDir, armPath, test.scenario, test.state)
 			assertErrorCode(t, err, ErrorArming)
 			if _, statErr := os.Stat(filepath.Join(dataDir, acceptanceLedgerDirectory, string(test.scenario)+".json")); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("invalid arm created ledger: %v", statErr)
@@ -230,7 +230,7 @@ func TestConsumeArmRejectsSymlinkDuplicateFieldsAndLedgerDirectoryArm(t *testing
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
-		assertErrorCode(t, ConsumeArm(dataDir, link, ScenarioEnterprisePinned, state), ErrorArming)
+		assertErrorCode(t, consumeHistoricalArm(dataDir, link, ScenarioEnterprisePinned, state), ErrorArming)
 	})
 	t.Run("duplicate field", func(t *testing.T) {
 		dataDir := privateDirectory(t)
@@ -239,7 +239,7 @@ func TestConsumeArmRejectsSymlinkDuplicateFieldsAndLedgerDirectoryArm(t *testing
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		assertErrorCode(t, ConsumeArm(dataDir, path, ScenarioEnterprisePinned, state), ErrorArming)
+		assertErrorCode(t, consumeHistoricalArm(dataDir, path, ScenarioEnterprisePinned, state), ErrorArming)
 	})
 	t.Run("inside ledger directory", func(t *testing.T) {
 		dataDir := privateDirectory(t)
@@ -248,7 +248,7 @@ func TestConsumeArmRejectsSymlinkDuplicateFieldsAndLedgerDirectoryArm(t *testing
 			t.Fatal(err)
 		}
 		path := writeArm(t, ledgerDirectory, ScenarioEnterprisePinned, testStartupID, testArmNonce)
-		assertErrorCode(t, ConsumeArm(dataDir, path, ScenarioEnterprisePinned, state), ErrorArming)
+		assertErrorCode(t, consumeHistoricalArm(dataDir, path, ScenarioEnterprisePinned, state), ErrorArming)
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("rejected arm was modified: %v", err)
 		}
@@ -262,7 +262,7 @@ func TestArmedRunConsumesBudgetBeforeIssuingEphemeralKey(t *testing.T) {
 	state := RuntimeState{StartupID: testStartupID}
 	var issued atomic.Int64
 	run := func() error {
-		return RunArmed(context.Background(), ArmedConfig{
+		return runHistoricalArmed(context.Background(), ArmedConfig{
 			DataDir: dataDir, ArmPath: armPath, Scenario: ScenarioEnterprisePinned, Runtime: state,
 			RunWithKey: func(string) error { t.Fatal("scenario ran after failed key lifecycle"); return nil },
 			keyLifecycle: func(context.Context, string, func(string) error) error {
@@ -278,7 +278,7 @@ func TestArmedRunConsumesBudgetBeforeIssuingEphemeralKey(t *testing.T) {
 		t.Fatalf("key lifecycle calls = %d", issued.Load())
 	}
 	secondArm := writeArm(t, dataDir, ScenarioEnterprisePinned, testStartupID, strings.Repeat("cd", 32))
-	if err := RunArmed(context.Background(), ArmedConfig{
+	if err := runHistoricalArmed(context.Background(), ArmedConfig{
 		DataDir: dataDir, ArmPath: secondArm, Scenario: ScenarioEnterprisePinned, Runtime: state,
 		RunWithKey: func(string) error { issued.Add(1); return nil },
 		keyLifecycle: func(context.Context, string, func(string) error) error {

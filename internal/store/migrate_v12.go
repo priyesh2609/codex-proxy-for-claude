@@ -198,7 +198,9 @@ CREATE TABLE request_log_v12 (
 );
 `
 
-// migration12IndexDDL is recreated after the swap, in this order.
+// migration12IndexDDL is recreated after the swap, in this order. The
+// migration-6 request_log_ts index is intentionally not recreated:
+// request_log_ts_request_id serves the same ts lookups.
 var migration12IndexDDL = []string{
 	`CREATE INDEX usage_records_ts_request_id
   ON usage_records(ts, request_id);`,

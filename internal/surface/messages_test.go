@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -19,6 +21,7 @@ import (
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
+	"codex-proxy-for-claude/internal/provider"
 	"codex-proxy-for-claude/internal/router"
 	"codex-proxy-for-claude/internal/surface"
 )
@@ -1106,4 +1109,135 @@ func TestEmptyBodyMessagesAndCountAreInvalidRequests(t *testing.T) {
 				response.Header().Get("X-Request-ID"), response.Body.String())
 		}
 	}
+}
+
+// endlessStream is a Codex stream that never ends: after the item and part
+// openings it yields 32 KiB text deltas until it is closed.
+type endlessStream struct {
+	n      int
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newEndlessStream() *endlessStream { return &endlessStream{closed: make(chan struct{})} }
+
+func (s *endlessStream) Next() (codex.Frame, error) {
+	select {
+	case <-s.closed:
+		return codex.Frame{}, context.Canceled
+	default:
+	}
+	s.n++
+	frame := func(event, fields string) (codex.Frame, error) {
+		return codex.Frame{Event: event, Data: []byte(`{"type":"` + event + `",` + fields + `}`)}, nil
+	}
+	switch s.n {
+	case 1:
+		return frame("response.output_item.added", `"output_index":0,"item":{"id":"m","type":"message"}`)
+	case 2:
+		return frame("response.content_part.added", `"output_index":0,"content_index":0,"item_id":"m","part":{"type":"output_text","text":""}`)
+	}
+	return frame("response.output_text.delta", `"output_index":0,"content_index":0,"item_id":"m","delta":"`+strings.Repeat("a", 32<<10)+`"`)
+}
+
+func (s *endlessStream) Close() error { s.once.Do(func() { close(s.closed) }); return nil }
+
+func (s *endlessStream) isClosed() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// stalledClient sends one streaming request over a real connection and then
+// never reads, so the server's writes block once the socket buffers fill.
+func stalledClient(t *testing.T, server *httptest.Server, path string, header [2]string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetReadBuffer(4096)
+	}
+	body := `{"model":"gpt","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	request := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\n%s: %s\r\nContent-Length: %d\r\n\r\n%s", path, header[0], header[1], len(body), body)
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// A Codex stream to a client that stops reading used to block its handler in
+// a write forever, holding the subscription's protected slot and the
+// upstream. Each downstream write now runs under a fixed per-write deadline;
+// on expiry the upstream is closed, capacity released, and the outcome
+// recorded as downstream_stall.
+func TestCodexStreamToStalledClientHitsPerWriteDeadline(t *testing.T) {
+	restore := surface.SetCodexDownstreamWriteTimeoutForTest(200 * time.Millisecond)
+	t.Cleanup(restore)
+
+	t.Run("pinned route", func(t *testing.T) {
+		upstream := newEndlessStream()
+		h := newHarnessWith(t, testConfig(), testCatalogs(), map[credentials.Subscription]surface.StreamResponses{
+			credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) { return upstream, nil },
+		})
+		server := httptest.NewServer(h.handler)
+		t.Cleanup(server.Close)
+		stalledClient(t, server, "/s/pro/anthropic/v1/messages", [2]string{"x-api-key", h.token})
+		deadline := time.Now().Add(20 * time.Second)
+		var status int
+		var errorType string
+		for h.db.QueryRow(`SELECT status,error_type FROM request_log`).Scan(&status, &errorType) != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("handler still blocked writing to a client that stopped reading")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if status != 499 || errorType != "client_canceled" || !upstream.isClosed() {
+			t.Fatalf("status=%d error_type=%q upstream closed=%v", status, errorType, upstream.isClosed())
+		}
+		if !h.limiter.Available(credentials.Pro, oneSlotLimits(t)).Allowed {
+			t.Fatal("protected slot not released after the stall")
+		}
+	})
+
+	t.Run("adapter", func(t *testing.T) {
+		upstream := newEndlessStream()
+		f := newAdapterFixture(t, map[credentials.Subscription]surface.StreamResponses{
+			credentials.Pro: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) { return upstream, nil },
+			credentials.Enterprise: func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+				t.Error("stall crossed subscriptions")
+				return nil, errors.New("unexpected")
+			},
+		})
+		adapter := newTestAdapter(t, f, nil)
+		observer := newObserver(provider.AcceptCommitted, provider.RejectRecorded)
+		selection, target := f.selection("gpt")
+		outcomes := make(chan provider.Outcome, 1)
+		f.mu.Lock()
+		f.serve = func(w http.ResponseWriter, r *http.Request) {
+			view, _ := httpserver.BodyFromContext(r.Context())
+			outcomes <- adapter.Serve(r.Context(), w, r, view, target, selection, observer)
+		}
+		f.mu.Unlock()
+		server := httptest.NewServer(f.server)
+		t.Cleanup(server.Close)
+		stalledClient(t, server, "/anthropic/v1/messages", [2]string{httpserver.LocalKeyHeader, f.token})
+		select {
+		case outcome := <-outcomes:
+			want := provider.Outcome{Accepted: true, Status: 200, Stream: true, PostCommit: provider.PostDownstreamStall}
+			if outcome != want || !upstream.isClosed() {
+				t.Fatalf("outcome=%+v upstream closed=%v, want %+v", outcome, upstream.isClosed(), want)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("adapter still blocked writing to a client that stopped reading")
+		}
+		if !f.limiter.Available(credentials.Pro, oneSlotLimits(t)).Allowed {
+			t.Fatal("protected slot not released after the stall")
+		}
+	})
 }

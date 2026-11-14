@@ -311,6 +311,22 @@ func (s *Scratch) writeByte(c byte) error {
 	return nil
 }
 
+// insertAt inserts p at output offset start (at or before outN), shifting
+// the already-written tail right within the fixed output capacity. In
+// counting mode it only counts.
+func (s *Scratch) insertAt(start int, p string) error {
+	st := &s.state
+	if !st.counting {
+		if start < 0 || start > st.outN || st.outN > len(st.out) || len(p) > len(st.out)-st.outN {
+			return ErrBuilderOverflow
+		}
+		copy(st.out[start+len(p):], st.out[start:st.outN])
+		copy(st.out[start:], p)
+	}
+	st.outN += len(p)
+	return nil
+}
+
 // truncate rewinds the output to n, remembering the high-water mark so the
 // owner can zero every byte ever written.
 func (s *Scratch) truncate(n int) {

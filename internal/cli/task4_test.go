@@ -203,7 +203,9 @@ settings:
 		cancel()
 		t.Fatal(err)
 	}
-	request.Header.Set("x-api-key", clientKey)
+	// The unpinned route reads the local key only from its own header;
+	// x-api-key there belongs to the native Anthropic credential.
+	request.Header.Set(httpserver.LocalKeyHeader, clientKey)
 	modelsResponse, err := http.DefaultClient.Do(request)
 	if err != nil {
 		cancel()

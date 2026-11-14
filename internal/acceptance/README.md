@@ -1,91 +1,168 @@
-# Internal live acceptance controller
+# Internal live acceptance harness
 
-This package contains the inference-bearing probes reserved for final local
-acceptance. It is intentionally not exposed through `codex-proxy`.
+This package holds the isolated native + Pro gateway acceptance harness
+reserved for the final local acceptance run (plan Task 17 builds and proves it
+hermetically; Task 19 is the single owner-approved live run). It is not exposed
+through `codex-proxy`, is never a Make target, and never runs in CI.
 
-The live runner is excluded from ordinary builds by the `liveacceptance` build
-tag. A live run requires an exact `CODEX_PROXY_ACCEPTANCE_SCENARIO` value, the
-loopback proxy root URL, the running proxy's `DATA_DIR`, and a private arm file.
-The test opens its own SQLite/WAL handle, issues an unpinned key with the
-identity `acceptance/local/controller`, keeps the plaintext only in memory,
-and revokes it on both success and failure.
+## Policy
 
-Current status: `enterprise-pinned`, `enterprise-pinned-retry`, and `overflow`
-all have consumed immutable ledgers. None passed live acceptance, and no rerun
-is authorized. The invocation and guard details below are retained only for
-audit history; they do not authorize a live run.
+Current policy (multi-provider gateway, spec §2 item 13 and §15.3): this
+release authorizes **zero Enterprise-bearing inference**. Live validation runs
+the composed gateway on the isolated port `127.0.0.1:11001` (or another
+verified free loopback port, never the normal port) with fresh `0700`
+directories; it never stops, replaces, or targets the operator's normal
+process, never opens the normal data directory, never reads Codex settings,
+and writes global Claude settings only to put back a `/model` choice that
+Claude Code itself persisted during the run. Codex inference uses only one exact
+Pro-generated `gpt-claude-pro-...-normal` alias typed with `/model <alias>`
+(amendment A1). The bare overflow alias, every Enterprise-pinned or
+Enterprise-generated alias, and the pinned `/s/...` routes are forbidden, and
+Claude Code keeps its own subscription login: `ANTHROPIC_API_KEY` and
+`ANTHROPIC_AUTH_TOKEN` must remain unset, and the run fails if either is
+present.
 
-The historical arming procedure read the startup ID from the loopback `/health`
-response and used a `0600` JSON arm file containing exactly these fields:
+## The one live entry point
 
-```json
-{"version":1,"scenario":"enterprise-pinned-retry","startup_id":"32-lowercase-hex-characters","nonce":"64-lowercase-hex-characters"}
-```
+`TestGatewayLiveAcceptance` (in `gateway_live_test.go`) is the sole live test.
+It exists only in a `liveacceptance`-tagged build, fails (never skips) unless
+`CODEX_PROXY_GATEWAY_ACCEPTANCE` is exactly `1`, and reads only two other
+non-secret inputs: `CODEX_PROXY_PRO_AUTH_FILE` and
+`CODEX_PROXY_LIVE_EVIDENCE_STAGE`. The tagged `TestMain` runs the shared
+pre-secret bootstrap (`security.Bootstrap`: a one-time `GOTRACEBACK=none`
+re-exec and a verified zero core limit) as its first statement, seals fd 2,
+installs the fixed SIGQUIT handler and panic boundary, and stops signal
+handling only after every test returned.
 
-Generate the nonce from 32 random bytes, for example with
-`openssl rand -hex 32`; it is not a client key. The runner verifies the arm
-file, atomically creates a permanent `0600` scenario ledger under
-`$DATA_DIR/acceptance-ledger`, syncs it, and only then issues the ephemeral
-client key. It removes the arm file after ledger creation but never removes the
-ledger. A consumed scenario cannot run again, including under `go test
--count=N`. The arm file and ledger must never contain a `cdx_` key or auth
-material.
+The controller (`runGatewayAcceptance` in `gateway_controller.go`) refuses, in
+order, before any provider work:
 
-The armed selector accepted only `enterprise-pinned`,
-`enterprise-pinned-retry`, or `overflow`. The historical invocation shape was:
+1. a wrong arming value or an inherited Anthropic auth override, base URL,
+   custom header, proxy, normal `DATA_DIR`/`CONFIG_PATH`/`PORT`, runtime secret
+   override, or any Enterprise-named variable;
+2. a stage that is not a fresh capture stage — the stage's `attempt.json` is
+   the one-shot ledger, created with `O_EXCL` before the auth file is read, so
+   a stage can never run twice (including under `-test.count=N`);
+3. an auth source that is not an owner-only regular file, or whose access
+   token JWT `exp` is under 45 minutes away — longer than the 40-minute run
+   plus teardown (local parse only; no refresh);
+4. an installed Claude Code that fails the single `internal/claudecli`
+   version/help validator;
+5. any configuration other than the generated Pro-only, alias-free one, and
+   any listener that is not loopback or is the normal port.
+
+Before the attempt is consumed it records a preimage (existence, kind, size,
+mode, SHA-256, and the bytes of each regular file; links never followed) of
+the operator's global `settings.json` and `settings.local.json` under
+`$HOME/.claude`. Claude Code `2.1.282` may persist a `/model` choice there, so
+after teardown on every path a regular file whose only difference is its
+top-level `model` member (or a new file holding only that member) is put back
+to its exact bytes and mode (same-directory temporary file, fsync, rename; a
+new file is removed) and the preimage is re-verified before anything is
+published. Any other difference, including an edit from another Claude Code
+session, a removed file, or any symlink, is left untouched and fails the run
+with `global_claude_settings_changed` (an unreadable file fails first with
+`global_claude_settings_unreadable`), and no record can be published. Close
+other Claude Code sessions before the run so none of them edits the settings.
+
+It then imports the Pro source read-only (proving it byte- and
+inode-unchanged afterwards), issues an ephemeral key, composes the production
+runtime in process with a fail-closed no-refresh OAuth client, checks the
+startup ID on every probe, reads discovery by a direct authenticated call, and
+drives plain interactive `claude` on a bounded PTY through the Phase 0
+closed-environment launcher (key on an fd-3 pipe; `--bare` and permission
+bypass are rejected). The scripted conversation is: a native turn, `/model
+<Pro alias>`, a Codex turn, one Codex `Read` of a workspace fixture (at most
+one permission approval, only for that file), `/model default`, a native turn
+that must recall the Codex tool result across the boundary, `/context`, and
+`/exit`. Teardown always reaps Claude, stops the gateway, revokes the key,
+scans both directory trees plus every in-memory capture for the auth values,
+the key, and the scanner grammars, zeroes buffers, and only then deletes the
+directories. Only when everything passed does it publish one `0600`,
+content-addressed, closed-schema record into the stage.
+
+The historical Enterprise/overflow runners and the Pro-pinned diagnostic were
+removed from the live surface. Their scenario code survives only as hermetic
+fixtures in `scenarios_test.go`, and `RunArmed`/`ConsumeArm` refuse every
+scenario.
+
+## Running it (Task 19 only)
+
+First take the offline preimage backup of the global Claude settings with
+the manual procedure in `docs/OPERATIONS.md` (`scripts/claude-settings-preimage.sh
+capture --settings <file> --backup <new-dir> --offline`, then `verify`). The
+run restores any `/model` choice Claude Code persists, but if it ever reports
+`global_claude_settings_changed`, restore the settings from that preimage
+backup with the documented manual rollback before anything else.
+
+Also check by hand during the owner-run session (not asserted by the
+harness): an Anthropic-to-Codex handoff succeeds under subscription OAuth
+(S114 identity block); summaries of sessions with tool history are accepted;
+title and quota calls carry the session header and do not move the binding;
+and a Codex-to-Claude switch right after interrupting a Codex tool call with
+Esc (`/model claude-...`, then "continue") is accepted rather than rejected
+with a 400 about a missing thinking block. If it is rejected, `/model` back
+to the Codex alias recovers the session.
+
+Then, only with explicit owner approval, from the repository root, with Go on
+`PATH`, `claude` (any build whose `--help` still offers `--setting-sources`,
+`--strict-mcp-config`, and `--permission-mode` with `manual`; the evidence
+records the build) installed and logged in, and no Anthropic auth
+override set, the wrapper compiles the tagged test binary, the sanitizer, and
+the scanner unarmed, verifies them, then runs the single paid pipeline and
+prints only the validated stage path:
 
 ```sh
-CODEX_PROXY_ACCEPTANCE_SCENARIO=enterprise-pinned-retry \
-CODEX_PROXY_ACCEPTANCE_BASE_URL=http://127.0.0.1:10001 \
-CODEX_PROXY_ACCEPTANCE_ARM_FILE=/private/path/enterprise-pinned-retry-arm.json \
-DATA_DIR=/path/to/proxy-data \
-mise exec go@1.25.14 -- go test -tags=liveacceptance ./internal/acceptance -run '^TestLiveAcceptance$' -count=1 -v
+gateway_live_stage_dir="$(scripts/run-live-acceptance.sh capture \
+  --pro-auth-file '<absolute-pro-auth-file>')"
 ```
 
-The pinned two-turn contract is deterministic. Its first request enables
-thinking, asks for high effort, and has the model calculate from `7` by applying
-`x = 3*x + 1` exactly five times. The response must contain exactly two blocks
-in order: one non-empty, signed thinking block, then one `phase0_probe` tool use
-with exactly `{"value":"1822"}`. Text in this first response is invalid. The
-continuation preserves their thinking, signature, tool ID, name, and input,
-returns the controlled tool result, disables further tool use, and requires
-final text exactly `PHASE0_OK`.
-
-The original `enterprise-pinned` ledger is consumed. It records exactly one
-Enterprise inference; the provider returned text plus tool use without a
-thinking block, so the validator rejected the response and no continuation was
-sent. The `enterprise-pinned-retry` ledger was consumed by a local `401` before
-upstream because the running process did not yet see the newly issued client
-key. This occurred before the later dynamic-key visibility fix, and no
-Enterprise inference was made. Neither scenario passed acceptance. The
-original pin used session `00000000-0000-4000-8000-000000000001`; the targeted
-retry used `00000000-0000-4000-8000-000000000003`.
-
-The Pro-only rehearsal used the exact same two-turn contract on the Pro pin.
-This diagnostic is not an armed Enterprise scenario and cannot select another
-route:
+The evidence lifecycle then uses `cmd/gateway-acceptance`:
 
 ```sh
-CODEX_PROXY_PRO_DIAGNOSTIC=pro-only \
-CODEX_PROXY_ACCEPTANCE_BASE_URL=http://127.0.0.1:10001 \
-DATA_DIR=/path/to/proxy-data \
-mise exec go@1.25.14 -- go test -tags=liveacceptance ./internal/acceptance -run '^TestLiveProPinnedDiagnostic$' -count=1 -v
+mise exec -- go run ./cmd/gateway-acceptance live-evidence verify --stage "$gateway_live_stage_dir"
+scripts/run-live-acceptance.sh secret-scan --stage "$gateway_live_stage_dir" --repo "$(pwd -P)"
+mise exec -- go run ./cmd/gateway-acceptance live-evidence append --stage "$gateway_live_stage_dir" --dest docs/PHASE0-GO-NO-GO.md
+mise exec -- go run ./cmd/gateway-acceptance live-evidence rollback-append --stage "$gateway_live_stage_dir" --dest docs/PHASE0-GO-NO-GO.md
+mise exec -- go run ./cmd/gateway-acceptance live-evidence abandon --stage "$gateway_live_stage_dir"
+mise exec -- go run ./cmd/gateway-acceptance live-evidence finalize --stage "$gateway_live_stage_dir" --evidence-commit '<commit>'
 ```
 
-It uses fixed session `00000000-0000-4000-8000-000000000004` and an ephemeral
-client key with its controller hardcoded to the Pro-pinned route. A passing Pro
-diagnostic does not authorize or report a successful Enterprise retry.
+`rollback-append` works only while the append is uncommitted; `abandon` only
+with no active append; `finalize` only for the exact commit whose single
+parent holds the recorded prior bytes and which changes only the evidence
+document to prior bytes plus this record. Every command prints one closed code.
 
-The overflow scenario required a newly started proxy whose effective Pro RPM
-limit was exactly `1`. Its loopback preflight required used count `0`, and the
-startup ID had to match the arm file and inference responses. The consumed run
-used session `00000000-0000-4000-8000-000000000002`; step 1 made exactly one Pro
-request and returned signed thinking plus text, but the old validator rejected
-it. The Enterprise step was not attempted, and the scenario did not pass.
+## Hermetic proof
 
-The controller never retries HTTP requests, refuses redirects, requires the
-proxy evidence headers on every response, and stops immediately when any
-evidence or stream validation fails. Do not re-run a consumed scenario merely
-to collect logs; reproduce failures with hermetic tests or the Pro account.
-There is no remaining exception to the no-rerun rule: all three ledgers exist
-and remain authoritative even though none of the scenarios passed.
+`go test ./internal/acceptance ./cmd/gateway-acceptance` (part of `make
+test`) proves the harness with fakes and `httptest` only: the PTY driver
+against fake children (timeout, prompt mismatch, bounded capture, crash,
+forbidden output, one approval, process-group cleanup), the full controller
+with a fake gateway and fake Claude, every guard, the static live-surface
+scan, the wrapper contract, crash privacy of both bootstrapped processes, and
+every evidence write/fsync/rename/append/rollback/abandon/finalize boundary.
+The tagged build is vetted and its crash canaries run without the arming
+variable; nothing in the hermetic suite reads a credential or reaches a
+provider.
+
+## Historical record (audit only)
+
+The three historical ledgers — `enterprise-pinned`, `enterprise-pinned-retry`,
+and `overflow` — were consumed against the operator's normal proxy before the
+isolation rule existed, and none passed. They are authoritative, are never
+reset, reused, or re-armed, and no rerun is authorized; their invocations are
+not reproduced here. In summary: the original Enterprise pin made exactly one
+Enterprise inference whose response had text plus a tool use without a
+thinking block, so the validator rejected it before any continuation (session
+`00000000-0000-4000-8000-000000000001`). The targeted retry was consumed by a
+local `401` before upstream because the running process did not yet see the
+newly issued key; no Enterprise inference was made (session
+`00000000-0000-4000-8000-000000000003`). The overflow run made one Pro request
+that returned signed thinking plus text, which the old validator rejected; the
+Enterprise step was not attempted (session
+`00000000-0000-4000-8000-000000000002`). A separate Pro-only rehearsal of the
+same two-turn contract used session `00000000-0000-4000-8000-000000000004`.
+The deterministic two-turn contract (signed thinking, one `phase0_probe` tool
+use with `{"value":"1822"}`, then exactly `PHASE0_OK`) remains in
+`scenarios.go` as a route-agnostic fixture.

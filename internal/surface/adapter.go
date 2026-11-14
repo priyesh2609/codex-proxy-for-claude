@@ -8,6 +8,7 @@ import (
 	"codex-proxy-for-claude/internal/canonical"
 	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/modelregistry"
@@ -44,6 +45,16 @@ func NewCodexAdapter(h *Handler, usage CodexUsageReporter) (*CodexAdapter, error
 	return &CodexAdapter{h: h, usage: usage}, nil
 }
 
+// Registry returns the handler's model registry, so the composition root
+// hands the unpinned gateway the same immutable snapshots (and the single
+// counted local catalogue) the Codex adapter adapts selections against.
+func (h *Handler) Registry() *modelregistry.CatalogRegistry {
+	if h == nil {
+		return nil
+	}
+	return h.registry
+}
+
 func (a *CodexAdapter) Serve(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	body provider.BodyView, target transition.Target, selection *modelregistry.Selection, observer provider.Observer) provider.Outcome {
 	gate := &gatedWriter{w: w, observer: observer, state: &messageState{}}
@@ -66,7 +77,60 @@ func (a *CodexAdapter) Serve(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	a.h.serveMessages(gate, r, key, nil, body,
 		&codexCall{selection: selection, target: target.RequestedModel, usage: a.usage})
-	return gate.outcome()
+	outcome := gate.outcome()
+	httpserver.SetRequestDispatch(r.Context(), gate.dispatchReport(outcome))
+	return outcome
+}
+
+// dispatchReport classifies the finished Codex call into the closed
+// section-13 transport outcome and commitment state. A failure before the
+// request reached the Codex endpoint (parse error, limiter refusal, missing
+// route) is not_dispatched; only a dispatched request names the endpoint.
+func (g *gatedWriter) dispatchReport(outcome provider.Outcome) httpserver.RequestDispatch {
+	st := g.state
+	report := httpserver.RequestDispatch{
+		CommitState: diagnostics.CommitPrecommit, Upstream: st.upstream,
+		ObserverOutcome: diagnostics.ObserverNotApplicable,
+	}
+	if g.tracked {
+		report.CommitState = diagnostics.CommitCommitted
+	}
+	if st.usageRecorded {
+		report.ObserverOutcome = diagnostics.ObserverRecorded
+	}
+	if outcome.Accepted {
+		switch outcome.PostCommit {
+		case provider.PostComplete:
+			report.TransportOutcome = diagnostics.TransportComplete
+		case provider.PostClientCanceled:
+			report.TransportOutcome = diagnostics.TransportClientCanceled
+		case provider.PostDownstreamStall:
+			report.TransportOutcome = diagnostics.TransportDownstreamStall
+		default:
+			report.TransportOutcome = diagnostics.TransportStreamError
+		}
+		return report
+	}
+	switch outcome.Failure {
+	case provider.FailureCanceled:
+		report.TransportOutcome = diagnostics.TransportClientCanceled
+	case provider.FailureAcceptanceConflict:
+		report.TransportOutcome = diagnostics.TransportAcceptanceConflict
+	case provider.FailureCommitInvariant:
+		report.TransportOutcome = diagnostics.TransportCommitInvariant
+	case provider.FailureUpstreamStatus:
+		report.TransportOutcome = diagnostics.TransportUpstreamError
+	default:
+		switch {
+		case !st.upstream:
+			report.TransportOutcome = diagnostics.TransportNotDispatched
+		case outcome.Failure == provider.FailureTranslation:
+			report.TransportOutcome = diagnostics.TransportStreamError
+		default:
+			report.TransportOutcome = diagnostics.TransportConnectError
+		}
+	}
+	return report
 }
 
 // report converts one Codex provider usage into the provider-neutral

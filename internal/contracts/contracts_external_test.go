@@ -1,12 +1,15 @@
-// Package contracts_test is the compile-only external contract gate frozen
-// before parallel implementation lanes: it asserts every concrete
-// implementation against the shared interfaces, the exact interface and
-// struct shapes, leaf validation, and the import DAG. It deliberately calls no
-// skeleton constructor or method: later lanes replace those bodies and
-// constructor signatures without owning this file.
+// Package contracts_test is the external contract gate. It began as the
+// compile-only gate frozen before parallel implementation lanes (every
+// concrete implementation asserted against the shared interfaces, the exact
+// interface and struct shapes, leaf validation, and the import DAG); Task 15
+// adds TestFinalConcreteContracts, which composes the final concrete
+// constructors exactly as the runtime does, and TestCleanupAfterInjectedPanic.
 package contracts_test
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"go/parser"
 	"go/token"
 	"io"
@@ -19,16 +22,25 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"codex-proxy-for-claude/internal/anthropictransport"
 	"codex-proxy-for-claude/internal/canonical"
+	"codex-proxy-for-claude/internal/clientkeys"
+	"codex-proxy-for-claude/internal/codex"
+	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/gateway"
+	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
+	"codex-proxy-for-claude/internal/meter"
 	"codex-proxy-for-claude/internal/modelregistry"
 	"codex-proxy-for-claude/internal/provider"
+	"codex-proxy-for-claude/internal/router"
+	"codex-proxy-for-claude/internal/store"
 	"codex-proxy-for-claude/internal/surface"
 	"codex-proxy-for-claude/internal/transition"
+	"codex-proxy-for-claude/internal/translate"
 )
 
 var (
@@ -436,4 +448,208 @@ func sortedKeys(set map[string]bool) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// TestFinalConcreteContracts composes every final concrete constructor the
+// runtime composes (no upstream call is made) and asserts the contracts
+// between them: each concrete value satisfies its shared interface, every
+// constructor refuses incomplete wiring, the gateway and the Codex adapter
+// share one registry, native operations get distinct normal and discovery
+// pools, the coordinator stops cleanly, and the composed handler is ready.
+func TestFinalConcreteContracts(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`model_namespace_separator: ":"
+subscriptions:
+  - name: pro
+    type: chatgpt_codex
+    plan: pro
+    models: auto
+    concurrency_limit: 0
+    rpm_limit: 0
+aliases:
+  gpt-pro:
+    display_name: GPT Pro
+    targets: ["pro:gpt-5.5"]
+    surfaces: [anthropic]
+denylist: []
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained, err := cfg.RetainedBufferBytes(); err != nil || retained > 512<<20 {
+		t.Fatalf("retained envelope = %d, %v", retained, err)
+	}
+	lock, err := store.LockDataDir(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	if again, err := store.LockDataDir(context.Background(), dir); again != nil || !errors.Is(err, store.ErrDataDirBusy) {
+		t.Fatalf("second runtime lock = %v", err)
+	}
+	database, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	catalog := func(credentials.Subscription) []codex.Model {
+		return []codex.Model{{ID: "gpt-5.5", MaxInputTokens: 272000, MaxContextTokens: 272000}}
+	}
+	routes, err := router.New(router.Options{Config: cfg, Catalog: catalog, AuthStatus: func(credentials.Subscription) string { return "ok" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits, err := meter.LimitsFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigStore, err := translate.NewSigStore(time.Minute, translate.SigStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signatureKey := bytes.Repeat([]byte{0x5a}, translate.GatewaySignatureKeyBytes)
+	dependencies := surface.Dependencies{
+		Config: cfg, Catalog: catalog, Router: routes, Clients: map[credentials.Subscription]surface.StreamResponses{},
+		Limiter: meter.NewLimiter(meter.LimiterOptions{}), Limits: limits, Recorder: meter.NewRecorder(database, meter.RecorderOptions{}),
+		SigStore: sigStore, SignatureKey: signatureKey,
+	}
+	codexSurface, err := surface.New(dependencies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codexAdapter gateway.Adapter
+	if codexAdapter, err = surface.NewCodexAdapter(codexSurface, nil); err != nil {
+		t.Fatal(err)
+	}
+	keyless := dependencies
+	keyless.SignatureKey = nil
+	if unkeyed, err := surface.New(keyless); err != nil {
+		t.Fatal(err)
+	} else if adapter, err := surface.NewCodexAdapter(unkeyed, nil); err == nil || adapter != nil {
+		t.Fatal("Codex adapter constructed without the persistent signature key")
+	}
+	var registry modelregistry.Registry = codexSurface.Registry()
+	snapshot := registry.Snapshot()
+	if selection, ok := snapshot.Resolve("gpt-pro", nil); !ok || !selection.Valid() {
+		t.Fatal("the shared registry does not resolve the configured alias")
+	}
+	snapshot.Release()
+
+	options, err := anthropictransport.OptionsFromConfig(cfg.Anthropic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := anthropictransport.NewClient(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	discoveryPool, nativePool, handoffPool := &countingPool{}, &countingPool{}, &countingPool{}
+	if _, err := anthropictransport.NewNativeWithOptions(client, nativePool, nativePool, anthropictransport.NativeOptions{}); err == nil {
+		t.Fatal("native wiring accepted one pool for discovery and normal calls")
+	}
+	native, err := anthropictransport.NewNativeWithOptions(client, discoveryPool, nativePool, anthropictransport.NativeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		_ gateway.Adapter               = native.Adapter
+		_ gateway.NativeDiscovery       = native.Models
+		_ gateway.NativeModelDetail     = native.Models
+		_ gateway.ProviderCounter       = native.Counter
+		_ gateway.ProviderCounter       = surface.NewCodexCounter(codexSurface)
+		_ transition.SummaryGenerator   = native.Summary
+		_ transition.SummaryGenerator   = surface.NewCodexSummaryGenerator(codexSurface)
+		_ transition.NativeHeaderView   = anthropictransport.NewNativeHeaderView(httptest.NewRequest(http.MethodGet, "/", nil))
+		_ provider.BodyView             = (*httpserver.Body)(nil)
+		_ modelregistry.Snapshot        = (*modelregistry.CatalogSnapshot)(nil)
+		_ transition.StatelessProjector = (*transition.Stateless)(nil)
+	)
+
+	policy, err := transition.EmbeddedPolicy()
+	if err != nil || !policy.Valid() {
+		t.Fatalf("embedded policy: %v", err)
+	}
+	anchorKey, err := transition.NewAnchorKey(bytes.NewReader(bytes.Repeat([]byte{7}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinatorConfig := transition.CoordinatorConfig{
+		Stateless: transition.NewStateless(policy, signatureKey), Policy: policy, MarkerKey: signatureKey, AnchorKey: anchorKey,
+		Summaries: map[provider.Kind]transition.SummaryGenerator{
+			provider.KindAnthropic: native.Summary, provider.KindOpenAI: surface.NewCodexSummaryGenerator(codexSurface),
+		},
+		Handoff: handoffPool, RecordSummaryUsage: func(context.Context, transition.SummaryUsage) {},
+		Limits: transition.DefaultLimits(),
+	}
+	incomplete := coordinatorConfig
+	incomplete.Summaries = map[provider.Kind]transition.SummaryGenerator{provider.KindAnthropic: native.Summary}
+	if _, err := transition.NewSessionCoordinator(incomplete); !errors.Is(err, transition.ErrCoordinatorConfig) {
+		t.Fatalf("coordinator without a Codex summary generator = %v", err)
+	}
+	coordinator, err := transition.NewSessionCoordinator(coordinatorConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var _ transition.Coordinator = coordinator
+	gatewayConfig := gateway.Config{
+		Registry: registry, Coordinator: coordinator, Native: native.Adapter, Codex: codexAdapter,
+		Discovery: native.Models, Detail: native.Models, NativeCounter: native.Counter, CodexCounter: surface.NewCodexCounter(codexSurface),
+		NativeHeaders: anthropictransport.NewNativeHeaderView, Body: httpserver.BodyFromContext,
+		ClientKeyID: func(ctx context.Context) (string, bool) {
+			record, ok := httpserver.ClientKeyFromContext(ctx)
+			return record.ID, ok
+		},
+		RequestID: httpserver.RequestIDFromContext, RegisterPanicTerminator: httpserver.RegisterPanicTerminator,
+	}
+	missing := gatewayConfig
+	missing.Detail = nil
+	if _, err := gateway.New(missing); err == nil {
+		t.Fatal("gateway accepted incomplete wiring")
+	}
+	gw, err := gateway.New(gatewayConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := func(context.Context) bool { return true }
+	readiness, err := health.NewReadiness(map[health.Component]health.Check{
+		health.ComponentStorage: ok, health.ComponentConfiguration: ok, health.ComponentClientKeys: ok,
+		health.ComponentDispatcher: ok, health.ComponentAnthropicTransport: ok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), cfg.Settings.MaxRequestBody, httpserver.HandlerOptions{
+		Keys: clientkeys.New(database), Anthropic: codexSurface, Gateway: gw, Readiness: readiness,
+		ProtectedSlots: cfg.Settings.ProtectedRequestSlots,
+	})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if response.Code != http.StatusOK || !strings.HasPrefix(response.Body.String(), `{"ok":true,"anthropic":{"status":"configured","auth":"per_request"}`) {
+		t.Fatalf("composed readiness = %d %q", response.Code, response.Body.String())
+	}
+	// Terminal diagnostics are closed over every terminal event.
+	for _, failure := range []provider.FailureClass{provider.FailureUpstreamStatus, provider.FailureTransport, provider.FailureTranslation,
+		provider.FailureCanceled, provider.FailureAcceptanceConflict, provider.FailureCommitInvariant, provider.FailureInternalPanic} {
+		if outcome, _, valid := gateway.TerminalTransport(transition.TerminalEvent{Failure: failure}); !valid || !outcome.Valid() {
+			t.Fatalf("terminal %s unmapped", failure)
+		}
+	}
+	if err := coordinator.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.PrepareInference(context.Background(), transition.PrepareInput{}); !errors.Is(err, transition.ErrCoordinatorClosed) {
+		t.Fatalf("prepare after close = %v", err)
+	}
+	if nativePool.out.Load() != 0 || discoveryPool.out.Load() != 0 || handoffPool.out.Load() != 0 {
+		t.Fatal("construction acquired provider capacity")
+	}
 }

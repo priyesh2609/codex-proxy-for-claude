@@ -348,10 +348,17 @@ func TestProbeRunShellLifecycleRecoveryBoundaries(t *testing.T) {
 				approval = strings.Repeat("1", 40)
 			}
 			err := run("install", "--stage", f.stage, "--dest", testCompatPath, "--approval-commit", approval, "--expect-state-sha256", testSHA(testPending))
-			if operation == "preinstall-reject" {
+			// The real script uses the real clock. From the 2026-10-31T23:59:59Z
+			// cutoff on, an epoch-1 install is permanently refused
+			// (phase0_probe_rejected), so rollback and finalize can no longer be
+			// reached end to end; the engine tests still cover them with a
+			// fixed 2026-09-18 clock.
+			expired := !time.Now().Before(lcCutoff)
+			if operation == "preinstall-reject" || expired {
 				if err == nil {
-					t.Fatal("unapproved install accepted")
+					t.Fatal("unapproved or post-cutoff install accepted")
 				}
+				assertState(t, f, testPending)
 			} else {
 				if err != nil {
 					t.Fatalf("install failed: %v", err)

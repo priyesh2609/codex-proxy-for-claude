@@ -1,6 +1,7 @@
 package transition
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -146,5 +147,57 @@ func TestSummarySchemaAllocation(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("ValidateSummary allocs = %v, want 0", allocs)
+	}
+}
+
+func TestSummarySchemaExactLimits(t *testing.T) {
+	var s Scratch
+	for name, c := range map[string]struct {
+		doc string
+		ok  bool
+	}{
+		"objective 4096 multibyte": {summaryDoc(map[string]string{"objective": `"` + strings.Repeat("é", 2048) + `"`}), true},
+		"objective 4097 multibyte": {summaryDoc(map[string]string{"objective": `"` + strings.Repeat("é", 2048) + `x"`}), false},
+		"item 2048 escaped":        {summaryDoc(map[string]string{"decisions": `["` + strings.Repeat(`\"`, 2048) + `"]`}), true},
+		"item 2049 escaped":        {summaryDoc(map[string]string{"decisions": `["` + strings.Repeat(`\"`, 2049) + `"]`}), false},
+		"64 items":                 {summaryDoc(map[string]string{"decisions": strArray(64, "d")}), true},
+		"128 total items":          {summaryDoc(map[string]string{"decisions": strArray(64, "d"), "constraints": strArray(58, "c")}), true},
+		"content array item":       {summaryDoc(map[string]string{"decisions": `[{"type":"text"}]`}), false},
+		"null array":               {summaryDoc(map[string]string{"decisions": `null`}), false},
+		"unicode escape ok":        {summaryDoc(map[string]string{"objective": `"é😀"`}), true},
+		"lone surrogate":           {summaryDoc(map[string]string{"objective": `"\ud83d"`}), false},
+	} {
+		_, err := ValidateSummary([]byte(c.doc), &s)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err = %v, want ok=%v", name, err, c.ok)
+		}
+	}
+}
+
+// Validated summary text expands at most twofold under the mutator encoder:
+// every admitted byte class and representative rune is checked.
+func TestSummarySchemaEscapeExpansion(t *testing.T) {
+	check := func(p []byte) {
+		t.Helper()
+		if !validBridgeText(p) {
+			return
+		}
+		if n := escapedTextLen(p); n > 2*len(p) {
+			t.Fatalf("%q escapes to %d bytes", p, n)
+		}
+	}
+	for c := 0; c < 0x80; c++ {
+		check([]byte{byte(c)})
+	}
+	for _, r := range []rune{0x80, 0x9f, 0xa0, 0x7ff, 0x800, 0x2028, 0x2029, 0xfeff, 0xfffd, 0xffff, 0x10000, 0x1f600, 0x10ffff} {
+		check([]byte(string(r)))
+	}
+	worst := bytes.Repeat([]byte(`"\`+"\t\n\r"), 100)
+	if escapedTextLen(worst) != 2*len(worst) {
+		t.Fatal("worst case is not exactly twofold")
+	}
+	doc := []byte(summaryDoc(nil))
+	if got, bound := bridgeBlockLen(doc), BridgeBlockBound(len(doc)); got > bound || bound != bridgeBlockFixed+2*len(doc) {
+		t.Fatalf("bridge block %d exceeds bound %d", got, bound)
 	}
 }

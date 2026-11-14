@@ -158,3 +158,71 @@ func installSignatureKey(dataDir, path string, key []byte, requireMatch bool) ([
 	}
 	return readSignatureKey(path)
 }
+
+// Fixed, value-free errors of the strict multi-provider key loader.
+var (
+	ErrSignatureKeyUnavailable = errors.New("signature_key_unavailable")
+	ErrSignatureKeyMalformed   = errors.New("signature_key_malformed")
+	ErrSignatureKeyConflict    = errors.New("signature_key_conflict")
+)
+
+// GatewaySignatureKeyBytes is the exact persistent signature-key length the
+// multi-provider gateway accepts.
+const GatewaySignatureKeyBytes = 32
+
+// LoadGatewaySignatureKey is the strict multi-provider startup loader. It
+// requires exactly one persistent regular 0600 signature.key of at least 32
+// bytes inside the 0700 data directory (spec section 10.3 uses every byte of
+// the existing key, and the README documents at least 32 decoded bytes, so a
+// v1 64-byte key keeps working), atomically creating a 32-byte key (from
+// SIGNATURE_KEY when set, which must decode to at least 32 bytes, otherwise
+// from crypto/rand) for a new data directory. A malformed, wrongly-moded,
+// symlinked, or too-short key, or an environment key that differs from the
+// persisted one, fails with an error; unlike LoadSignatureKey (the explicit
+// pinned-only compatibility loader) it never warns and continues without a
+// key, so the gateway can never emit unmarked Codex thinking.
+func LoadGatewaySignatureKey(dataDir, encodedEnvironmentKey string) (SignatureKeyResult, error) {
+	if err := validateKeyDirectory(dataDir); err != nil {
+		return SignatureKeyResult{}, ErrSignatureKeyUnavailable
+	}
+	var desired []byte
+	defer func() { zero(desired) }()
+	environmentProvided := encodedEnvironmentKey != ""
+	if environmentProvided {
+		decoded, err := base64.StdEncoding.Strict().DecodeString(encodedEnvironmentKey)
+		if err != nil || len(decoded) < GatewaySignatureKeyBytes || len(decoded) > MaxEncryptedBlobBytes {
+			zero(decoded)
+			return SignatureKeyResult{}, ErrSignatureKeyMalformed
+		}
+		desired = decoded
+	}
+	path := filepath.Join(dataDir, SignatureKeyFileName)
+	existing, err := readSignatureKey(path)
+	switch {
+	case err == nil:
+		if environmentProvided && !bytes.Equal(existing, desired) {
+			zero(existing)
+			return SignatureKeyResult{}, ErrSignatureKeyConflict
+		}
+		return SignatureKeyResult{Key: existing}, nil
+	case !errors.Is(err, os.ErrNotExist):
+		return SignatureKeyResult{}, ErrSignatureKeyMalformed
+	}
+	if !environmentProvided {
+		desired = make([]byte, GatewaySignatureKeyBytes)
+		if _, err := io.ReadFull(rand.Reader, desired); err != nil {
+			return SignatureKeyResult{}, ErrSignatureKeyUnavailable
+		}
+	}
+	installed, err := installSignatureKey(dataDir, path, desired, environmentProvided)
+	switch {
+	case errors.Is(err, errSignatureKeyConflict):
+		return SignatureKeyResult{}, ErrSignatureKeyConflict
+	case err != nil:
+		return SignatureKeyResult{}, ErrSignatureKeyUnavailable
+	case len(installed) < GatewaySignatureKeyBytes: // a racing creator's key
+		zero(installed)
+		return SignatureKeyResult{}, ErrSignatureKeyMalformed
+	}
+	return SignatureKeyResult{Key: installed}, nil
+}

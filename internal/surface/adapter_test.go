@@ -17,6 +17,7 @@ import (
 	"codex-proxy-for-claude/internal/codex"
 	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
+	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
 	"codex-proxy-for-claude/internal/meter"
@@ -127,9 +128,10 @@ type adapterFixture struct {
 	breaker  *router.Breaker
 	db       *store.Store
 
-	mu       sync.Mutex
-	serve    func(w http.ResponseWriter, r *http.Request)
-	bodyNone bool
+	mu          sync.Mutex
+	serve       func(w http.ResponseWriter, r *http.Request)
+	bodyNone    bool
+	completions []httpserver.RequestCompletion
 }
 
 func newSurfaceHandler(t *testing.T, cfg config.Config, clients map[credentials.Subscription]surface.StreamResponses, limiter surface.LocalLimiter) (*surface.Handler, *store.Store, *health.Registry, *translate.SigStore, []byte, *router.Breaker, surface.LocalLimiter) {
@@ -213,8 +215,22 @@ func newAdapterFixture(t *testing.T, clients map[credentials.Subscription]surfac
 			f.mu.Unlock()
 			serve(w, r)
 		}),
+		RequestComplete: func(event httpserver.RequestCompletion) {
+			f.mu.Lock()
+			f.completions = append(f.completions, event)
+			f.mu.Unlock()
+		},
 	})
 	return f
+}
+
+func (f *adapterFixture) lastCompletion() httpserver.RequestCompletion {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.completions) == 0 {
+		f.t.Fatal("no request completion")
+	}
+	return f.completions[len(f.completions)-1]
 }
 
 type adapterRun struct {
@@ -708,5 +724,62 @@ func TestAdapterZeroesCloneOnParseFailure(t *testing.T) {
 	}
 	if clone := run.view.clones[0]; !bytes.Equal(clone, make([]byte, len(clone))) {
 		t.Fatalf("clone not zeroed after a parse failure: %q", clone)
+	}
+}
+
+// TestMeteringIntegrationCodexAdapterDispatchDiagnostics proves the Codex
+// adapter's closed section-13 transport report reaches the request audit:
+// a dispatched success is complete/committed and attributed to the Codex
+// subscription, an upstream rejection is upstream_error before commitment,
+// and a local failure before the Codex endpoint is not_dispatched.
+func TestMeteringIntegrationCodexAdapterDispatchDiagnostics(t *testing.T) {
+	f := newAdapterFixture(t, okClients(func() []codex.Frame { return textFrames("hello", 3, 2) }))
+	f.run(newTestAdapter(t, f, nil), newObserver(provider.AcceptCommitted, provider.RejectRecorded), bufferedBody)
+	got := f.lastCompletion()
+	if got.TransportOutcome != diagnostics.TransportComplete || got.CommitState != diagnostics.CommitCommitted ||
+		got.ProviderKind != diagnostics.ProviderOpenAI || got.AccountRoute != diagnostics.RoutePro || got.Status != 200 {
+		t.Fatalf("success completion = %+v", got)
+	}
+
+	rejected := func(context.Context, codex.ResponsesRequest) (surface.FrameStream, error) {
+		return nil, &codex.ProviderError{StatusCode: 400, Kind: codex.ErrorUpstream4xx, Type: "invalid_request_error"}
+	}
+	f = newAdapterFixture(t, map[credentials.Subscription]surface.StreamResponses{credentials.Pro: rejected, credentials.Enterprise: rejected})
+	f.run(newTestAdapter(t, f, nil), newObserver(provider.AcceptCommitted, provider.RejectRecorded), bufferedBody)
+	got = f.lastCompletion()
+	if got.TransportOutcome != diagnostics.TransportUpstreamError || got.CommitState != diagnostics.CommitPrecommit || got.Status != 400 {
+		t.Fatalf("rejected completion = %+v", got)
+	}
+
+	f = newAdapterFixture(t, okClients(func() []codex.Frame { return textFrames("x", 1, 1) }))
+	f.run(newTestAdapter(t, f, nil), newObserver(provider.AcceptCommitted, provider.RejectRecorded), `{"model":"gpt","messages":"not-an-array"}`)
+	got = f.lastCompletion()
+	if got.TransportOutcome != diagnostics.TransportNotDispatched || got.CommitState != diagnostics.CommitPrecommit ||
+		got.ProviderKind != "" || got.AccountRoute != "" {
+		t.Fatalf("local failure completion = %+v", got)
+	}
+	var count int
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM request_log WHERE provider IS NULL AND account_route IS NULL AND subscription IS NULL`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("unpinned pre-dispatch failure log rows with a null provider = %d, %v", count, err)
+	}
+}
+
+// TestMeteringIntegrationRegistryIsSharedWithTheGateway proves the handler
+// exposes its own registry (the one the Codex adapter adapts selections
+// against), so the composition root shares one local catalogue.
+func TestMeteringIntegrationRegistryIsSharedWithTheGateway(t *testing.T) {
+	f := newAdapterFixture(t, okClients(func() []codex.Frame { return textFrames("x", 1, 1) }))
+	registry := f.handler.Registry()
+	if registry == nil || registry != f.handler.Registry() {
+		t.Fatal("handler registry unavailable or not stable")
+	}
+	snapshot := registry.Acquire()
+	defer snapshot.Release()
+	if _, ok := snapshot.Resolve("gpt", nil); !ok {
+		t.Fatal("shared registry does not resolve the configured alias")
+	}
+	var none *surface.Handler
+	if none.Registry() != nil {
+		t.Fatal("nil handler returned a registry")
 	}
 }

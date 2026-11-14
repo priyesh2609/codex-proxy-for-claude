@@ -224,6 +224,10 @@ func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request, key *cli
 	if gate != nil {
 		gate.state = state
 	}
+	// Local and buffered responses reach the connection when net/http
+	// finishes the request after this handler returns; give that final
+	// write a fresh deadline rather than one left over from a long stream.
+	defer armCodexWrite(w)
 	defer func() {
 		// In adapter mode the logged status is the gate's actual wire
 		// result, not the core's view of a refused commit or rejection.
@@ -632,12 +636,13 @@ func (h *Handler) consumeStream(w http.ResponseWriter, r *http.Request, streamin
 					payload := append(body, '\n')
 					w.WriteHeader(http.StatusOK)
 					result.committed = true
+					deadline := armCodexWrite(w)
 					written, writeErr := w.Write(payload)
 					if writeErr == nil && written != len(payload) {
 						writeErr = io.ErrShortWrite
 					}
 					if writeErr != nil {
-						result.err = writeErr
+						result.err = codexWriteError(writeErr, deadline)
 						result.downstream = true
 						return result
 					}
@@ -679,6 +684,38 @@ func setEvidenceHeaders(w http.ResponseWriter, subscription *credentials.Subscri
 	w.Header().Set(upstreamAttemptsHeader, strconv.FormatInt(upstreamAttempts, 10))
 }
 
+// codexWriteTimeout is the fixed per-write deadline of the Codex
+// surface paths (pinned routes, the bare overflow route, and CodexAdapter),
+// matching the native relay's anthropic.downstream_write_timeout default
+// without reading that key. It is re-armed before every downstream write and
+// flush, so a client that stops reading cannot hold the subscription's
+// protected slot or the upstream past it.
+const codexWriteTimeout = 30 * time.Second
+
+// codexDownstreamWriteTimeout holds codexWriteTimeout; tests
+// shorten it.
+var codexDownstreamWriteTimeout atomic.Int64
+
+func init() { codexDownstreamWriteTimeout.Store(int64(codexWriteTimeout)) }
+
+// armCodexWrite re-arms the per-write deadline on w and returns it. A writer
+// without deadline support (only a test recorder: every httpserver wrapper
+// unwraps to the connection) runs without one.
+func armCodexWrite(w http.ResponseWriter) time.Time {
+	deadline := time.Now().Add(time.Duration(codexDownstreamWriteTimeout.Load()))
+	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+	return deadline
+}
+
+// codexWriteError reports a write or flush failure at or after its deadline
+// as os.ErrDeadlineExceeded, however the connection layer wrapped it.
+func codexWriteError(err error, deadline time.Time) error {
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(deadline) {
+		return os.ErrDeadlineExceeded
+	}
+	return err
+}
+
 func writeSSEEvent(w http.ResponseWriter, event canonical.Event) (committed bool, downstream bool, err error) {
 	payload, err := translate.MarshalAnthropicEvent(event)
 	if err != nil {
@@ -687,21 +724,25 @@ func writeSSEEvent(w http.ResponseWriter, event canonical.Event) (committed bool
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	deadline := armCodexWrite(w)
 	written, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Kind, payload)
 	committed = written > 0
 	if err != nil {
-		return committed, true, err
+		return committed, true, codexWriteError(err, deadline)
 	}
+	deadline = armCodexWrite(w)
 	if err := http.NewResponseController(w).Flush(); err != nil {
-		return committed, true, err
+		return committed, true, codexWriteError(err, deadline)
 	}
 	return committed, false, nil
 }
 
 func writeStreamError(w http.ResponseWriter, errorType, message string) {
 	payload, _ := json.Marshal(errorEnvelope{Type: "error", Error: errorDetail{Type: errorType, Message: message}})
+	armCodexWrite(w)
 	_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
 	if flusher, ok := w.(http.Flusher); ok {
+		armCodexWrite(w)
 		flusher.Flush()
 	}
 }

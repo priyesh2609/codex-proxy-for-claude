@@ -70,7 +70,7 @@ func expectedSummaryRequest(t *testing.T, in transition.SummaryInput) []byte {
 	if len(in.PriorBridge) > 0 {
 		state = transition.BridgeActive
 	}
-	if err := b.Append([]byte(`{"model":"claude-src","max_tokens":8192,"stream":false,"system":` + string(summaryInstructionJSON) + `,"messages":`)); err != nil {
+	if err := b.Append([]byte(`{"model":"claude-src","max_tokens":8192,"stream":false,"system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":` + string(summaryInstructionJSON) + `}],"messages":`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := transition.ProjectSourceSummary(context.Background(), transition.SourceSummaryInput{
@@ -307,5 +307,37 @@ func TestSummaryAnthropicReleasesSlotOnPanic(t *testing.T) {
 	}()
 	if inUse, acquired, released := pool.counts(); inUse != 0 || acquired != 1 || released != 1 {
 		t.Fatalf("slot after panic: inUse=%d acquired=%d released=%d", inUse, acquired, released)
+	}
+}
+
+// max_summary_content_bytes bounds the extracted text including a Markdown
+// fence that ValidateSummary removes afterwards: validSummaryDoc is 203 bytes
+// and "```json\n"+doc+"\n```" is 215, so a 215-byte bound accepts it and a
+// 214-byte bound rejects it although the unfenced document would fit.
+func TestSummaryAnthropicContentBoundCountsFence(t *testing.T) {
+	fenced := "```json\n" + validSummaryDoc + "\n```"
+	up := startUpstream(t, false, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, summaryReply(fenced[:5], fenced[5:]))
+	})
+	c := testClient(t, testOptions(), up)
+	pool := newTestPool(1)
+	for _, tc := range []struct {
+		max int
+		ok  bool
+	}{{len(fenced), true}, {len(fenced) - 1, false}} {
+		in := summaryInput(summaryConversation, nil)
+		in.MaxContentBytes = tc.max
+		res, err := NewSummaryGenerator(c, pool).Generate(context.Background(), in)
+		if tc.ok && (err != nil || string(res.Body) != fenced) {
+			t.Fatalf("max=%d: err=%v body=%q, want the fenced summary", tc.max, err, res.Body)
+		}
+		if !tc.ok && (!errors.Is(err, ErrSummaryOutput) || res.Body != nil || res.Usage == nil) {
+			t.Fatalf("max=%d: err=%v body=%q usage=%v, want summary_output_invalid with usage", tc.max, err, res.Body, res.Usage)
+		}
+	}
+	if len(validSummaryDoc) >= len(fenced)-1 {
+		t.Fatal("fixture: the unfenced document must fit the rejecting bound")
 	}
 }

@@ -23,6 +23,10 @@ var errRuntimeEvidenceUnavailable = errors.New("runtime evidence unavailable")
 // RuntimeEvidence contains non-secret, process-local facts used to guard the
 // explicitly armed live acceptance scenarios. It must never contain account
 // identity or credential material.
+//
+// The runtime constructs it only after the listener is bound, so a process
+// that failed to bind never produces a startup ID and the ID a controller
+// reads always belongs to a process that is actually serving.
 type RuntimeEvidence struct {
 	startupID  string
 	proRPMView func() (meter.RPMSnapshot, bool)
@@ -47,6 +51,34 @@ func (e *RuntimeEvidence) StartupID() string {
 		return ""
 	}
 	return e.startupID
+}
+
+// ValidStartupID reports the exact startup-ID form: 16 random bytes as 32
+// lowercase hexadecimal characters.
+func ValidStartupID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// healthBody is the GET /health liveness body. A loopback peer of a serving
+// process also receives the startup ID (the same value as the startup
+// header); anyone else, or a handler without evidence, receives only ok.
+func (e *RuntimeEvidence) healthBody(remoteAddr string) any {
+	if e == nil || !remoteIsLoopback(remoteAddr) {
+		return map[string]bool{"ok": true}
+	}
+	return struct {
+		OK        bool   `json:"ok"`
+		StartupID string `json:"startup_id"`
+	}{OK: true, StartupID: e.startupID}
 }
 
 func withRuntimeEvidence(evidence *RuntimeEvidence, next http.Handler) http.Handler {

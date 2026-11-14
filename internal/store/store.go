@@ -70,22 +70,34 @@ func Open(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	database.SetMaxOpenConns(8)
-	store := &Store{DB: database}
-	if err := store.migrate(context.Background()); err != nil {
+	if err := (&Store{DB: database}).migrate(context.Background()); err != nil {
 		_ = database.Close()
 		return nil, err
 	}
+	// close(2) on ANY descriptor for a file drops every POSIX lock this process
+	// holds on it, including SQLite's SHARED lock on the database and its DMS
+	// lock on -shm. Close the migration pool before the descriptor checks and
+	// open the returned pool only after the last descriptor is closed.
+	if err := database.Close(); err != nil {
+		return nil, fmt.Errorf("close migration pool: %w", err)
+	}
 	if err := verifyDatabaseFile(databasePath, databaseFile); err != nil {
-		_ = database.Close()
 		return nil, err
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if err := secureExistingSQLiteFile(databasePath + suffix); err != nil {
-			_ = database.Close()
 			return nil, err
 		}
 	}
-	return store, nil
+	if err := databaseFile.Close(); err != nil {
+		return nil, errors.New("close database file")
+	}
+	database, err = sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	database.SetMaxOpenConns(8)
+	return &Store{DB: database}, nil
 }
 
 func secureDataDirectory(path string) error {

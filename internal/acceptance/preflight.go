@@ -73,13 +73,20 @@ func ProbeRuntime(ctx context.Context, baseURL string, limits Limits) (RuntimeSt
 	if err != nil || int64(len(body)) > limits.MaxBodyBytes {
 		return RuntimeState{}, &AcceptanceError{code: ErrorResponse, scenario: "preflight"}
 	}
+	// The liveness body is exactly {"ok":true,"startup_id":"<32 hex>"}, and
+	// its startup ID must equal the header's: a controller can then never
+	// arm against a different loopback process than the one that answered.
 	var health struct {
-		OK bool `json:"ok"`
+		OK        bool    `json:"ok"`
+		StartupID *string `json:"startup_id"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&health); err != nil || !health.OK || decoder.Decode(&struct{}{}) != io.EOF {
 		return RuntimeState{}, &AcceptanceError{code: ErrorResponse, scenario: "preflight"}
+	}
+	if health.StartupID == nil || !httpserver.ValidStartupID(*health.StartupID) || *health.StartupID != startupValues[0] {
+		return RuntimeState{}, &AcceptanceError{code: ErrorEvidence, scenario: "preflight"}
 	}
 	return RuntimeState{StartupID: startupValues[0], ProRPMLimit: limit, ProRPMUsed: used}, nil
 }

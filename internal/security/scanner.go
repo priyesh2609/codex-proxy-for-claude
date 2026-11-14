@@ -1425,7 +1425,7 @@ func maskFrozenScannerFixture(name string, b []byte) {
 	}
 	for _, s := range []span{
 		{"internal/acceptance/controller_test.go", "98452a535b9a929644ba704524c3fb422339a15ba7947cc51f02f4ce7e0bd01c", 160, 36},
-		{"internal/httpserver/handler_test.go", "6df98ab4147ba15cbb7b8deaaea1107c506523174f4f4c80f1002088267edf79", 7757, 36},
+		{"internal/httpserver/handler_test.go", "63284b998cd2a3ae9994805e20159aea8f721193a33d1978fdeab66879cdbbf4", 7757, 36},
 		{"internal/phase0/redact_test.go", "8d35d11ee93b818851673d9e7d67cdbfb8e427481f4af6cc9b63aad8777fc56c", 1781, 53},
 	} {
 		if name != s.name || s.offset < 0 || s.length < 1 || s.offset+s.length > len(b) {

@@ -7,7 +7,9 @@ package anthropictransport
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"codex-proxy-for-claude/internal/modelregistry"
@@ -25,13 +27,124 @@ type UsageReporter func(context.Context, provider.Binding, provider.UsageObserva
 // from the injected normal native pool (the same pool native count, model
 // detail, and the Anthropic-source summary use).
 type Adapter struct {
-	client *Client
-	native provider.CapacityPool
-	usage  UsageReporter
+	client   *Client
+	native   provider.CapacityPool
+	usage    UsageReporter
+	dispatch DispatchReporter
 }
 
 func NewAdapter(client *Client, native provider.CapacityPool, usage UsageReporter) *Adapter {
 	return &Adapter{client: statusObservingClient(client), native: native, usage: usage}
+}
+
+// Closed section-13 transport outcomes reported by the native adapter.
+const (
+	TransportNotDispatched      = "not_dispatched"
+	TransportComplete           = "complete"
+	TransportUpstreamError      = "upstream_error"
+	TransportConnectError       = "connect_error"
+	TransportHeaderTimeout      = "header_timeout"
+	TransportBodyIdleTimeout    = "body_idle_timeout"
+	TransportStreamError        = "stream_error"
+	TransportDownstreamStall    = "downstream_stall"
+	TransportClientCanceled     = "client_canceled"
+	TransportAcceptanceConflict = "acceptance_conflict"
+	TransportCommitInvariant    = "commit_invariant"
+)
+
+// DispatchReport is the value-free diagnostic of one native inference. It
+// carries no header, body, credential, or provider text.
+type DispatchReport struct {
+	// Binding is the native binding the request targeted.
+	Binding provider.Binding
+	// Dispatched is true once the request was handed to the upstream
+	// transport; a local failure before that (header validation, native
+	// capacity, a canceled acquisition) leaves it false and attributes
+	// nothing to the provider.
+	Dispatched bool
+	// Upstream is true when the upstream returned a response status.
+	Upstream bool
+	// Transport is one closed section-13 transport outcome.
+	Transport string
+	// Observer is the best-effort usage-observer result.
+	Observer ObservationOutcome
+	// Committed is true when the downstream response was committed.
+	Committed bool
+	// UpstreamRequestID is grammar-validated or empty.
+	UpstreamRequestID string
+	// CacheRead and CacheWrite are the observed cache counters, zero unless
+	// the observer recorded a complete usage object.
+	CacheRead, CacheWrite int64
+}
+
+// DispatchReporter receives exactly one DispatchReport per native
+// inference, synchronously, before Serve returns. A panic is swallowed.
+type DispatchReporter func(context.Context, DispatchReport)
+
+// NewNativeHeaderView returns the call-scoped closed header view of one
+// inbound request that the coordinator hands an Anthropic-source summary:
+// only the client's own Authorization, X-Api-Key, anthropic-*, and
+// User-Agent fields, never a local cdx_ key. It is valid only while the
+// request is live (Apply fails once its context ends), and its String,
+// GoString, and JSON forms are redacted.
+func NewNativeHeaderView(r *http.Request) transition.NativeHeaderView {
+	if r == nil {
+		return nativeHeaderView{}
+	}
+	return nativeHeaderView{ctx: r.Context(), header: r.Header}
+}
+
+type nativeHeaderView struct {
+	ctx    context.Context
+	header http.Header
+}
+
+var errHeaderViewExpired = errors.New("anthropictransport: header view expired")
+
+func (v nativeHeaderView) Apply(out http.Header) error {
+	if v.ctx == nil || v.ctx.Err() != nil || out == nil {
+		return errHeaderViewExpired
+	}
+	for name, values := range stripLocalCredentials(v.header) {
+		lower := strings.ToLower(name)
+		if lower == "authorization" || lower == "x-api-key" || lower == "user-agent" || strings.HasPrefix(lower, "anthropic-") {
+			canonical := http.CanonicalHeaderKey(name)
+			out[canonical] = append(out[canonical], values...)
+		}
+	}
+	return nil
+}
+
+func (nativeHeaderView) String() string               { return "[REDACTED_HEADERS]" }
+func (nativeHeaderView) GoString() string             { return "[REDACTED_HEADERS]" }
+func (nativeHeaderView) MarshalJSON() ([]byte, error) { return []byte(`"[REDACTED_HEADERS]"`), nil }
+
+// NativeOptions carries the optional native reporters.
+type NativeOptions struct {
+	Usage    UsageReporter
+	Dispatch DispatchReporter
+	// SummaryMaxOutputTokens is handoff.max_output_tokens; zero keeps the
+	// default SummaryMaxOutputTokens.
+	SummaryMaxOutputTokens int
+}
+
+// NewLoopbackClient builds a client for a loopback test origin
+// (http://127.0.0.1:<port> or http://[::1]:<port>). Production always uses
+// NewClient's fixed origin; configuration can never select this, and only
+// the composition root's injected test options reach it.
+func NewLoopbackClient(origin string, opts Options) (*Client, error) {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || u.Port() == "" {
+		return nil, errors.New("anthropictransport: loopback origin required")
+	}
+	ip := net.ParseIP(u.Hostname())
+	if ip == nil || !ip.IsLoopback() {
+		return nil, errors.New("anthropictransport: loopback origin required")
+	}
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+	return newClient(origin, newTransport(opts), opts)
 }
 
 type upstreamStatusKey struct{}
@@ -77,14 +190,23 @@ type Native struct {
 // NewNative wires the concrete native constructors. The discovery and
 // normal pools must be distinct instances.
 func NewNative(client *Client, discovery, native provider.CapacityPool, usage UsageReporter) (*Native, error) {
+	return NewNativeWithOptions(client, discovery, native, NativeOptions{Usage: usage})
+}
+
+// NewNativeWithOptions is NewNative plus the optional per-inference
+// dispatch reporter the composition root uses for request-log attribution
+// and section-13 diagnostics.
+func NewNativeWithOptions(client *Client, discovery, native provider.CapacityPool, options NativeOptions) (*Native, error) {
 	if client == nil || discovery == nil || native == nil || discovery == native {
 		return nil, errors.New("anthropictransport: invalid native wiring")
 	}
+	adapter := NewAdapter(client, native, options.Usage)
+	adapter.dispatch = options.Dispatch
 	return &Native{
-		Adapter: NewAdapter(client, native, usage),
+		Adapter: adapter,
 		Counter: NewCounter(client, native),
 		Models:  NewModels(client, discovery, native),
-		Summary: NewSummaryGenerator(client, native),
+		Summary: NewSummaryGenerator(client, native).WithMaxOutputTokens(options.SummaryMaxOutputTokens),
 	}, nil
 }
 
@@ -104,6 +226,7 @@ func (a *Adapter) Serve(ctx context.Context, w http.ResponseWriter, r *http.Requ
 
 	header, lerr := nativeRequestHeaders(stripLocalCredentials(r.Header), r.Trailer)
 	if lerr != nil {
+		defer a.reportLocal(ctx, g)
 		return g.localFailure(provider.FailureTranslation, lerr.status, lerr.errType, lerr.message)
 	}
 	token, capacity := a.native.Acquire(ctx)
@@ -111,10 +234,13 @@ func (a *Adapter) Serve(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	case capacity == provider.CapacityAcquired && token != nil:
 		defer token.Release()
 	case capacity == provider.CapacityCanceled:
+		defer a.reportLocal(ctx, g)
 		return g.localFailure(provider.FailureCanceled, 0, "", "")
 	case capacity == provider.CapacityExhausted:
+		defer a.reportLocal(ctx, g)
 		return g.localFailure(provider.FailureTransport, http.StatusTooManyRequests, "rate_limit_error", "native provider capacity exhausted")
 	default:
+		defer a.reportLocal(ctx, g)
 		return g.localFailure(provider.FailureTranslation, http.StatusInternalServerError, "api_error", "internal error")
 	}
 
@@ -125,11 +251,80 @@ func (a *Adapter) Serve(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		Header: header, Body: body, Observe: true, BeforeCommit: g.beforeCommit,
 	})
 	outcome := g.outcome(res)
+	a.report(ctx, g, res)
 	if outcome.Accepted && res.Outcome == provider.RelayComplete &&
 		res.Observation.Outcome == ObservationRecorded && res.Observation.Usage.Valid() {
 		reportUsage(ctx, a.usage, g.binding, res.Observation.Usage)
 	}
 	return outcome
+}
+
+// reportLocal reports a failure found before the request reached the
+// upstream transport: nothing is attributed to the provider.
+func (a *Adapter) reportLocal(ctx context.Context, g *commitGate) {
+	a.deliver(ctx, DispatchReport{Binding: g.binding, Transport: TransportNotDispatched, Observer: ObservationNotApplicable})
+}
+
+// report classifies one relay into the closed section-13 transport outcome.
+func (a *Adapter) report(ctx context.Context, g *commitGate, res relayResult) {
+	upstream := res.Committed || g.upstreamStatus != 0 || (g.observedStatus >= 100 && g.observedStatus <= 599)
+	rep := DispatchReport{
+		Binding: g.binding, Dispatched: true, Upstream: upstream, Committed: g.tracked,
+		Observer: res.Observation.Outcome, UpstreamRequestID: res.UpstreamRequestID,
+	}
+	if rep.Observer == "" {
+		rep.Observer = ObservationNotApplicable
+	}
+	if !provider.ValidUpstreamRequestID(rep.UpstreamRequestID) {
+		rep.UpstreamRequestID = ""
+	}
+	if res.Observation.Outcome == ObservationRecorded && res.Observation.Usage.Valid() {
+		rep.CacheRead, rep.CacheWrite = res.Observation.Usage.CacheRead, res.Observation.Usage.CacheWrite
+	}
+	switch res.Outcome {
+	case provider.RelayComplete:
+		rep.Transport = TransportComplete
+		if g.upstreamStatus != 0 || res.Status < 200 || res.Status > 299 {
+			rep.Transport = TransportUpstreamError
+		}
+	case provider.RelayLocalError:
+		switch res.reason {
+		case "response_header_timeout":
+			rep.Transport = TransportHeaderTimeout
+		case "metadata", "status":
+			rep.Transport = TransportUpstreamError
+		case "write_deadline_unsupported", "request":
+			rep.Dispatched, rep.Transport = false, TransportNotDispatched
+		default:
+			rep.Transport = TransportConnectError
+		}
+	case provider.RelayStreamFailure:
+		rep.Transport = TransportStreamError
+		if res.reason == "upstream_idle" {
+			rep.Transport = TransportBodyIdleTimeout
+		}
+	case provider.RelayDownstreamStall:
+		rep.Transport = TransportDownstreamStall
+	default: // client canceled, or a commit or rejection the observer refused
+		rep.Transport = TransportClientCanceled
+		switch {
+		case g.acceptCalled && g.accept == provider.AcceptConflict:
+			rep.Transport = TransportAcceptanceConflict
+		case g.acceptCalled && g.accept == provider.AcceptWriteFailed:
+			rep.Transport = TransportCommitInvariant
+		case g.rejectCalled && g.reject == provider.RejectConflict:
+			rep.Transport = TransportAcceptanceConflict
+		}
+	}
+	a.deliver(ctx, rep)
+}
+
+func (a *Adapter) deliver(ctx context.Context, rep DispatchReport) {
+	if a == nil || a.dispatch == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	a.dispatch(ctx, rep)
 }
 
 func reportUsage(ctx context.Context, report UsageReporter, binding provider.Binding, usage provider.UsageObservation) {

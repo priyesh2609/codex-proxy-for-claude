@@ -29,12 +29,25 @@ design and security review.
 | Proxy `reauth` / `logout` | Reauthentication is external followed by re-import; no proxy command deletes credential rows or source files. | Atomic replacement/deletion semantics, rollback, and sibling-isolation tests. |
 | `--strict-plan` | Plan labels are observational hints. Enterprise may report upstream `business`. | Exact accepted-plan mapping and recovery UX. |
 | Credential/signature master-key rotation command | No in-place key rotation CLI. | Transactional re-encryption, crash recovery, backup compatibility, and compromise procedure. |
+| Anthropic account selection, budgets, or failover | Claude Code owns the Claude login; the proxy forwards the active OAuth credential per request and never stores, identifies, budgets, or fails over Claude accounts. | A reviewed account-identity and credential-storage design. |
+| Codex aliases in the `/model` picker on subscription login | Claude Code `2.1.282` skips gateway discovery without an API key or auth token (amendment A1). Codex aliases are typed exactly with `/model <alias>`; the merged discovery endpoint still serves any client that calls it. | A later pinned Claude Code build that runs discovery with subscription OAuth, proven by a new Phase 0 capture. |
+| Persistent handoff state | Handoff summaries are memory-only and bounded; a restart forgets them and later boundaries fail open. | Encrypted persistence, retention, and privacy review. |
+| Non-Darwin offline maintenance preflight | `scripts/claude-settings-preimage.sh` and the legacy open-handle check in `codex-proxy data backup` require Darwin (`KERN_PROC_ALL`, `/usr/sbin/lsof`); elsewhere they return `preflight_unavailable`. | A verified process/open-handle inspector for the target platform. |
+| Online (hot) data backup | `codex-proxy data backup` requires a stopped data directory and the exclusive lock. | SQLite online-backup semantics, key consistency, and lock interaction. |
+| Schema downgrade | Schema 12 is forward-only; rollback restores a pre-upgrade whole-directory backup. | A reviewed reverse migration with data-loss analysis. |
+| Enterprise inference acceptance | All three Enterprise ledgers are consumed; zero Enterprise-bearing inference is authorized. | New explicit owner approval and a new immutable gate. Existing ledgers are never reset or reused. |
+| Secure erase of settings/credential residue | Maintenance removes transaction artifacts and zeroes buffers but claims no media-level secure erase. | A platform storage threat model. |
 | Prompt-cache or SigStore persistence | Cache affinity and encrypted-reasoning continuity are bounded in memory. | Encrypted persistence design, isolation keys, expiry, and replay analysis. |
 
 ## Explicitly excluded from v1
 
 - Public or multi-user hosting.
-- A global Claude or Codex settings rewrite.
+- Any automatic global Claude or Codex settings rewrite. The one-time Claude
+  Code settings change is a manual, offline, operator-run procedure in
+  `docs/OPERATIONS.md`.
+- `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` as a way to reach the gateway;
+  both must remain unset because either overrides the Claude subscription
+  login.
 - Sharing one `CODEX_HOME`, auth file, access token, account header bag, catalog,
   refresh lock, SigStore entry, or circuit state across subscriptions.
 - API-key fallback for ChatGPT, `codex exec`, Codex task creation, WebSocket

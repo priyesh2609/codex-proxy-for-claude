@@ -36,7 +36,7 @@ var responseDenied = map[string]bool{
 	"connection": true, "keep-alive": true, "proxy-authenticate": true, "proxy-authorization": true,
 	"te": true, "transfer-encoding": true, "upgrade": true, "set-cookie": true, "set-cookie2": true,
 	"forwarded": true, "x-real-ip": true, "via": true, "location": true, "refresh": true,
-	"alt-svc": true, "trailer": true, "content-length": true,
+	"alt-svc": true, "trailer": true, "content-length": true, "x-request-id": true,
 }
 
 // headerValues collects every value of name across case variants, in order.
@@ -74,7 +74,8 @@ func requestFieldDenied(lower string, nominated map[string]bool) bool {
 }
 
 func responseFieldDenied(lower string, nominated map[string]bool) bool {
-	return responseDenied[lower] || nominated[lower] || strings.HasPrefix(lower, "x-forwarded-")
+	return responseDenied[lower] || nominated[lower] || strings.HasPrefix(lower, "x-forwarded-") ||
+		strings.HasPrefix(lower, "x-codex-proxy-")
 }
 
 // nativeRequestHeaders builds the transparent native Anthropic request

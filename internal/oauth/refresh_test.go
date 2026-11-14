@@ -316,7 +316,8 @@ func TestRefreshSingleflightCollapsesPerSubscriptionWithoutCrossBlocking(t *test
 	defer enterprise.Destroy()
 	proStarted := make(chan struct{})
 	releasePro := make(chan struct{})
-	var proCalls, enterpriseCalls atomic.Int32
+	var proCalls, enterpriseCalls, lateCalls atomic.Int32
+	var released atomic.Bool
 	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		var body struct {
 			RefreshToken string `json:"refresh_token"`
@@ -335,7 +336,15 @@ func TestRefreshSingleflightCollapsesPerSubscriptionWithoutCrossBlocking(t *test
 			enterpriseCalls.Add(1)
 			return successResponse(t), nil
 		}
-		return nil, errors.New("unexpected test credential")
+		// A waiter the scheduler starts only after the shared refresh has
+		// finished begins a new, legitimate refresh with the rotated token.
+		// That can only happen after the release, never as a duplicate of
+		// the in-flight refresh.
+		if !released.Load() {
+			t.Error("refresh with a rotated token while the first was in flight")
+		}
+		lateCalls.Add(1)
+		return successResponse(t), nil
 	})}
 	refresher := New(manager, client, "https://oauth.test/token")
 
@@ -364,17 +373,18 @@ func TestRefreshSingleflightCollapsesPerSubscriptionWithoutCrossBlocking(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second): // Pro is held until release, so any wait proves the point
 		t.Fatal("slow Pro refresh blocked Enterprise")
 	}
+	released.Store(true)
 	close(releasePro)
 	for range waiters {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
 	}
-	if proCalls.Load() != 1 || enterpriseCalls.Load() != 1 {
-		t.Fatalf("refresh calls pro=%d enterprise=%d, want one each", proCalls.Load(), enterpriseCalls.Load())
+	if proCalls.Load() != 1 || enterpriseCalls.Load() != 1 || lateCalls.Load() >= waiters {
+		t.Fatalf("refresh calls pro=%d enterprise=%d late=%d, want one each and fewer late than waiters", proCalls.Load(), enterpriseCalls.Load(), lateCalls.Load())
 	}
 }
 

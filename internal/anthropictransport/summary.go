@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -37,7 +38,18 @@ const (
 	ErrSummaryOutput    provider.Error = "summary_output_invalid"
 )
 
+// ClaudeCodeIdentity is the first system block of every Anthropic summary
+// request. Anthropic accepts a Claude-subscription OAuth credential only for
+// requests whose first system text block is exactly this line, and the
+// summary forwards the client's own credential (spec amendment S114).
+const ClaudeCodeIdentity = "You are Claude Code, Anthropic's official CLI for Claude."
+
 var summaryInstructionJSON = mustJSON(SummaryInstruction)
+
+// summarySystemJSON is the fixed system array: the identity block, then the
+// summary instruction.
+var summarySystemJSON = []byte(`[{"type":"text","text":` + string(mustJSON(ClaudeCodeIdentity)) +
+	`},{"type":"text","text":` + string(summaryInstructionJSON) + `}]`)
 
 func mustJSON(v string) []byte {
 	encoded, err := json.Marshal(v)
@@ -52,12 +64,22 @@ func mustJSON(v string) []byte {
 // header view, the committed source model, and one slot from the same
 // normal native pool native inference, count, and model detail use.
 type SummaryGenerator struct {
-	client *Client
-	native provider.CapacityPool
+	client    *Client
+	native    provider.CapacityPool
+	maxTokens int
 }
 
 func NewSummaryGenerator(client *Client, native provider.CapacityPool) *SummaryGenerator {
-	return &SummaryGenerator{client: client, native: native}
+	return &SummaryGenerator{client: client, native: native, maxTokens: SummaryMaxOutputTokens}
+}
+
+// WithMaxOutputTokens sets the summary max_tokens from
+// handoff.max_output_tokens; a non-positive value keeps the default.
+func (g *SummaryGenerator) WithMaxOutputTokens(tokens int) *SummaryGenerator {
+	if tokens > 0 {
+		g.maxTokens = tokens
+	}
+	return g
 }
 
 // Generate hard-pins the source model, sends one non-streaming, tool-free
@@ -102,7 +124,7 @@ func (g *SummaryGenerator) Generate(ctx context.Context, in transition.SummaryIn
 	defer release()
 	scratch := new(transition.Scratch)
 	defer scratch.Zero()
-	if err := writeAnthropicSummaryRequest(ctx, builder, scratch, in); err != nil {
+	if err := writeAnthropicSummaryRequest(ctx, builder, scratch, in, g.maxTokens); err != nil {
 		return transition.SummaryResult{}, err
 	}
 
@@ -171,12 +193,12 @@ func (g *SummaryGenerator) Generate(ctx context.Context, in transition.SummaryIn
 	return transition.SummaryResult{Body: content, Usage: usage}, nil
 }
 
-func writeAnthropicSummaryRequest(ctx context.Context, b *transition.Builder, s *transition.Scratch, in transition.SummaryInput) error {
+func writeAnthropicSummaryRequest(ctx context.Context, b *transition.Builder, s *transition.Scratch, in transition.SummaryInput, maxTokens int) error {
 	model, err := json.Marshal(in.Source.ActualModel)
 	if err != nil {
 		return ErrSummaryInput
 	}
-	for _, part := range [][]byte{[]byte(`{"model":`), model, []byte(`,"max_tokens":8192,"stream":false,"system":`), summaryInstructionJSON, []byte(`,"messages":`)} {
+	for _, part := range [][]byte{[]byte(`{"model":`), model, []byte(`,"max_tokens":` + strconv.Itoa(maxTokens) + `,"stream":false,"system":`), summarySystemJSON, []byte(`,"messages":`)} {
 		if b.Append(part) != nil {
 			return ErrSummaryRequest
 		}

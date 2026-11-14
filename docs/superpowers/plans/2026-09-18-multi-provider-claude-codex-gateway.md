@@ -31,7 +31,7 @@ fixtures.
 **Binding design:**
 `docs/superpowers/specs/2026-09-18-multi-provider-claude-codex-gateway-design.md`
 at SHA-256
-`68a019565ec61e2c609b6a3db592105a8e1e2a781cb956c26972f08b424dde87`.
+`369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7`.
 
 **Review record:**
 `docs/superpowers/reviews/2026-09-18-multi-provider-gateway-review.md`.
@@ -180,7 +180,7 @@ branches are retained until final completion for recovery.
 Run:
 
 ```sh
-test "$(shasum -a 256 docs/superpowers/specs/2026-09-18-multi-provider-claude-codex-gateway-design.md | awk '{print $1}')" = "68a019565ec61e2c609b6a3db592105a8e1e2a781cb956c26972f08b424dde87"
+test "$(shasum -a 256 docs/superpowers/specs/2026-09-18-multi-provider-claude-codex-gateway-design.md | awk '{print $1}')" = "369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7"
 git diff --check
 mise exec -- go test ./...
 ```
@@ -511,10 +511,12 @@ non-10001 bind, production Anthropic origin, startup-ID file inside the data
 directory, no Enterprise configuration, no bare overflow, no global-setting
 write, no refresh, and an OAuth-preserving plain interactive Claude command.
 Reject `--bare`, API-key/auth-token environment overrides, and broad permission
-bypass. The shared `internal/claudecli` validator compares the installed
-nonsecret `claude --help` surface with the exact 2.1.273 fixture, accepts only
-plain interactive `claude` for this workflow, and fails closed on semantic
-drift before any live child is launched. Validate Pro JWT `exp` locally and require at least 20
+bypass. The shared `internal/claudecli` validator accepts any installed build
+(amendment S116: no version or help-text pin, since Claude Code self-updates
+every day or two), requires `--version` to be exactly `X.Y.Z (Claude Code)`
+and `--help` to still offer `--setting-sources`, `--strict-mcp-config`, and
+`--permission-mode` with `"manual"`, accepts only plain interactive `claude`
+for this workflow, and fails closed before any live child is launched. Validate Pro JWT `exp` locally and require at least 20
 minutes without retaining token bytes.
 
 ```sh
@@ -1501,7 +1503,9 @@ isolation both ways, timeout/cancel, usage even on invalid body, and zeroing.
 For each source, assert the exact outgoing provider request produced from Task
 10C's projection: verified restart-marker cleanup, boundary-thinking removal,
 prior bridge inclusion, the fixed instruction, committed source model and
-source credential only, no tools, `stream:false`, one bounded clone, and
+source credential only, no tools, `stream:false` for Anthropic and
+`stream:true` SSE with the spec's three stream bounds for Codex, one bounded
+clone, and
 exactly-once zero/release. Anthropic-source requests use only the closed
 internal header builder; Codex-source requests ignore native headers and use
 only the committed Codex subscription credentials. The summary generator is
@@ -2710,7 +2714,8 @@ mise exec -- go test -race ./internal/store ./internal/cli ./internal/acceptance
   -run 'Test(Migration12Concurrent|DataDirLock|DataBackup|DataRestore|StoppedBackupRestoreContract)' -count=20
 mise exec -- go test -race ./internal/settingsbackup ./cmd/claude-settings-preimage -count=20
 env -u CODEX_PROXY_GATEWAY_ACCEPTANCE mise exec -- go test -race \
-  -tags=liveacceptance ./internal/acceptance ./cmd/gateway-acceptance -count=20
+  -tags=liveacceptance ./internal/acceptance ./cmd/gateway-acceptance \
+  -skip '^TestGatewayLiveAcceptance$' -count=20
 mise exec -- go test -race ./internal/security ./cmd/secret-scan -count=20
 ```
 

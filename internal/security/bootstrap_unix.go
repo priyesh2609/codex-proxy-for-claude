@@ -3,6 +3,7 @@
 package security
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -15,7 +16,10 @@ type BootstrapFailure string
 const (
 	FailureTracebackSuppression BootstrapFailure = "traceback_suppression_failed"
 	FailureCoreSuppression      BootstrapFailure = "core_dump_suppression_failed"
-	bootstrapMarker                              = "_CODEX_PROXY_PRIVACY_REEXEC"
+	// FailurePanicSuppressed is the only line the shared top-level panic
+	// boundary ever writes; the recovered value is never formatted.
+	FailurePanicSuppressed BootstrapFailure = "panic_suppressed"
+	bootstrapMarker                         = "_CODEX_PROXY_PRIVACY_REEXEC"
 )
 
 type bootstrapOps struct {
@@ -72,4 +76,26 @@ func bootstrap(env, args []string, ops bootstrapOps) BootstrapFailure {
 		return FailureCoreSuppression
 	}
 	return ""
+}
+
+// PanicBoundary is the fixed top-level panic boundary shared by every live
+// acceptance process (the liveacceptance TestMain and cmd/gateway-acceptance).
+// A panic raised by run on the calling goroutine is recovered, the value is
+// discarded without formatting, one fixed line is written, and exit code 2 is
+// returned. It must run only after Bootstrap has succeeded, so an unrecovered
+// panic on another goroutine is still printed without a traceback and without
+// a core file.
+func PanicBoundary(out io.Writer, run func() int) (code int) {
+	defer func() {
+		if recover() != nil {
+			if out != nil {
+				_, _ = io.WriteString(out, string(FailurePanicSuppressed)+"\n")
+			}
+			code = 2
+		}
+	}()
+	if run == nil {
+		return 2
+	}
+	return run()
 }

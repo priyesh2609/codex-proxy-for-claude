@@ -2,6 +2,8 @@ package anthropictransport
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -366,5 +368,118 @@ func TestRejectMetadataOverrunReportsTheUpstreamStatus(t *testing.T) {
 	}
 	if run.outcome != (provider.Outcome{Status: 200, Failure: provider.FailureTransport}) || !run.outcome.Valid() {
 		t.Fatalf("outcome = %+v", run.outcome)
+	}
+}
+
+// TestMeteringIntegrationNativeDispatchReport proves the native adapter's
+// single value-free dispatch report: only a request handed to the upstream
+// transport is attributed to the provider, and every relay result maps to
+// one closed section-13 transport outcome.
+func TestMeteringIntegrationNativeDispatchReport(t *testing.T) {
+	ok := startUpstream(t, false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Request-Id", "req_ok")
+		_, _ = io.WriteString(w, nonstreamReply)
+	})
+	bad := startUpstream(t, false, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Request-Id", "req bad value")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"no"}}`)
+	})
+	dead := testClientFor(t, testOptions(), "http://127.0.0.1:1", nil)
+	cases := []struct {
+		name   string
+		client *Client
+		pool   *testPool
+		header http.Header
+		want   DispatchReport
+	}{
+		{"complete", testClient(t, testOptions(), ok), newTestPool(1), nil, DispatchReport{
+			Dispatched: true, Upstream: true, Transport: TransportComplete, Observer: ObservationRecorded,
+			Committed: true, UpstreamRequestID: "req_ok", CacheRead: 2, CacheWrite: 1}},
+		{"upstream error", testClient(t, testOptions(), bad), newTestPool(1), nil, DispatchReport{
+			Dispatched: true, Upstream: true, Transport: TransportUpstreamError, Observer: ObservationMissing}},
+		{"connect error", dead, newTestPool(1), nil, DispatchReport{
+			Dispatched: true, Transport: TransportConnectError, Observer: ObservationNotApplicable}},
+		{"capacity", testClient(t, testOptions(), ok), newTestPool(0), nil, DispatchReport{
+			Transport: TransportNotDispatched, Observer: ObservationNotApplicable}},
+		{"invalid header", testClient(t, testOptions(), ok), newTestPool(1),
+			pairsHeader([][2]string{{"Authorization", "Bearer a"}, {"Authorization", "Bearer b"}}), DispatchReport{
+				Transport: TransportNotDispatched, Observer: ObservationNotApplicable}},
+	}
+	for _, tc := range cases {
+		n, err := NewNativeWithOptions(tc.client, newTestPool(1), tc.pool, NativeOptions{
+			Dispatch: func(_ context.Context, rep DispatchReport) {
+				// Reporter failure never changes the wire.
+				defer panic("reporter panic")
+				tc.want.Binding = rep.Binding
+				if rep != tc.want {
+					t.Errorf("%s: report = %+v, want %+v", tc.name, rep, tc.want)
+				}
+				tc.want.Transport = "reported"
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		observer := &recordingObserver{accept: provider.AcceptCommitted, reject: provider.RejectRecorded}
+		runServe(t, n.Adapter, observer, `{"model":"claude-x"}`, tc.header)
+		if tc.want.Transport != "reported" {
+			t.Fatalf("%s: no dispatch report delivered", tc.name)
+		}
+		if b := tc.want.Binding; b.Provider != provider.KindAnthropic || b.AccountRoute != provider.RouteActiveOAuth {
+			t.Fatalf("%s: binding = %+v", tc.name, b)
+		}
+	}
+}
+
+func TestMeteringIntegrationLoopbackClientRejectsNonLoopbackOrigins(t *testing.T) {
+	for _, origin := range []string{"https://api.anthropic.com", "http://example.com:80", "http://10.0.0.1:80", "http://127.0.0.1", "ftp://127.0.0.1:21"} {
+		if c, err := NewLoopbackClient(origin, testOptions()); err == nil || c != nil {
+			t.Fatalf("NewLoopbackClient(%q) accepted", origin)
+		}
+	}
+	if c, err := NewLoopbackClient("http://127.0.0.1:9", testOptions()); err != nil || c == nil {
+		t.Fatalf("loopback origin rejected: %v", err)
+	}
+}
+
+// TestMeteringIntegrationNativeHeaderViewIsClosedCallScopedAndRedacted
+// proves the composed header view handed to an Anthropic-source summary:
+// only the client's own credential, anthropic-*, and User-Agent fields,
+// never a local cdx_ key or other header, redacted in every text form, and
+// unusable once the request ends.
+func TestMeteringIntegrationNativeHeaderViewIsClosedCallScopedAndRedacted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer claude-oauth")
+	r.Header.Set("X-Api-Key", "cdx_"+strings.Repeat("A", 32))
+	r.Header.Set("Anthropic-Beta", "b1")
+	r.Header.Set("User-Agent", "claude-cli/1.0")
+	r.Header.Set("Cookie", "secret")
+	r.Header.Set("X-Codex-Proxy-Key", "cdx_"+strings.Repeat("B", 32))
+	view := NewNativeHeaderView(r)
+	out := http.Header{}
+	if err := view.Apply(out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 3 || out.Get("Authorization") != "Bearer claude-oauth" || out.Get("Anthropic-Beta") != "b1" || out.Get("User-Agent") != "claude-cli/1.0" {
+		t.Fatalf("applied = %v", out)
+	}
+	for _, text := range []string{fmt.Sprint(view), fmt.Sprintf("%#v", view)} {
+		if strings.Contains(text, "claude-oauth") || !strings.Contains(text, "REDACTED") {
+			t.Fatalf("view text %q", text)
+		}
+	}
+	if encoded, err := json.Marshal(view); err != nil || strings.Contains(string(encoded), "oauth") {
+		t.Fatalf("view JSON %s %v", encoded, err)
+	}
+	cancel()
+	if err := view.Apply(http.Header{}); err == nil {
+		t.Fatal("expired view applied")
+	}
+	if err := NewNativeHeaderView(nil).Apply(http.Header{}); err == nil {
+		t.Fatal("nil request view applied")
 	}
 }

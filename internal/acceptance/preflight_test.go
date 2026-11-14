@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/httpserver"
+	"codex-proxy-for-claude/internal/meter"
 )
 
 func TestProbeRuntimeRequiresExactBoundedLoopbackEvidence(t *testing.T) {
@@ -23,7 +25,7 @@ func TestProbeRuntimeRequiresExactBoundedLoopbackEvidence(t *testing.T) {
 		writer.Header().Set(httpserver.ProRPMLimitHeader, "1")
 		writer.Header().Set(httpserver.ProRPMUsedHeader, "0")
 		writer.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(writer, `{"ok":true}`)
+		_, _ = fmt.Fprint(writer, healthBody)
 	}))
 	defer server.Close()
 
@@ -88,6 +90,38 @@ func TestProbeRuntimeRefusesRedirectTimeoutOversizeAndAmbiguousEvidence(t *testi
 			limits: testLimits, want: ErrorEvidence,
 		},
 		{
+			name: "legacy body without startup id",
+			handler: func(writer http.ResponseWriter, _ *http.Request) {
+				validPreflightHeaders(writer.Header())
+				_, _ = fmt.Fprint(writer, `{"ok":true}`)
+			},
+			limits: testLimits, want: ErrorEvidence,
+		},
+		{
+			name: "body startup id from another process",
+			handler: func(writer http.ResponseWriter, _ *http.Request) {
+				validPreflightHeaders(writer.Header())
+				_, _ = fmt.Fprint(writer, `{"ok":true,"startup_id":"`+strings.Repeat("0", 32)+`"}`)
+			},
+			limits: testLimits, want: ErrorEvidence,
+		},
+		{
+			name: "uppercase body startup id",
+			handler: func(writer http.ResponseWriter, _ *http.Request) {
+				validPreflightHeaders(writer.Header())
+				_, _ = fmt.Fprint(writer, `{"ok":true,"startup_id":"`+strings.ToUpper(testStartupID)+`"}`)
+			},
+			limits: testLimits, want: ErrorEvidence,
+		},
+		{
+			name: "unknown body field",
+			handler: func(writer http.ResponseWriter, _ *http.Request) {
+				validPreflightHeaders(writer.Header())
+				_, _ = fmt.Fprint(writer, `{"ok":true,"startup_id":"`+testStartupID+`","providers":[]}`)
+			},
+			limits: testLimits, want: ErrorResponse,
+		},
+		{
 			name: "invalid counters",
 			handler: func(writer http.ResponseWriter, _ *http.Request) {
 				validPreflightHeaders(writer.Header())
@@ -113,7 +147,7 @@ func TestProbeRuntimeMakesExactlyOneRequest(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		validPreflightHeaders(writer.Header())
-		_, _ = fmt.Fprint(writer, `{"ok":true}`)
+		_, _ = fmt.Fprint(writer, healthBody)
 	}))
 	defer server.Close()
 	if _, err := ProbeRuntime(context.Background(), server.URL, testLimits()); err != nil {
@@ -128,4 +162,27 @@ func validPreflightHeaders(header http.Header) {
 	header.Set(httpserver.StartupIDHeader, testStartupID)
 	header.Set(httpserver.ProRPMLimitHeader, "1")
 	header.Set(httpserver.ProRPMUsedHeader, "0")
+}
+
+// healthBody is the exact liveness body of the serving process whose startup
+// header validPreflightHeaders sets.
+var healthBody = `{"ok":true,"startup_id":"` + testStartupID + `"}`
+
+// TestStartupIDPreflightMatchesTheRealHealthHandler binds the preflight to
+// the real handler: header and body carry the same startup ID.
+func TestStartupIDPreflightMatchesTheRealHealthHandler(t *testing.T) {
+	t.Parallel()
+	evidence, err := httpserver.NewRuntimeEvidence(func() (meter.RPMSnapshot, bool) { return meter.RPMSnapshot{Limit: 3, Used: 1}, true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{RuntimeEvidence: evidence}))
+	defer server.Close()
+	state, err := ProbeRuntime(context.Background(), server.URL, testLimits())
+	if err != nil {
+		t.Fatalf("ProbeRuntime: %v", err)
+	}
+	if state.StartupID != evidence.StartupID() || state.ProRPMLimit != 3 || state.ProRPMUsed != 1 {
+		t.Fatalf("runtime state = %#v", state)
+	}
 }

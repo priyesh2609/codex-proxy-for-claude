@@ -3,9 +3,13 @@
 package security
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -279,5 +283,200 @@ func main(){if c:=security.Bootstrap();c!=""{fmt.Fprintln(os.Stderr,c);os.Exit(1
 				t.Fatalf("crash artifacts: %v %v", files, err)
 			}
 		})
+	}
+}
+
+func TestPanicBoundaryWritesOnlyTheFixedLine(t *testing.T) {
+	for name, run := range map[string]func() int{
+		"string": func() int { panic("private-panic-canary") },
+		"error":  func() int { panic(errors.New("private-error-canary")) },
+		"nil-deref": func() int {
+			var values map[string]*int
+			return *values["private-map-canary"]
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			if code := PanicBoundary(&out, run); code != 2 || out.String() != "panic_suppressed\n" {
+				t.Fatalf("boundary %d %q", code, out.String())
+			}
+		})
+	}
+	var out bytes.Buffer
+	if code := PanicBoundary(&out, func() int { return 7 }); code != 7 || out.Len() != 0 {
+		t.Fatalf("pass-through %d %q", code, out.String())
+	}
+	if code := PanicBoundary(&out, nil); code != 2 || out.Len() != 0 {
+		t.Fatalf("nil runner %d %q", code, out.String())
+	}
+	if code := PanicBoundary(nil, func() int { panic("private") }); code != 2 {
+		t.Fatalf("nil writer %d", code)
+	}
+}
+
+// TestLiveEntrypointsBootstrapFirst proves both live acceptance processes run
+// the shared pre-secret bootstrap as their first statement, before any flag,
+// stdin, auth, or goroutine work, and that neither package can do work in an
+// initializer before that entry point.
+func TestLiveEntrypointsBootstrapFirst(t *testing.T) {
+	firstIsBootstrap := func(t *testing.T, name string, body *ast.BlockStmt) {
+		t.Helper()
+		if body == nil || len(body.List) == 0 {
+			t.Fatalf("%s has no body", name)
+		}
+		first, ok := body.List[0].(*ast.IfStmt)
+		if !ok {
+			t.Fatalf("%s: bootstrap is not the first statement", name)
+		}
+		assign, ok := first.Init.(*ast.AssignStmt)
+		if !ok || len(assign.Rhs) != 1 {
+			t.Fatalf("%s: missing bootstrap assignment", name)
+		}
+		call, ok := assign.Rhs[0].(*ast.CallExpr)
+		if !ok || len(call.Args) != 0 {
+			t.Fatalf("%s: bootstrap must be called without argument evaluation", name)
+		}
+		selector, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || selector.Sel.Name != "Bootstrap" {
+			t.Fatalf("%s: first call is not Bootstrap", name)
+		}
+		if qualifier, ok := selector.X.(*ast.Ident); !ok || qualifier.Name != "security" {
+			t.Fatalf("%s: first call is not security.Bootstrap", name)
+		}
+	}
+	noInitializerWork := func(t *testing.T, name string, file *ast.File) {
+		t.Helper()
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name == "init" {
+					t.Errorf("%s declares init", name)
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if value, ok := spec.(*ast.ValueSpec); ok {
+						for _, expr := range value.Values {
+							ast.Inspect(expr, func(n ast.Node) bool {
+								if _, ok := n.(*ast.FuncLit); ok {
+									return false
+								}
+								if call, ok := n.(*ast.CallExpr); ok {
+									// A []byte(...) conversion of a literal is pure.
+									if _, ok := call.Fun.(*ast.ArrayType); ok {
+										return true
+									}
+									if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+										if pkg, ok := selector.X.(*ast.Ident); ok && (pkg.Name == "regexp" || pkg.Name == "errors") {
+											return true
+										}
+									}
+									t.Errorf("%s package initializer calls a function", name)
+								}
+								return true
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	callOrder := func(body []ast.Stmt) []string {
+		var calls []string
+		for _, stmt := range body {
+			ast.Inspect(stmt, func(n ast.Node) bool {
+				if _, ok := n.(*ast.FuncLit); ok {
+					return false
+				}
+				if c, ok := n.(*ast.CallExpr); ok {
+					switch f := c.Fun.(type) {
+					case *ast.Ident:
+						calls = append(calls, f.Name)
+					case *ast.SelectorExpr:
+						calls = append(calls, f.Sel.Name)
+					}
+				}
+				return true
+			})
+		}
+		return calls
+	}
+	ordered := func(t *testing.T, name string, calls []string, want ...string) {
+		t.Helper()
+		last := -1
+		for _, needed := range want {
+			index := -1
+			for i := last + 1; i < len(calls); i++ {
+				if calls[i] == needed {
+					index = i
+					break
+				}
+			}
+			if index < 0 {
+				t.Fatalf("%s call order %v lacks %s after position %d", name, calls, needed, last)
+			}
+			last = index
+		}
+	}
+
+	fset := token.NewFileSet()
+	packages, err := parser.ParseDir(fset, "../../cmd/gateway-acceptance", func(info os.FileInfo) bool { return !strings.HasSuffix(info.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := packages["main"]
+	if pkg == nil {
+		t.Fatal("gateway-acceptance main package missing")
+	}
+	var main *ast.FuncDecl
+	for name, file := range pkg.Files {
+		noInitializerWork(t, name, file)
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "main" {
+				main = fn
+			}
+		}
+	}
+	if main == nil {
+		t.Fatal("gateway-acceptance main missing")
+	}
+	firstIsBootstrap(t, "gateway-acceptance main", main.Body)
+	for _, stmt := range main.Body.List[1:] {
+		if _, ok := stmt.(*ast.DeferStmt); ok {
+			t.Fatal("gateway-acceptance main relies on deferred cleanup")
+		}
+	}
+	ordered(t, "gateway-acceptance main", callOrder(main.Body.List[1:]), "NotifyContext", "InstallSIGQUIT", "PanicBoundary", "stopQuit", "stopSignals", "Exit")
+
+	testMainFile, err := parser.ParseFile(fset, "../acceptance/live_testmain_test.go", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(testMainFile.Comments) == 0 || testMainFile.Comments[0].List[0].Text != "//go:build liveacceptance" {
+		t.Fatal("live TestMain is not confined to the liveacceptance build")
+	}
+	var testMain *ast.FuncDecl
+	for _, decl := range testMainFile.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "TestMain" {
+			testMain = fn
+		}
+	}
+	if testMain == nil {
+		t.Fatal("live TestMain missing")
+	}
+	firstIsBootstrap(t, "live TestMain", testMain.Body)
+	ordered(t, "live TestMain", callOrder(testMain.Body.List[1:]), "NotifyContext", "InstallSIGQUIT", "PanicBoundary", "stopQuit", "stopSignals", "Exit")
+
+	// No acceptance package file (ordinary, test, or live-tagged) may do work
+	// in an initializer before TestMain or main.
+	acceptanceFiles, err := filepath.Glob("../acceptance/*.go")
+	if err != nil || len(acceptanceFiles) == 0 {
+		t.Fatal("acceptance sources missing")
+	}
+	for _, path := range acceptanceFiles {
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		noInitializerWork(t, path, file)
 	}
 }

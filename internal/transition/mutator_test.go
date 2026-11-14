@@ -3,11 +3,16 @@ package transition
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/fstest"
+	"time"
 
 	"codex-proxy-for-claude/internal/provider"
 )
@@ -40,9 +45,12 @@ func summaryConversation(t testing.TB) string {
 		`],"system":"sys"}`
 }
 
+// summaryGolden carries tool_use/tool_result blocks as text blocks holding
+// their escaped block JSON: the summary request declares no tools, and
+// Anthropic rejects tool blocks in a request without them.
 const summaryGolden = `[{"content":"hello","role":"user"},` +
-	`{"content":[{"type":"text","text":"answer"},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"path":"/a"}}],"role":"assistant"},` +
-	`{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"file"}]},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBO"}},{"type":"document","source":{"type":"text","media_type":"text/plain","data":"doc"}}],"role":"user"},` +
+	`{"content":[{"type":"text","text":"answer"},{"type":"text","text":"{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"path\":\"/a\"}}"}],"role":"assistant"},` +
+	`{"content":[{"type":"text","text":"{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"file\"}]}"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBO"}},{"type":"document","source":{"type":"text","media_type":"text/plain","data":"doc"}}],"role":"user"},` +
 	`{"content":[{"type" : "text", "text":"spaced"}],"role":"assistant"},` +
 	`{"content":[{"type":"text","text":"latest","cache_control":{"type":"ephemeral"}}],"role":"user"}]`
 
@@ -372,5 +380,516 @@ func TestBuilderReleaseZeroes(t *testing.T) {
 	b.Release()
 	if !bytes.Equal(held, make([]byte, len(held))) || b.Len() != 0 || len(b.Bytes()) != 0 {
 		t.Fatalf("released builder still holds %q (len %d)", held, b.Len())
+	}
+}
+
+// ---- Task 13: target projection, injection, provenance ----
+
+const testBridge = "{\"version\":1,\"objective\":\"fix \\\"bug\\\"\"}"
+
+func bridgeBlock(doc string) string {
+	return `{"type":"text","text":"` + jsonEscapeForTest(targetBridgePrologue+doc+targetBridgeEpilogue) + `"}`
+}
+
+type targetRun struct {
+	res TargetResult
+	err error
+	out string
+	s   *Scratch
+	b   *Builder
+}
+
+func runTarget(t *testing.T, in TargetInput, capacity int) targetRun {
+	t.Helper()
+	if in.MarkerKey == nil {
+		in.MarkerKey = testMarkerKey
+	}
+	if in.Legacy == LegacyDecisionInvalid {
+		in.Legacy = LegacyDecisionRejectAmbiguous
+	}
+	s := new(Scratch)
+	b := mustBuilder(t, capacity)
+	res, err := ProjectTarget(context.Background(), in, s, b)
+	if !scratchIsZero(s) {
+		t.Fatal("scratch not zeroed")
+	}
+	for _, c := range b.buf[b.n:] {
+		if c != 0 {
+			t.Fatal("builder spare capacity not zeroed")
+		}
+	}
+	return targetRun{res, err, string(b.Bytes()), s, b}
+}
+
+// projected returns the dispatch bytes: the builder when changed, else the body.
+func (r targetRun) projected(body string) string {
+	if r.res.Changed {
+		return r.out
+	}
+	if r.out != "" {
+		panic("unchanged projection wrote the builder")
+	}
+	return body
+}
+
+func TestTargetProjectionRejectsInvalidInput(t *testing.T) {
+	key := testAnchorKey(t)
+	body := `{"messages":[{"role":"user","content":"q"}]}`
+	a := anchorOf(t, body, 0, key)
+	valid := TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body), MarkerKey: testMarkerKey, Legacy: LegacyDecisionRejectAmbiguous}
+	if r := runTarget(t, valid, 1<<10); r.err != nil {
+		t.Fatalf("valid input rejected: %v", r.err)
+	}
+	for name, mut := range map[string]func(*TargetInput){
+		"target":         func(in *TargetInput) { in.Target = "x" },
+		"conversation":   func(in *TargetInput) { in.Conversation = nil },
+		"legacy":         func(in *TargetInput) { in.Legacy = LegacyDecision(9) },
+		"marker key":     func(in *TargetInput) { in.MarkerKey = []byte("short") },
+		"bridge anchor":  func(in *TargetInput) { in.Bridge, in.AnchorKey = []byte(testBridge), key },
+		"bridge key":     func(in *TargetInput) { in.Bridge, in.Anchor = []byte(testBridge), a },
+		"bridge control": func(in *TargetInput) { in.Bridge, in.Anchor, in.AnchorKey = []byte("a\x01"), a, key },
+		"bridge utf8":    func(in *TargetInput) { in.Bridge, in.Anchor, in.AnchorKey = []byte("a\xff"), a, key },
+		"bridge empty":   func(in *TargetInput) { in.Bridge, in.Anchor, in.AnchorKey = []byte{}, a, key },
+	} {
+		in := valid
+		mut(&in)
+		if r := runTarget(t, in, 1<<10); !errors.Is(r.err, ErrTargetInput) || r.out != "" {
+			t.Fatalf("%s: err = %v out=%q", name, r.err, r.out)
+		}
+	}
+	if _, err := ProjectTarget(context.Background(), valid, nil, mustBuilder(t, 8)); err == nil {
+		t.Fatal("nil scratch accepted")
+	}
+	if _, err := ProjectTarget(context.Background(), valid, new(Scratch), nil); err == nil {
+		t.Fatal("nil builder accepted")
+	}
+}
+
+func mutatorConversation(t testing.TB) (body, verified string) {
+	verified = mintTestMarker(t, testMarkerKey)
+	foreign := mintTestMarker(t, bytes.Repeat([]byte{'x'}, 32))
+	body = `{"model":"m","unknown":{"z":[1,2.50,"\u00e9"]},"messages":[` +
+		`{"role":"user","content":"q"},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"` + verified + `"},{"type":"thinking","thinking":"n","signature":"` + nativeSignature + `"},{"type":"redacted_thinking","data":"r"},{"type":"thinking","thinking":"f","signature":"` + foreign + `"},{"type":"text","text":"a"},{"type":"tool_use","id":"toolu_\u0031","name":"Read","input":{}}]},` +
+		`{"role":"assistant","content":[{"type":"redacted_thinking","data":"only"}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_\u0031","content":"ok"},{"type":"text","text":"latest","cache_control":{"type":"ephemeral"}}]}` +
+		`],"stream":true}`
+	return body, verified
+}
+
+func TestMutatorSanitationOrderGoldens(t *testing.T) {
+	body, verified := mutatorConversation(t)
+	foreign := mintTestMarker(t, bytes.Repeat([]byte{'x'}, 32))
+	head := `{"model":"m","unknown":{"z":[1,2.50,"\u00e9"]},"messages":[{"role":"user","content":"q"},`
+	tail := `{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_\u0031","content":"ok"},{"type":"text","text":"latest","cache_control":{"type":"ephemeral"}}]}],"stream":true}`
+	tool := `{"type":"text","text":"a"},{"type":"tool_use","id":"toolu_\u0031","name":"Read","input":{}}`
+	sameAnthropic := head + `{"role":"assistant","content":[{"type":"thinking","thinking":"n","signature":"` + nativeSignature + `"},{"type":"redacted_thinking","data":"r"},{"type":"thinking","thinking":"f","signature":"` + foreign + `"},` + tool + `]},` +
+		`{"role":"assistant","content":[{"type":"redacted_thinking","data":"only"}]},` + tail
+	boundary := head + `{"role":"assistant","content":[` + tool + `]},` + tail
+	for _, c := range []struct {
+		name     string
+		target   provider.Kind
+		boundary bool
+		want     string
+		removed  int
+	}{
+		{"anthropic same provider removes only verified", provider.KindAnthropic, false, sameAnthropic, 1},
+		{"anthropic boundary removes all thinking", provider.KindAnthropic, true, boundary, 5},
+		{"codex same provider is byte-identical", provider.KindOpenAI, false, body, 0},
+		{"codex boundary removes all thinking", provider.KindOpenAI, true, boundary, 5},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tb := newTestBody(body)
+			r := runTarget(t, TargetInput{Target: c.target, Conversation: tb, Boundary: c.boundary}, len(body))
+			if r.err != nil || r.projected(body) != c.want || r.res.Removed != c.removed || r.res.Bridge != BridgeOutcomeNotRequested {
+				t.Fatalf("got %v %+v\n%s\nwant\n%s", r.err, r.res, r.projected(body), c.want)
+			}
+			if r.res.Changed != (c.want != body) || string(tb.b) != body || tb.clones != 0 {
+				t.Fatal("outer body mutated/cloned or Changed wrong")
+			}
+			if !json.Valid([]byte(r.projected(body))) {
+				t.Fatal("invalid JSON")
+			}
+		})
+	}
+	_ = verified
+}
+
+func TestRestartCleanupVerifiedMarkerEveryAnthropicPath(t *testing.T) {
+	verified := mintTestMarker(t, testMarkerKey)
+	if !VerifyMarker(testMarkerKey, verified).Valid() {
+		t.Fatal("fixture marker does not verify with the Task 1 codec")
+	}
+	tampered := verified[:len(verified)-1] + "A"
+	if verified[len(verified)-1] == 'A' {
+		tampered = verified[:len(verified)-1] + "B"
+	}
+	blk := func(sig string) string { return `{"type":"thinking","thinking":"t","signature":"` + sig + `"}` }
+	body := `{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[` + blk(verified) + `,` + blk(tampered) + `,{"type":"text","text":"a"}]},{"role":"user","content":"z"}]}`
+	want := `{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[` + blk(tampered) + `,{"type":"text","text":"a"}]},{"role":"user","content":"z"}]}`
+	// Inference and count projection share ProjectTarget.
+	r := runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body)}, len(body))
+	if r.err != nil || r.out != want {
+		t.Fatalf("target cleanup = %v %s", r.err, r.out)
+	}
+	// A suspended bridge never suppresses the cleanup nor triggers boundary sanitization.
+	key := testAnchorKey(t)
+	stale := anchorOf(t, `{"messages":[{"role":"user","content":"other"}]}`, 0, key)
+	r = runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body), Bridge: []byte(testBridge), Anchor: stale, AnchorKey: key}, len(body))
+	if r.err != nil || r.out != want || r.res.Bridge != BridgeOutcomeSuspended {
+		t.Fatalf("suspended cleanup = %v %+v %s", r.err, r.res, r.out)
+	}
+	// Stateless projection.
+	p, err := NewStateless(Policy{}, testMarkerKey).Project(context.Background(), newTestBody(body), provider.KindAnthropic)
+	if err != nil || string(p.Body().Clone()) != want {
+		t.Fatalf("stateless cleanup = %v", err)
+	}
+	p.Release()
+	// Anthropic-source summary.
+	got, err, _, _ := runSummary(t, SourceSummaryInput{Source: provider.KindAnthropic, Conversation: newTestBody(body), BridgeState: BridgeNone, Legacy: LegacyDecisionRejectAmbiguous})
+	if err != nil || strings.Contains(got, verified) || strings.Contains(got, `"thinking"`) {
+		t.Fatalf("summary cleanup = %v %s", err, got)
+	}
+	// The cleanup repeats deterministically on a resent history.
+	again := runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body)}, len(body))
+	if again.out != want {
+		t.Fatal("cleanup not deterministic")
+	}
+}
+
+func injectAt(t *testing.T, body string, boundary bool, capacity int) (targetRun, Anchor) {
+	t.Helper()
+	key := testAnchorKey(t)
+	s, b := new(Scratch), mustBuilder(t, len(body)+64)
+	a, err := BoundaryAnchor(context.Background(), newTestBody(body), key, s, b)
+	if err != nil || !a.Valid() {
+		t.Fatalf("BoundaryAnchor: %v %+v", err, a)
+	}
+	return runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body), Boundary: boundary,
+		Bridge: []byte(testBridge), Anchor: a, AnchorKey: key}, capacity), a
+}
+
+func TestInjectionWrapperAndPlacement(t *testing.T) {
+	blk := bridgeBlock(testBridge)
+	for _, c := range []struct{ name, body, want string }{
+		{"string content", `{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"late\u0073t"}]}`,
+			`{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":[{"type":"text","text":"late\u0073t"},` + blk + `]}]}`},
+		{"array content", `{"messages":[{"role":"user","content":[ {"type":"text","text":"x","cache_control":{"type":"ephemeral"}} ],"z":1}]}`,
+			`{"messages":[{"role":"user","content":[ {"type":"text","text":"x","cache_control":{"type":"ephemeral"}} ,` + blk + `],"z":1}]}`},
+		{"empty array", `{"messages":[{"content":[],"role":"user"}]}`, `{"messages":[{"content":[` + blk + `],"role":"user"}]}`},
+		{"latest user before assistant prefill", `{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"pre"}]}`,
+			`{"messages":[{"role":"user","content":[{"type":"text","text":"u"},` + blk + `]},{"role":"assistant","content":"pre"}]}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, _ := injectAt(t, c.body, true, 1<<12)
+			if r.err != nil || r.out != c.want || r.res.Bridge != BridgeOutcomeInjected || !r.res.Changed {
+				t.Fatalf("got %v %+v\n%s\nwant\n%s", r.err, r.res, r.out, c.want)
+			}
+			if !json.Valid([]byte(r.out)) || strings.Contains(r.out, `"system"`) {
+				t.Fatal("invalid output or system prompt touched")
+			}
+		})
+	}
+	sys := `{"system":[{"type":"text","text":"S"}],"messages":[{"role":"user","content":"a"}]}`
+	r, _ := injectAt(t, sys, true, 1<<12)
+	if r.err != nil || !strings.HasPrefix(r.out, `{"system":[{"type":"text","text":"S"}],`) {
+		t.Fatalf("system prompt changed: %s", r.out)
+	}
+}
+
+func TestInjectionNoSyntheticUserTurn(t *testing.T) {
+	key := testAnchorKey(t)
+	for _, body := range []string{
+		`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"` + nativeSignature + `"},{"type":"text","text":"a"}]}]}`,
+		`{"messages":[{"role":"user"}]}`,
+		`{"messages":[]}`,
+	} {
+		s, b := new(Scratch), mustBuilder(t, 1<<10)
+		a, err := BoundaryAnchor(context.Background(), newTestBody(body), key, s, b)
+		if err != nil || a.Valid() {
+			t.Fatalf("%s: anchor %+v %v", body, a, err)
+		}
+		// Explicit none: the boundary-sanitized request still proceeds.
+		r := runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body), Boundary: true}, 1<<10)
+		out := r.projected(body)
+		if r.err != nil || strings.Contains(out, `"thinking"`) || strings.Count(out, `"role":"user"`) != strings.Count(body, `"role":"user"`) {
+			t.Fatalf("%s: %v %s", body, r.err, out)
+		}
+	}
+}
+
+func TestInjectionExactEncoderBytes(t *testing.T) {
+	doc := "{\"objective\":\"q\\\"b\\\\ <&> \u00e9😀\u2028 \t\n\r\"}"
+	raw := []byte("{\"objective\":\"<&>\t\n\r\\\"é😀\u2028\u007f\"}")
+	for _, bridge := range [][]byte{[]byte(doc), raw} {
+		key := testAnchorKey(t)
+		body := `{"messages":[{"role":"user","content":"x"}]}`
+		a := anchorOf(t, body, 0, key)
+		r := runTarget(t, TargetInput{Target: provider.KindOpenAI, Conversation: newTestBody(body), Bridge: bridge, Anchor: a, AnchorKey: key}, 1<<12)
+		want := `{"messages":[{"role":"user","content":[{"type":"text","text":"x"},` + bridgeBlock(string(bridge)) + `]}]}`
+		if r.err != nil || r.out != want {
+			t.Fatalf("encoder bytes = %v\n%s\nwant\n%s", r.err, r.out, want)
+		}
+		var decoded struct {
+			Messages []struct {
+				Content []struct{ Text string }
+			}
+		}
+		if err := json.Unmarshal([]byte(r.out), &decoded); err != nil || decoded.Messages[0].Content[1].Text != targetBridgePrologue+string(bridge)+targetBridgeEpilogue {
+			t.Fatalf("bridge does not round-trip: %v", err)
+		}
+		if strings.Contains(r.out, `\u003c`) || strings.Contains(r.out, `\u00e9`) && !strings.Contains(string(bridge), `\u00e9`) {
+			t.Fatal("HTML or non-ASCII escaping used")
+		}
+	}
+}
+
+func TestInjectionOverheadFailOpen(t *testing.T) {
+	verified := mintTestMarker(t, testMarkerKey)
+	body := `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"` + verified + `"},{"type":"text","text":"a"}]},{"role":"user","content":"u"}]}`
+	sanitized := `{"messages":[{"role":"assistant","content":[{"type":"text","text":"a"}]},{"role":"user","content":"u"}]}`
+	injected := `{"messages":[{"role":"assistant","content":[{"type":"text","text":"a"}]},{"role":"user","content":[{"type":"text","text":"u"},` + bridgeBlock(testBridge) + `]}]}`
+	r, _ := injectAt(t, body, false, len(injected))
+	if r.err != nil || r.out != injected || r.res.Bridge != BridgeOutcomeInjected {
+		t.Fatalf("exact bound: %v %+v %s", r.err, r.res, r.out)
+	}
+	r, _ = injectAt(t, body, false, len(injected)-1)
+	if r.err != nil || r.out != sanitized || r.res.Bridge != BridgeOutcomeOverflow || r.res.Removed != 1 {
+		t.Fatalf("over bound must fail open to the sanitized request: %v %+v %s", r.err, r.res, r.out)
+	}
+	plain := `{"messages":[{"role":"user","content":"u"}]}`
+	r, _ = injectAt(t, plain, false, len(plain))
+	if r.err != nil || r.res.Changed || r.res.Bridge != BridgeOutcomeOverflow || r.out != "" {
+		t.Fatalf("unchanged overflow: %v %+v", r.err, r.res)
+	}
+}
+
+func TestMutatorSuspensionAndReapplication(t *testing.T) {
+	key := testAnchorKey(t)
+	u0 := `{"role":"user","content":"first"}`
+	a0 := `{"role":"assistant","content":"x"}`
+	boundary := `{"messages":[` + u0 + `,` + a0 + `,{"role":"user","content":"switch now"}]}`
+	a := anchorOf(t, boundary, 2, key)
+	blk := bridgeBlock(testBridge)
+	run := func(body string) targetRun {
+		return runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body), Bridge: []byte(testBridge), Anchor: a, AnchorKey: key}, 1<<12)
+	}
+	later := `{"messages":[` + u0 + `,` + a0 + `,{"role":"user","content":"switch now","cache_control":null},{"role":"assistant","content":"y"},{"role":"user","content":"next"}]}`
+	laterSame := `{"messages":[` + u0 + `,` + a0 + `,{"role":"user","content":"switch now"},{"role":"assistant","content":"y"},{"role":"user","content":"next"}]}`
+	want := `{"messages":[` + u0 + `,` + a0 + `,{"role":"user","content":[{"type":"text","text":"switch now"},` + blk + `]},{"role":"assistant","content":"y"},{"role":"user","content":"next"}]}`
+	for i := 0; i < 2; i++ {
+		if r := run(laterSame); r.err != nil || r.out != want || r.res.Bridge != BridgeOutcomeInjected {
+			t.Fatalf("reapplication %d: %v %+v %s", i, r.err, r.res, r.out)
+		}
+	}
+	for name, body := range map[string]string{
+		"message-level change": later,
+		"pruned prefix":        `{"messages":[` + a0 + `,{"role":"user","content":"switch now"},{"role":"user","content":"next"}]}`,
+		"truncated":            `{"messages":[` + u0 + `,` + a0 + `]}`,
+		"compacted":            `{"messages":[{"role":"user","content":"summary"}]}`,
+	} {
+		r := run(body)
+		if r.err != nil || r.res.Changed || r.res.Bridge != BridgeOutcomeSuspended || strings.Contains(r.out, "codex-proxy handoff") {
+			t.Fatalf("%s: must suspend without relocation: %v %+v %s", name, r.err, r.res, r.out)
+		}
+	}
+	if r := run(laterSame); r.out != want {
+		t.Fatal("exact ordinal and HMAC did not reapply after suspension")
+	}
+}
+
+func TestMutatorCleanupAndNoRetention(t *testing.T) {
+	body, verified := mutatorConversation(t)
+	in := func(tb *testBody) TargetInput {
+		return TargetInput{Target: provider.KindAnthropic, Conversation: tb, MarkerKey: testMarkerKey, Legacy: LegacyDecisionRejectAmbiguous}
+	}
+	assertClean := func(t *testing.T, s *Scratch, b *Builder) {
+		t.Helper()
+		if !scratchIsZero(s) || string(b.Bytes()) != "pre" {
+			t.Fatal("scratch or builder not restored")
+		}
+		for _, c := range b.buf[b.n:] {
+			if c != 0 {
+				t.Fatal("builder tail retains bytes")
+			}
+		}
+	}
+	for _, n := range []int{3, 30} {
+		ctx, cancel := context.WithCancel(context.Background())
+		tb := newTestBody(body)
+		tb.onRead = func(k int) {
+			if k == n {
+				cancel()
+			}
+		}
+		s, b := new(Scratch), mustBuilder(t, 1<<12)
+		_ = b.Append([]byte("pre"))
+		if _, err := ProjectTarget(ctx, in(tb), s, b); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel at %d: %v", n, err)
+		}
+		assertClean(t, s, b)
+		cancel()
+	}
+	// Count the reads of a full three-pass run, then panic inside the
+	// writing pass, after bytes have been written into the builder.
+	counter := newTestBody(body)
+	if r := runTarget(t, in(counter), 1<<12); r.err != nil || !r.res.Changed {
+		t.Fatal(r.err)
+	}
+	panicAt := counter.reads - counter.reads/6
+	tb := newTestBody(body)
+	tb.onRead = func(k int) {
+		if k == panicAt {
+			panic("reader panic")
+		}
+	}
+	s, b := new(Scratch), mustBuilder(t, 1<<12)
+	_ = b.Append([]byte("pre"))
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("panic swallowed")
+			}
+		}()
+		_, _ = ProjectTarget(context.Background(), in(tb), s, b)
+	}()
+	assertClean(t, s, b)
+	s, b = new(Scratch), mustBuilder(t, 1<<12)
+	_ = b.Append([]byte("pre"))
+	if _, err := ProjectTarget(context.Background(), in(newTestBody(body[:len(body)-2])), s, b); err == nil {
+		t.Fatal("truncated body accepted")
+	}
+	assertClean(t, s, b)
+	// Success retains no removed raw thinking in spare capacity.
+	r := runTarget(t, in(newTestBody(body)), 1<<12)
+	if r.err != nil || bytes.Contains(r.b.buf, []byte(verified)) {
+		t.Fatalf("removed marker bytes retained: %v", r.err)
+	}
+}
+
+func TestMutatorAllocation(t *testing.T) {
+	verified := mintTestMarker(t, testMarkerKey)
+	big := `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"` + strings.Repeat("t", 4<<20) + `","signature":"` + verified + `"},{"type":"text","text":"a"}]},{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("u", 4<<20) + `"}]}]}`
+	body := newTestBody(big)
+	body.chunk = 0
+	key := testAnchorKey(t)
+	s, b := new(Scratch), mustBuilder(t, len(big)+1<<12)
+	a, err := BoundaryAnchor(context.Background(), body, key, s, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	res, err := ProjectTarget(context.Background(), TargetInput{Target: provider.KindAnthropic, Conversation: body, MarkerKey: testMarkerKey,
+		Legacy: LegacyDecisionRejectAmbiguous, Bridge: []byte(testBridge), Anchor: a, AnchorKey: key}, s, b)
+	runtime.ReadMemStats(&after)
+	if err != nil || res.Bridge != BridgeOutcomeInjected {
+		t.Fatal(err)
+	}
+	if d := after.TotalAlloc - before.TotalAlloc; d > 64<<10 || body.clones != 0 {
+		t.Fatalf("mutator allocated %d bytes (clones=%d)", d, body.clones)
+	}
+}
+
+func testEpochPolicy(t *testing.T) Policy {
+	t.Helper()
+	enc := func(v any) []byte {
+		var buf bytes.Buffer
+		e := json.NewEncoder(&buf)
+		e.SetEscapeHTML(false)
+		_ = e.Encode(v)
+		return buf.Bytes()
+	}
+	hexsum := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+	f := enc(map[string]any{"claude_code_build": "claude-cli/2.1.0", "native_model_ids": []string{"claude-x"}, "native_redacted_thinking_observed": false,
+		"native_thinking_all_signed": true, "native_thinking_legacy_hex_observed": false, "native_unsigned_thinking_observed": false,
+		"pro_codex_thinking_signed": true, "schema": "codex-proxy/legacy-thinking-probe/v1"})
+	r := enc(map[string]any{"claude_code_build": "claude-cli/2.1.0", "epoch": 1, "native_model_ids": []string{"claude-x"}, "not_after": "2026-10-31T23:59:59Z",
+		"probe_fixture_sha256": hexsum(f), "schema": "codex-proxy/legacy-thinking-compat/v1"})
+	st := enc(map[string]any{"fixture": "fixture-" + hexsum(f) + ".json", "record": "record-" + hexsum(r) + ".json", "schema": "codex-proxy/legacy-thinking-state/v1", "state": "epoch1"})
+	p, err := ValidateCompatibilityFS(fstest.MapFS{"state.json": {Data: st}, "fixture-" + hexsum(f) + ".json": {Data: f}, "record-" + hexsum(r) + ".json": {Data: r}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLegacyUserAgentBuildExtraction(t *testing.T) {
+	for _, c := range []struct {
+		values []string
+		want   string
+	}{
+		{nil, ""},
+		{[]string{""}, ""},
+		{[]string{"curl/8.0"}, ""},
+		{[]string{"claude-cli/2.1.0 (external, cli)"}, "claude-cli/2.1.0"},
+		{[]string{"claude-code/2.1.0"}, "claude-code/2.1.0"},
+		{[]string{"claude-cli/2.1.0", "claude-cli/2.1.0"}, ""},
+		{[]string{"claude-cli/2.1.0 claude-cli/2.1.0"}, ""},
+		{[]string{"claude-cli/2.1.0\x01"}, ""},
+		{[]string{"claude-cli/2.1.0\t(x)"}, ""},
+		{[]string{"claude-cli/2.1.\u00e9"}, ""},
+		{[]string{"claude-cli/" + strings.Repeat("9", 117)}, "claude-cli/" + strings.Repeat("9", 117)},
+		{[]string{"claude-cli/" + strings.Repeat("9", 118)}, ""},
+	} {
+		h := http.Header{}
+		for _, v := range c.values {
+			h.Add("User-Agent", v)
+		}
+		if got := LegacyBuild(h); got != c.want {
+			t.Fatalf("LegacyBuild(%q) = %q, want %q", c.values, got, c.want)
+		}
+	}
+}
+
+func TestLegacyUserAgentRoutingMatrix(t *testing.T) {
+	policy := testEpochPolicy(t)
+	now := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	agents := map[string][]string{
+		"absent":    nil,
+		"invalid":   {"claude-cli/2.1.0\x7f"},
+		"duplicate": {"claude-cli/2.1.0", "claude-cli/2.1.0"},
+		"other":     {"claude-cli/2.0.9"},
+		"exact":     {"claude-cli/2.1.0 (external, cli)"},
+	}
+	ordinary := `{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"thinking","thinking":"n","signature":"` + nativeSignature + `"},{"type":"text","text":"a"}]},{"role":"user","content":"z"}]}`
+	legacyBodies := map[string]string{
+		"hex":      strings.Replace(ordinary, nativeSignature, strings.Repeat("0f", 32), 1),
+		"unsigned": strings.Replace(ordinary, `,"signature":"`+nativeSignature+`"`, ``, 1),
+	}
+	for _, switched := range []bool{false, true} {
+		for ua, values := range agents {
+			h := http.Header{}
+			for _, v := range values {
+				h.Add("User-Agent", v)
+			}
+			decision := policy.DecideLegacyThinking(now, true, LegacyBuild(h), "claude-x")
+			if decision == LegacyDecisionInvalid {
+				t.Fatalf("%s: invalid decision", ua)
+			}
+			name := fmt.Sprintf("switched=%v/ua=%s", switched, ua)
+			r := runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(ordinary), Boundary: switched, Legacy: decision}, 1<<12)
+			if r.err != nil {
+				t.Fatalf("%s/ordinary: %v", name, r.err)
+			}
+			for kind, body := range legacyBodies {
+				r := runTarget(t, TargetInput{Target: provider.KindAnthropic, Conversation: newTestBody(body), Boundary: switched, Legacy: decision}, 1<<12)
+				// Codex-bound requests never apply the Anthropic-bound legacy rejection.
+				c := runTarget(t, TargetInput{Target: provider.KindOpenAI, Conversation: newTestBody(body), Boundary: switched, Legacy: decision}, 1<<12)
+				if c.err != nil || c.res.Changed != switched {
+					t.Fatalf("%s/%s codex: %v %+v", name, kind, c.err, c.res)
+				}
+				if ua != "exact" {
+					if !errors.Is(r.err, ErrLegacyThinkingProvenanceUnavailable) || r.out != "" {
+						t.Fatalf("%s/%s: err = %v, want fixed 409", name, kind, r.err)
+					}
+					continue
+				}
+				if r.err != nil || !r.res.Changed || strings.Contains(r.out, `"thinking"`) {
+					t.Fatalf("%s/%s: exact build must remove legacy block: %v %s", name, kind, r.err, r.out)
+				}
+			}
+		}
 	}
 }

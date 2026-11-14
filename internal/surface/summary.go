@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -59,7 +60,9 @@ func NewCodexSummaryGenerator(h *Handler) *CodexSummaryGenerator { return &Codex
 // into which the source projection is written directly, and zeroes/releases
 // it exactly once on every path. The Codex Responses transport is SSE-only,
 // so the request carries "stream":true; the generator consumes the stream
-// internally, bounded by MaxResponseBytes, and never streams to a client.
+// internally (each event bounded by MaxResponseBytes, the stream by
+// summaryStreamAmplification x MaxResponseBytes, the text by
+// MaxContentBytes) and never streams to a client.
 // A valid usage observation is returned even when the content is invalid.
 func (g *CodexSummaryGenerator) Generate(ctx context.Context, in transition.SummaryInput) (transition.SummaryResult, error) {
 	if g == nil || g.h == nil || !in.Valid() || in.Source.Provider != provider.KindOpenAI {
@@ -191,11 +194,26 @@ func writeCodexSummaryRequest(ctx context.Context, b *transition.Builder, s *tra
 	return nil
 }
 
-// readCodexTerminal consumes the SSE stream, charging every frame against
-// maxBytes and zeroing each frame after inspection (reasoning deltas never
-// survive), and returns one bounded copy of the terminal payload
-// (response.completed, response.incomplete, or response.failed).
-func readCodexTerminal(stream FrameStream, maxBytes int, done *codexItems) ([]byte, error) {
+// summaryStreamAmplification bounds the processed bytes of one Codex summary
+// stream at this multiple of max_summary_response_bytes. Per-token delta
+// events repeat the text: a 4,158-byte summary was observed as about 280 KB
+// of events, so 128x admits a maximum-size summary with margin.
+const summaryStreamAmplification = 128
+
+// readCodexTerminal consumes the SSE stream under three bounds, each checked
+// before the event is copied or parsed: every event (terminal or not) is at
+// most maxEvent bytes; the processed events together are at most
+// summaryStreamAmplification x maxEvent bytes and are zeroed, never retained;
+// and response.output_item.done items decode their visible text straight
+// into done's counted content builder, whose overflow fails at once. It
+// returns one bounded copy of the terminal payload (response.completed,
+// response.incomplete, or response.failed). A bound exceeded before the
+// terminal event returns no terminal, hence no usage.
+func readCodexTerminal(stream FrameStream, maxEvent int, done *codexItems) ([]byte, error) {
+	maxStream := math.MaxInt
+	if maxEvent <= math.MaxInt/summaryStreamAmplification {
+		maxStream = summaryStreamAmplification * maxEvent
+	}
 	total := 0
 	for {
 		frame, err := stream.Next()
@@ -205,17 +223,22 @@ func readCodexTerminal(stream FrameStream, maxBytes int, done *codexItems) ([]by
 			}
 			return nil, err
 		}
-		total += len(frame.Data) + len(frame.Event)
-		if total > maxBytes {
+		size := len(frame.Data) + len(frame.Event)
+		if size > maxEvent || size > maxStream-total {
 			zeroBytes(frame.Data)
 			return nil, ErrSummaryOutput
 		}
+		total += size
 		switch frame.Event {
 		case "response.output_item.done":
-			// The Codex backend streams each output item here and sends
-			// "output":[] in response.completed; validate in place.
+			// The Codex backend streams each output item here, in stream
+			// order, and sends "output":[] in response.completed.
 			if !done.bad && !done.frame(frame.Data) {
 				done.bad = true
+			}
+			if done.overflow {
+				zeroBytes(frame.Data)
+				return nil, ErrSummaryOutput
 			}
 		case "response.completed", "response.incomplete", "response.failed":
 			// Every terminal payload is kept (bounded) so its usage is
@@ -228,13 +251,12 @@ func readCodexTerminal(stream FrameStream, maxBytes int, done *codexItems) ([]by
 	}
 }
 
-// extractCodexSummary applies the closed Codex envelope to the terminal
-// payload: status completed, exactly one assistant message item whose
-// output_text parts concatenate into at most maxContent bytes, and any
-// number of discarded reasoning items. The real backend streams the items
-// as response.output_item.done frames (already validated into done) and
-// sends "output":[] in response.completed; a populated terminal array is
-// authoritative. It also returns the usage span.
+// extractCodexSummary applies the closed Codex envelope: the terminal
+// payload supplies the status (completed) and the usage span, and the items
+// streamed as response.output_item.done frames (already validated into done)
+// must hold exactly one assistant message plus any number of discarded
+// reasoning items. The terminal output array, which the backend sends
+// empty, is ignored.
 func extractCodexSummary(terminal []byte, done *codexItems) ([]byte, []byte, error) {
 	root := &spanScanner{b: terminal}
 	var responseStart, responseEnd int
@@ -259,12 +281,11 @@ func extractCodexSummary(terminal []byte, done *codexItems) ([]byte, []byte, err
 		return nil, nil, ErrSummaryOutput
 	}
 	s := &spanScanner{b: terminal[:responseEnd], i: responseStart}
-	var have [3]bool // status, output, usage
+	var have [2]bool // status, usage
 	completed := false
-	var outputStart, outputEnd int
 	var usage []byte
 	if !s.object(1, func(key []byte, escaped bool) bool {
-		for index, name := range [...]string{"status", "output", "usage"} {
+		for index, name := range [...]string{"status", "usage"} {
 			if !keyEquals(key, escaped, name) {
 				continue
 			}
@@ -278,13 +299,6 @@ func extractCodexSummary(terminal []byte, done *codexItems) ([]byte, []byte, err
 			case 0:
 				completed = s.stringIs("completed")
 				return s.i > start
-			case 1:
-				outputStart = start
-				if !s.value(2) {
-					return false
-				}
-				outputEnd = s.i
-				return true
 			default:
 				if !s.value(2) {
 					return false
@@ -301,16 +315,8 @@ func extractCodexSummary(terminal []byte, done *codexItems) ([]byte, []byte, err
 		return nil, nil, ErrSummaryOutput
 	}
 	fail := func() ([]byte, []byte, error) { done.zero(); return nil, usage, ErrSummaryOutput }
-	if !completed || !have[1] || done.bad {
+	if !completed || done.bad {
 		return fail()
-	}
-	items := &spanScanner{b: terminal[:outputEnd], i: outputStart}
-	if empty := *items; !(empty.consume('[') && empty.end0(']')) {
-		// A populated (or non-array) terminal output is validated on its own.
-		done.zero()
-		if !items.array(2, func() bool { return done.item(items, 3) }) {
-			return fail()
-		}
 	}
 	if done.messages != 1 || len(done.out) == 0 {
 		return fail()
@@ -321,12 +327,14 @@ func extractCodexSummary(terminal []byte, done *codexItems) ([]byte, []byte, err
 // codexItems applies the closed Codex output-item rules one item at a time:
 // any number of discarded reasoning items and exactly one assistant message
 // whose output_text parts decode directly into out, the counted content
-// builder of capacity max. bad is sticky across streamed items.
+// builder of capacity max. bad is sticky across streamed items; overflow
+// records that the content builder would have exceeded max.
 type codexItems struct {
 	out      []byte
 	max      int
 	messages int
 	bad      bool
+	overflow bool
 }
 
 func (c *codexItems) zero() {
@@ -429,16 +437,11 @@ func (c *codexItems) item(s *spanScanner, d int) bool {
 			}
 			var fits bool
 			c.out, fits = appendJSONString(c.out, parts.b[text[0]:text[1]], textEscaped, c.max)
+			c.overflow = c.overflow || !fits
 			return fits
 		})
 	}
 	return false
-}
-
-// end0 reports whether the next non-space byte is c (consumed).
-func (s *spanScanner) end0(c byte) bool {
-	s.ws()
-	return s.consume(c)
 }
 
 func zeroBytes(value []byte) { clear(value[:cap(value)]) }

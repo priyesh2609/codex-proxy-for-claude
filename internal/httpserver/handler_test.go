@@ -466,3 +466,264 @@ func TestProtectedRoutesHandOnlyTheContextBodyViewDownstream(t *testing.T) {
 		}
 	}
 }
+
+// TestGatewayMountsOnlyOnUnpinnedRoutes proves the multi-provider gateway
+// serves only /anthropic/ while the hard-pinned /s/pro and /s/enterprise
+// routes stay on the Codex-only handler, and that the gateway receives the
+// admitted context body view and a recovery scope for its panic terminator.
+func TestGatewayMountsOnlyOnUnpinnedRoutes(t *testing.T) {
+	database, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	keys := clientkeys.New(database)
+	issued, err := keys.Issue(context.Background(), clientkeys.Attributes{
+		User: "operator", Device: "laptop", Application: "claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var served []string
+	var terminated atomic.Int32
+	mark := func(name string, panics bool) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body []byte
+			if view, ok := httpserver.BodyFromContext(r.Context()); ok {
+				body, _ = io.ReadAll(view.Reader())
+			}
+			scoped := httpserver.RegisterPanicTerminator(r.Context(), func(bool) { terminated.Add(1) })
+			served = append(served, name+" "+r.Method+" "+r.URL.Path+" "+string(body)+" "+map[bool]string{true: "scoped", false: "unscoped"}[scoped])
+			if panics {
+				panic("gateway panic")
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
+	const payload = `{"model":"m"}`
+	for _, tc := range []struct {
+		method, path, header string
+		want                 string
+	}{
+		{http.MethodPost, "/anthropic/v1/messages", httpserver.LocalKeyHeader, "gateway POST /anthropic/v1/messages " + payload + " scoped"},
+		{http.MethodPost, "/anthropic/v1/messages/count_tokens", httpserver.LocalKeyHeader, "gateway POST /anthropic/v1/messages/count_tokens " + payload + " scoped"},
+		{http.MethodGet, "/anthropic/v1/models", httpserver.LocalKeyHeader, "gateway GET /anthropic/v1/models  scoped"},
+		{http.MethodPost, "/s/pro/anthropic/v1/messages", "x-api-key", "codex POST /s/pro/anthropic/v1/messages " + payload + " scoped"},
+		{http.MethodGet, "/s/enterprise/anthropic/v1/models", "x-api-key", "codex GET /s/enterprise/anthropic/v1/models  scoped"},
+	} {
+		served = nil
+		handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{
+			Keys: keys, Anthropic: mark("codex", false), Gateway: mark("gateway", false)})
+		var body io.Reader
+		if tc.method == http.MethodPost {
+			body = strings.NewReader(payload)
+		}
+		request := httptest.NewRequest(tc.method, tc.path, body)
+		request.Header.Set(tc.header, issued.Plaintext)
+		request.Header.Set("content-type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusNoContent || len(served) != 1 || served[0] != tc.want {
+			t.Fatalf("%s %s: status=%d served=%q want %q", tc.method, tc.path, response.Code, served, tc.want)
+		}
+	}
+
+	// Gateway-only wiring never mounts the pinned routes on the gateway.
+	served = nil
+	handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{
+		Keys: keys, Gateway: mark("gateway", false)})
+	request := httptest.NewRequest(http.MethodPost, "/s/pro/anthropic/v1/messages", strings.NewReader(payload))
+	request.Header.Set("x-api-key", issued.Plaintext)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound || len(served) != 0 {
+		t.Fatalf("pinned route without Codex handler: status=%d served=%q", response.Code, served)
+	}
+
+	// A precommit gateway panic is terminalized once through the registered
+	// terminator and answered with the fixed 500 envelope.
+	served = nil
+	handler = httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{
+		Keys: keys, Anthropic: mark("codex", false), Gateway: mark("gateway", true)})
+	request = httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(payload))
+	request.Header.Set(httpserver.LocalKeyHeader, issued.Plaintext)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError || terminated.Load() != 1 ||
+		!strings.Contains(response.Body.String(), `"api_error"`) {
+		t.Fatalf("gateway panic: status=%d terminated=%d body=%q", response.Code, terminated.Load(), response.Body.String())
+	}
+}
+
+// ---- Task 15: liveness, readiness, and the dispatch audit ----
+
+func TestHealthBodyCarriesLoopbackStartupIDAndRejectsAnyQuery(t *testing.T) {
+	evidence, err := httpserver.NewRuntimeEvidence(func() (meter.RPMSnapshot, bool) { return meter.RPMSnapshot{}, true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !httpserver.ValidStartupID(evidence.StartupID()) || httpserver.ValidStartupID(strings.ToUpper(evidence.StartupID())) ||
+		httpserver.ValidStartupID(evidence.StartupID()[1:]) {
+		t.Fatal("startup ID grammar")
+	}
+	readiness, err := health.NewReadiness(map[health.Component]health.Check{
+		health.ComponentStorage:            func(context.Context) bool { return true },
+		health.ComponentConfiguration:      func(context.Context) bool { return true },
+		health.ComponentClientKeys:         func(context.Context) bool { return true },
+		health.ComponentDispatcher:         func(context.Context) bool { return true },
+		health.ComponentAnthropicTransport: func(context.Context) bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{RuntimeEvidence: evidence, Readiness: readiness})
+	get := func(target, remote string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, target, nil)
+		request.RemoteAddr = remote
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	if response := get("/health", "127.0.0.1:1234"); response.Code != http.StatusOK ||
+		response.Body.String() != `{"ok":true,"startup_id":"`+evidence.StartupID()+`"}`+"\n" ||
+		response.Header().Get(httpserver.StartupIDHeader) != evidence.StartupID() {
+		t.Fatalf("loopback health = %d %q", response.Code, response.Body.String())
+	}
+	if response := get("/health", "192.0.2.10:1234"); response.Code != http.StatusOK || response.Body.String() != "{\"ok\":true}\n" {
+		t.Fatalf("non-loopback health = %d %q", response.Code, response.Body.String())
+	}
+	for _, target := range []string{"/health?", "/health?=", "/health?x", "/health?x=1", "/ready?", "/ready?=", "/ready?verbose=1"} {
+		response := get(target, "127.0.0.1:1234")
+		if response.Code != http.StatusBadRequest || strings.Contains(response.Body.String(), "startup_id") || strings.Contains(response.Body.String(), "providers") {
+			t.Fatalf("GET %s = %d %q, want local 400", target, response.Code, response.Body.String())
+		}
+	}
+}
+
+func TestReadinessOptionIsLocalAndProviderIndependent(t *testing.T) {
+	statuses := health.NewRegistry()
+	if err := statuses.Set("pro", "needs-reauth", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := statuses.Set("enterprise", "needs-reauth", ""); err != nil {
+		t.Fatal(err)
+	}
+	var storageReady atomic.Bool
+	storageReady.Store(true)
+	readiness, err := health.NewReadiness(map[health.Component]health.Check{
+		health.ComponentStorage:            func(context.Context) bool { return storageReady.Load() },
+		health.ComponentConfiguration:      func(context.Context) bool { return true },
+		health.ComponentClientKeys:         func(context.Context) bool { return true },
+		health.ComponentDispatcher:         func(context.Context) bool { return true },
+		health.ComponentAnthropicTransport: func(context.Context) bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := httpserver.NewHandlerWithOptions(statuses, 1024, httpserver.HandlerOptions{Readiness: readiness})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	want := `{"ok":true,"anthropic":{"status":"configured","auth":"per_request"},` +
+		`"providers":[{"name":"pro","status":"needs-reauth","plan":"pro"},{"name":"enterprise","status":"needs-reauth"}]}` + "\n"
+	if response.Code != http.StatusOK || response.Body.String() != want {
+		t.Fatalf("ready with both Codex accounts needing reauth = %d %q", response.Code, response.Body.String())
+	}
+	storageReady.Store(false)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	want = `{"ok":false,"anthropic":{"status":"configured","auth":"per_request"},` +
+		`"providers":[{"name":"pro","status":"needs-reauth","plan":"pro"},{"name":"enterprise","status":"needs-reauth"}],` +
+		`"local":[{"component":"storage","status":"error"}]}` + "\n"
+	if response.Code != http.StatusServiceUnavailable || response.Body.String() != want {
+		t.Fatalf("ready with failed storage = %d %q", response.Code, response.Body.String())
+	}
+}
+
+// TestRequestAuditDispatchFieldsAreClosedAndAdapterReportWins proves the
+// HTTP audit allowlist of the section-13 fields: only closed values survive
+// into RequestCompletion, an adapter's dispatch report takes precedence
+// over the terminal-event outcome, and a request that never reached
+// dispatch keeps a null provider in the request log.
+func TestRequestAuditDispatchFieldsAreClosedAndAdapterReportWins(t *testing.T) {
+	database, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	issued, err := clientkeys.New(database).Issue(context.Background(), clientkeys.Attributes{User: "u", Device: "d", Application: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completions []httpserver.RequestCompletion
+	var scenario string
+	gateway := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		switch scenario {
+		case "closed":
+			httpserver.SetRequestHandoff(ctx, "anthropic_to_openai", "generated", "none")
+			httpserver.SetRequestTerminal(ctx, "stream_error", true)
+			httpserver.SetRequestDispatch(ctx, httpserver.RequestDispatch{
+				UpstreamRequestID: "req_ok", CommitState: "committed", TransportOutcome: "downstream_stall", ObserverOutcome: "overflow",
+			})
+			w.WriteHeader(http.StatusOK)
+		case "invalid":
+			httpserver.SetRequestHandoff(ctx, "sideways", "generated", "none")
+			httpserver.SetRequestTerminal(ctx, "exploded", true)
+			httpserver.SetRequestDispatch(ctx, httpserver.RequestDispatch{
+				UpstreamRequestID: "req with spaces", CommitState: "maybe", TransportOutcome: "SECRET", ObserverOutcome: "x",
+				CacheReadTokens: -1,
+			})
+			w.WriteHeader(http.StatusBadRequest)
+		case "terminal only":
+			httpserver.SetRequestTerminal(ctx, "upstream_error", false)
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	})
+	handler := httpserver.NewHandlerWithOptions(health.NewRegistry(), 1024, httpserver.HandlerOptions{
+		Keys: clientkeys.New(database), Gateway: gateway, Recorder: meter.NewRecorder(database, meter.RecorderOptions{}),
+		RequestComplete: func(event httpserver.RequestCompletion) { completions = append(completions, event) },
+	})
+	serve := func(name string) httpserver.RequestCompletion {
+		scenario = name
+		request := httptest.NewRequest(http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"m"}`))
+		request.Header.Set(httpserver.LocalKeyHeader, issued.Plaintext)
+		request.Header.Set("content-type", "application/json")
+		handler.ServeHTTP(httptest.NewRecorder(), request)
+		return completions[len(completions)-1]
+	}
+	got := serve("closed")
+	if got.TransitionDirection != "anthropic_to_openai" || got.HandoffOutcome != "generated" || got.HandoffFailure != "none" ||
+		got.TransportOutcome != "downstream_stall" || got.CommitState != "committed" || got.ObserverOutcome != "overflow" ||
+		got.UpstreamRequestID != "req_ok" || got.ProviderKind != "" || got.AccountRoute != "" {
+		t.Fatalf("closed completion = %+v", got)
+	}
+	got = serve("invalid")
+	if got.TransitionDirection != "" || got.HandoffOutcome != "" || got.TransportOutcome != "" || got.CommitState != "" ||
+		got.ObserverOutcome != "" || got.UpstreamRequestID != "" {
+		t.Fatalf("invalid values survived: %+v", got)
+	}
+	got = serve("terminal only")
+	if got.TransportOutcome != "upstream_error" || got.CommitState != "precommit" {
+		t.Fatalf("terminal-derived completion = %+v", got)
+	}
+	rows, err := database.Query(`SELECT provider, account_route, subscription, cache_read_tokens FROM request_log`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var providerName, route, subscription *string
+		var cacheRead int64
+		if err := rows.Scan(&providerName, &route, &subscription, &cacheRead); err != nil {
+			t.Fatal(err)
+		}
+		if providerName != nil || route != nil || subscription != nil || cacheRead != 0 {
+			t.Fatalf("unattributed request logged a provider: %v %v %v %d", providerName, route, subscription, cacheRead)
+		}
+		count++
+	}
+	if count != 3 {
+		t.Fatalf("request log rows = %d", count)
+	}
+}

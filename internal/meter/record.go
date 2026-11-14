@@ -53,7 +53,9 @@ const (
 // Subscription is empty exactly when the provider is Anthropic. A legacy Codex
 // caller that leaves Provider, AccountRoute, and RequestKind all empty is
 // normalized to openai, route equal to Subscription, and inference; nothing
-// empty is ever persisted. Task 15 retires that legacy path.
+// empty is ever persisted. The Codex surface (pinned routes and the unpinned
+// Codex adapter) still relies on this path, matching the migration-12
+// backfill of pre-provider rows.
 type UsageRow struct {
 	RequestID       string
 	User            string
@@ -78,7 +80,11 @@ type UsageRow struct {
 // Provider and AccountRoute are nil for a failure before provider dispatch.
 // A legacy Codex caller that leaves Provider, AccountRoute, and RequestKind
 // all empty is normalized from Subscription (openai plus that route, or all
-// null) as an inference row. Task 15 retires that legacy path.
+// null) as an inference row. The Codex surface still relies on this: a Codex
+// failure after routing but before any upstream call (for example both
+// subscriptions' limiters refuse) is attributed openai/<subscription> with no
+// upstream endpoint, and a pinned route's pre-dispatch failure is attributed
+// openai/<pin>, matching the migration-12 backfill.
 type RequestLogRow struct {
 	RequestID        string
 	User             *string

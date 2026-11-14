@@ -176,3 +176,19 @@ func TestInternalHeadersInvalidUserAgentOmitted(t *testing.T) {
 		t.Fatal("512-byte user agent must be kept")
 	}
 }
+
+func TestResponseHeadersKeepLocalIdentity(t *testing.T) {
+	dst := http.Header{"X-Request-Id": {"01JLOCALREQUEST"}}
+	src := http.Header{
+		"X-Request-Id":             {"req_upstream"},
+		"X-Codex-Proxy-Startup-Id": {"spoofed"},
+		"Request-Id":               {"req_native"},
+	}
+	copyResponseHeaders(dst, src, nil)
+	if got := dst.Values("X-Request-Id"); len(got) != 1 || got[0] != "01JLOCALREQUEST" {
+		t.Fatalf("X-Request-Id = %q", got)
+	}
+	if dst.Get("X-Codex-Proxy-Startup-Id") != "" || dst.Get("Request-Id") != "req_native" {
+		t.Fatalf("headers = %v", dst)
+	}
+}

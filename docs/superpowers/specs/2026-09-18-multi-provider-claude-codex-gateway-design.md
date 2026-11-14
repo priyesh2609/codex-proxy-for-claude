@@ -49,7 +49,9 @@ continues to follow the earlier frozen contract.
 9. Handoff failures fail open to compatible visible history.
 10. Existing pinned `/s/pro/anthropic` and `/s/enterprise/anthropic` routes
     remain Codex-only operational routes.
-11. The proxy never edits global Claude settings automatically.
+11. The proxy never edits global Claude settings automatically. The live
+    acceptance harness only puts back the exact preimage after Claude Code
+    itself persisted a `/model` choice (§15.3).
 12. Automated and live development validation use an isolated port, normally
     `127.0.0.1:11001`, and never stop or replace the user's normal `:10001`
     process.
@@ -85,7 +87,9 @@ continues to follow the earlier frozen contract.
 - Raw prompt, response, tool, image, or handoff capture.
 - Docker or deployment infrastructure.
 - A new public OpenAI-compatible API surface.
-- Automatic mutation of `~/.claude/settings.json` or other global configuration.
+- Automatic mutation of `~/.claude/settings.json` or other global configuration
+  (the one exception is the §15.3 live harness putting back a `/model` choice
+  that Claude Code itself persisted during the run).
 
 ## 4. Architecture
 
@@ -249,9 +253,10 @@ It copies every end-to-end response header value in per-name order except the
 closed denylist: `Connection` and every connection-nominated field,
 `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`,
 `Transfer-Encoding`, `Upgrade`, `Set-Cookie`, `Set-Cookie2`, `Forwarded`,
-`X-Forwarded-*`, `X-Real-IP`, `Via`, `Location`, `Refresh`, `Alt-Svc`, upstream
-`Trailer`, and upstream `Content-Length` (which the server recalculates or
-omits). It predeclares only trailer names that survive the same denylist before
+`X-Forwarded-*`, `X-Real-IP`, `Via`, `Location`, `Refresh`, `Alt-Svc`,
+`X-Request-ID` and `X-Codex-Proxy-*` (so the local request ID and startup
+evidence cannot be replaced by upstream values), upstream `Trailer`, and
+upstream `Content-Length` (which the server recalculates or omits). It predeclares only trailer names that survive the same denylist before
 downstream commitment, then copies their values after EOF for both streaming
 and non-streaming responses. A 3xx status/body is preserved without an
 actionable redirect target, so a redirect-capable Claude client cannot bypass
@@ -525,12 +530,24 @@ windows than Anthropic advertises.
 Transition state is keyed by:
 
 ```text
-local client-key ID + x-claude-code-session-id
+local client-key ID + x-claude-code-session-id + validated X-Claude-Code-Agent-Id
 ```
 
-No agent header is accepted in v1 because the installed client has not yet
-established a stable agent-header contract. If the session ID is absent, the
-request routes normally without stateful handoff. Raw OAuth, account identity,
+The agent component is empty for the main thread. Phase 0 observed Claude Code
+`2.1.282` sending subagent requests with the parent's session ID plus one
+`X-Claude-Code-Agent-Id` value of lowercase hex (for example
+`ae5e633089eb593ca`), and the Phase 0 capture keyed conversation identity on
+the session/agent pair. The owner accepted it as the agent discriminator this
+section requires (amendment S115); its per-subagent stability is confirmed in
+Task 19, and an unstable value only costs that subagent its handoff. A
+valid agent value is exactly one header value of 8 to 64 lowercase hex
+characters, and it gives the subagent its own binding, handoffs, bridge, and
+gate, never the parent's or a sibling's. A present but empty, repeated, or
+otherwise invalid agent value takes the absent-session stateless branch and
+reports the handoff as `disabled`, with a value-free counter, rather than a
+local 400. Agent entries share the session-entry, byte, TTL, and LRU bounds.
+If the session ID is absent, the request routes normally without stateful
+handoff. Raw OAuth, account identity,
 or an OAuth-derived fingerprint is never part of the key.
 
 A canonical session value is exactly 36 lowercase ASCII characters matching
@@ -545,7 +562,8 @@ a tool loop, and compaction, and must determine whether concurrent subagents
 receive distinct IDs. Duplicate values, noncanonical UUIDs, and changes within
 one conversation are rejected or stop the handoff design. Concurrent subagents
 sharing one ID are an explicit design stop unless a separately observed stable
-agent discriminator is added to the key and this spec is re-reviewed;
+agent discriminator is added to the key and this spec is re-reviewed (done by
+amendment S115, above, with stability confirmed in Task 19);
 implementation does not share their state, silently disable isolation, or
 invent a correlation key.
 
@@ -555,7 +573,16 @@ The coordinator stores a committed binding:
 provider + requested model + actual model + account route/Codex subscription
 ```
 
-The first accepted inference initializes it. Every later inference, including a
+A session request whose `messages` array contains no `role:"assistant"`
+message and whose root `tools` is absent, not an array, or empty takes the same
+stateless branch as an absent session ID and never initializes, consults, or
+updates session state. This keeps Claude Code's own tool-less background calls
+on the session (the quota probe, the `/model` availability check, and title
+generation, which may name a model on the other provider) from moving the
+binding and forcing summaries. Real turns, including the first turn after
+compaction, carry tools and keep the session.
+
+The first accepted inference that keeps the session initializes it. Every later inference, including a
 same-provider model change or Codex overflow, updates it only at successful
 response commitment. Pre-commit failure leaves it unchanged. Token counting,
 discovery, and model detail never initialize or update session state.
@@ -566,7 +593,11 @@ When the provider changes, the transition coordinator asks the previous
 provider's committed actual model for one non-streaming, tool-disabled
 task-state summary. The request includes the incoming conversation and any
 active prior handoff; the fixed instruction says to summarize state without
-answering or executing the latest user request.
+answering or executing the latest user request. An Anthropic-source summary
+request sends `system` as an array of two text blocks: first exactly
+`You are Claude Code, Anthropic's official CLI for Claude.`, then the fixed
+instruction, because the forwarded Claude-subscription OAuth credential is
+accepted only for requests whose first system block is that line.
 
 The required closed schema is:
 
@@ -598,11 +629,27 @@ text.
 
 Every complete provider summary HTTP response, including a non-2xx error body,
 is read through a `max_summary_response_bytes + 1` limiter before any unbounded
-allocation or parsing. The extracted/fence-removed summary content is separately
-limited to `max_summary_content_bytes` before schema validation. Overflow at
+allocation or parsing. The extracted summary text, including any Markdown fence
+that is removed afterwards, is separately limited to `max_summary_content_bytes`
+for both providers before fence removal and schema validation. Overflow at
 either boundary cancels that summary call, zeroes temporary bytes, records
 bounded `invalid_output`, and fails open to the target request. Provider token
 ceilings are not treated as memory bounds.
+
+The Codex backend accepts only streaming Responses requests, so a Codex-source
+summary request sets `stream:true` (tools stay disabled) and its response is
+read as an SSE stream, whose per-token delta events repeat the text many
+times: a 4,158-byte summary arrives as about 280 KB of events. For that stream
+`max_summary_response_bytes` bounds the one event buffer the generator holds
+at a time: each SSE event, terminal or not, is limited to
+`max_summary_response_bytes` before it is copied or parsed. Visible output
+text is appended directly into the counted `max_summary_content_bytes` content
+builder as it is extracted, and overflowing that builder fails the call at
+once rather than after completion. Processed stream bytes are not retained and
+are separately bounded by a fixed 128 × `max_summary_response_bytes`, which
+admits a maximum-size summary at the observed amplification with margin.
+Exceeding any of the three bounds cancels the call exactly like an overflow
+above; usage already observed in a terminal event is still returned.
 
 Provider envelope extraction is closed and deterministic:
 
@@ -615,7 +662,12 @@ Provider envelope extraction is closed and deterministic:
   assistant/message envelope.
 - Codex Responses requires HTTP 2xx, `status:"completed"`, exactly one
   `output` item of `type:"message"` and `role:"assistant"`, and zero or more
-  `reasoning` output items. Reasoning items may occur before or after the sole
+  `reasoning` output items. Output items are taken from the streamed
+  `response.output_item.done` events in stream order; the terminal
+  `response.completed` event supplies the status and usage, and its `output`
+  array, which the backend sends empty, is ignored. A terminal
+  `response.incomplete` or `response.failed` event is a non-completed status
+  whose usage is still returned. Reasoning items may occur before or after the sole
   message in their original array order and are discarded. Within the message it concatenates one or more
   `output_text` text values in content-array order with no inserted separator.
   It rejects an empty result, duplicate required envelope keys, multiple or
@@ -883,7 +935,8 @@ Defaults are:
 - 32 MiB total handoff storage;
 - one validated handoff content document at most 64 KiB;
 - one provider summary response at most 256 KiB per active generation;
-- 24-hour sliding idle TTL;
+- 24-hour sliding idle TTL, enforced for every idle entry whenever any session
+  entry is acquired (not only when the expired session returns);
 - two concurrent summary generations globally;
 - four queued state waiters per session;
 - LRU eviction.
@@ -1772,6 +1825,19 @@ Test-first implementation must cover:
 - invalid/duplicate user-agent same-provider and switched-provider fixtures,
   proving optional user-agent omission alone never creates a local failure and
   only ambiguous legacy thinking invokes the exact-build compatibility check;
+- a session request with neither an assistant message nor non-empty tools
+  served statelessly without moving the binding, and one with tools but no
+  assistant message handled as a boundary at once (S114);
+- idle-TTL expiry of every unreferenced entry on any session acquisition, with
+  its bridge bytes zeroed and unreserved (S114);
+- the exact two-block Anthropic-source summary `system` array, identity line
+  first (S114);
+- a valid agent ID keying its own binding and handoff while the parent holds
+  its gate and keeps its state, and invalid, empty, or uppercase agent values
+  taking the stateless disabled branch (S115);
+- the live harness restoring a model-only change or a created model-only
+  global settings file to its exact preimage bytes and mode, leaving any other
+  edit in place and failing closed, and never writing through a symlink (S115);
 - both summary directions, proving Anthropic OAuth/capability headers never
   reach a Codex-source summary and internal Codex credentials/account headers
   never reach an Anthropic-source summary;
@@ -1852,6 +1918,10 @@ output buffers are retained;
   blocked downstream writers, and deterministic capacity release;
 - exact content/response summary limits for both provider envelopes, fenced
   output, and one-byte overflow;
+- a golden Codex summary SSE stream plus one-byte overflow of the per-event,
+  processed-stream, and content bounds, each of which fires before any terminal
+  event and therefore writes no handoff usage row, and a terminal
+  `response.incomplete`/`response.failed` event whose usage is returned;
 - golden Anthropic and Codex summary envelopes for every accepted/discarded
   thinking form and every rejected status, role, item, tool, refusal, unknown,
   duplicate-key, empty, or multiple-message shape;
@@ -1903,7 +1973,25 @@ a requirement-to-test traceability table for every normative spec section.
 
 Live tests use `127.0.0.1:11001` or another explicitly verified free port,
 command-scoped environment variables, and the normal user-owned Claude login.
-They do not mutate global Claude settings.
+No Claude Code build is pinned, because Claude Code self-updates every day or
+two (amendment S116): the Phase 0 probe and the live harness accept any
+installed `claude` whose `--version` is exactly `X.Y.Z (Claude Code)` and whose
+`--help` still begins `Usage: claude ` and has its own entry for each option
+their closed launcher passes (`--setting-sources`, `--strict-mcp-config`, and
+`--permission-mode` with `"manual"` among its own choices; a mention inside
+another option's description does not count), and the live evidence records
+the observed build. A build that dropped one of those options is refused before
+any live child, import, or paid call.
+The harness writes global Claude settings only to put back a `/model` choice
+that Claude Code itself persisted. It keeps the exact bytes and mode of each
+regular `settings.json`/`settings.local.json` before consuming the attempt.
+After teardown on every path, a regular file whose only difference is its
+top-level `model` member, or a new file holding only that member, is restored
+through a same-directory temporary file and rename (a new file is removed),
+and the preimage is re-verified. Any other difference (for example an edit
+from a concurrent Claude Code session), a removed file, invalid JSON, any
+symlink, or a failed restore is never written and fails the run with
+`global_claude_settings_changed`.
 
 Native-only Phase 0 uses a fresh `0700` temporary data directory, a minimal
 configuration with no Codex subscriptions, and a newly issued local client key.

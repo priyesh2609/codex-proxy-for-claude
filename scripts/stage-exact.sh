@@ -10,7 +10,7 @@ test "$repo_root" = "$(git rev-parse --show-toplevel)" || fail "not at repositor
 # The plan digest pins this table source. A drifted plan is rejected before its
 # Files allowlists can influence staging, so this remains a closed map.
 plan="docs/superpowers/plans/2026-09-18-multi-provider-claude-codex-gateway.md"
-plan_sha="3684dac9dda85b288270b223043ee9fdd3b069e1b6185bb934f3ca79f47adbf0"
+plan_sha="2c453af187df8bdfb1df150c1463c06d136534804dbbc439ff868735af119a90"
 [[ "$(shasum -a 256 "$plan" | awk '{print $1}')" == "$plan_sha" ]] || fail "frozen plan digest mismatch"
 
 canonical_task() {

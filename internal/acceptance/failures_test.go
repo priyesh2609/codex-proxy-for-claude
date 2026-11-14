@@ -521,6 +521,7 @@ func mustController(t *testing.T, baseURL string, limits Limits) *Controller {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	controller.sessionFor = historicalSessionID
 	return controller
 }
 
@@ -565,5 +566,33 @@ func enterpriseReversedFirstFrames(signature string) []string {
 		blockStopFrame(1),
 		messageDeltaFrame("tool_use"),
 		messageStopFrame(),
+	}
+}
+
+// TestPinnedContractRequiresAFixedSessionBinding proves the route-agnostic
+// pinned contract refuses to send anything unless a canonical lowercase
+// session UUID is bound; a production controller (New) binds none, so no
+// pinned scenario can run outside the hermetic fixtures.
+func TestPinnedContractRequiresAFixedSessionBinding(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	for _, session := range []string{"", "00000000-0000-4000-8000-00000000000", "00000000-0000-4000-8000-00000000000A", "00000000_0000-4000-8000-000000000001", "g0000000-0000-4000-8000-000000000001"} {
+		controller := mustController(t, server.URL, testLimits())
+		controller.sessionFor = func(string) string { return session }
+		_, err := controller.runPinned(context.Background(), "fixture", "/fixture", "fixture", "fixture-model")
+		assertErrorCode(t, err, ErrorInvalidConfiguration)
+		controller.Close()
+	}
+	production, err := New(Config{BaseURL: server.URL, APIKey: testAPIKey, StartupID: testStartupID, Limits: testLimits()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer production.Close()
+	_, err = production.runPinned(context.Background(), proDiagnosticScenario, "/fixture", "fixture", "fixture-model")
+	assertErrorCode(t, err, ErrorInvalidConfiguration)
+	if calls.Load() != 0 {
+		t.Fatalf("invalid session binding sent %d requests", calls.Load())
 	}
 }

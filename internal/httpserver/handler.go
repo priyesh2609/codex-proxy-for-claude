@@ -16,6 +16,7 @@ import (
 	"codex-proxy-for-claude/internal/diagnostics"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/meter"
+	"codex-proxy-for-claude/internal/provider"
 	"codex-proxy-for-claude/internal/router"
 )
 
@@ -31,7 +32,12 @@ type HandlerOptions struct {
 	// request after the single bounded outer body read: r.Body is
 	// http.NoBody and BodyFromContext is the only source of the body, so
 	// pinned and unpinned adapters never re-read or copy it wholesale.
-	Anthropic       http.Handler
+	Anthropic http.Handler
+	// Gateway, when set, serves only the unpinned /anthropic/ routes (the
+	// provider-neutral multi-provider surface). It receives the same
+	// admitted request and context body view as Anthropic. The hard-pinned
+	// /s/pro and /s/enterprise routes always stay on Anthropic (Codex-only).
+	Gateway         http.Handler
 	Recorder        *meter.Recorder
 	RuntimeEvidence *RuntimeEvidence
 	BreakerSnapshot func() map[router.TargetID]router.CircuitSnapshot
@@ -40,6 +46,11 @@ type HandlerOptions struct {
 	// ProtectedSlots bounds concurrently admitted protected POST requests;
 	// zero selects the configuration default.
 	ProtectedSlots int
+	// Readiness, when set, selects the provider-independent local readiness
+	// contract of spec section 11.2 for GET /ready. A handler built without
+	// it keeps the legacy Codex-account readiness answer; the composed
+	// runtime always sets it.
+	Readiness *health.Readiness
 }
 
 // RequestCompletion is a bounded, secret-free event emitted exactly once for
@@ -55,6 +66,32 @@ type RequestCompletion struct {
 	Provider     diagnostics.ProviderError `json:"provider,omitempty"`
 	Stream       diagnostics.StreamFailure `json:"stream,omitempty"`
 	Shape        diagnostics.RequestShape  `json:"request_shape,omitempty"`
+
+	// Closed section-13 dispatch fields. Each is empty unless a valid value
+	// of its closed vocabulary was recorded for this request.
+	ProviderKind        diagnostics.ProviderKind        `json:"provider_kind,omitempty"`
+	AccountRoute        diagnostics.AccountRoute        `json:"account_route,omitempty"`
+	TransitionDirection diagnostics.TransitionDirection `json:"transition_direction,omitempty"`
+	HandoffOutcome      diagnostics.HandoffOutcome      `json:"handoff_outcome,omitempty"`
+	HandoffFailure      diagnostics.HandoffFailure      `json:"handoff_failure,omitempty"`
+	UpstreamRequestID   string                          `json:"upstream_request_id,omitempty"`
+	CommitState         diagnostics.CommitState         `json:"commit_state,omitempty"`
+	TransportOutcome    diagnostics.TransportOutcome    `json:"transport_outcome,omitempty"`
+	ObserverOutcome     diagnostics.ObserverOutcome     `json:"observer_outcome,omitempty"`
+}
+
+// RequestDispatch is one adapter's value-free transport report for the
+// current request. Invalid or empty fields are ignored.
+type RequestDispatch struct {
+	UpstreamRequestID string
+	CommitState       diagnostics.CommitState
+	TransportOutcome  diagnostics.TransportOutcome
+	ObserverOutcome   diagnostics.ObserverOutcome
+	// Upstream is true when the request reached the provider endpoint, which
+	// the request log then records as its canonical upstream endpoint.
+	Upstream         bool
+	CacheReadTokens  int64
+	CacheWriteTokens int64
 }
 
 type keyLookup interface {
@@ -80,6 +117,19 @@ type requestAudit struct {
 	stream       diagnostics.StreamFailure
 	shape        diagnostics.RequestShape
 	diagnostics  map[string]struct{}
+
+	// attributed is set once the request reached provider dispatch; before
+	// that the request log carries a null provider, account route, and
+	// subscription (spec section 12).
+	attributed   bool
+	binding      provider.Binding
+	direction    diagnostics.TransitionDirection
+	handoff      diagnostics.HandoffOutcome
+	handoffFail  diagnostics.HandoffFailure
+	dispatch     RequestDispatch
+	dispatchSet  bool
+	terminal     diagnostics.TransportOutcome
+	terminalPost bool
 }
 
 func ClientKeyFromContext(ctx context.Context) (*clientkeys.Record, bool) {
@@ -203,6 +253,80 @@ func SetRequestShape(ctx context.Context, shape diagnostics.RequestShape) {
 	audit.mu.Unlock()
 }
 
+// SetRequestAttribution records the provider binding a request was
+// dispatched to. Only a valid binding is recorded; the request log then
+// attributes the row to that provider, account route, and subscription.
+func SetRequestAttribution(ctx context.Context, binding provider.Binding) {
+	if !binding.Valid() {
+		return
+	}
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	audit.mu.Lock()
+	audit.attributed, audit.binding = true, binding
+	audit.alias, audit.actualModel = binding.RequestedModel, binding.ActualModel
+	if binding.Provider == provider.KindOpenAI {
+		audit.subscription = string(binding.Subscription)
+	}
+	audit.mu.Unlock()
+}
+
+// SetRequestHandoff records the closed transition diagnostic. Values outside
+// the section-13 vocabularies are dropped.
+func SetRequestHandoff(ctx context.Context, direction diagnostics.TransitionDirection,
+	outcome diagnostics.HandoffOutcome, failure diagnostics.HandoffFailure) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil || !direction.Valid() || !outcome.Valid() || !failure.Valid() {
+		return
+	}
+	audit.mu.Lock()
+	audit.direction, audit.handoff, audit.handoffFail = direction, outcome, failure
+	audit.mu.Unlock()
+}
+
+// SetRequestDispatch records an adapter's transport report; each field is
+// kept only when it is valid. It takes precedence over the transport
+// outcome derived from the terminal observer event.
+func SetRequestDispatch(ctx context.Context, report RequestDispatch) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil {
+		return
+	}
+	if !provider.ValidUpstreamRequestID(report.UpstreamRequestID) {
+		report.UpstreamRequestID = ""
+	}
+	if !report.CommitState.Valid() {
+		report.CommitState = ""
+	}
+	if !report.TransportOutcome.Valid() {
+		report.TransportOutcome = ""
+	}
+	if !report.ObserverOutcome.Valid() {
+		report.ObserverOutcome = ""
+	}
+	if report.CacheReadTokens < 0 || report.CacheWriteTokens < 0 {
+		report.CacheReadTokens, report.CacheWriteTokens = 0, 0
+	}
+	audit.mu.Lock()
+	audit.dispatch, audit.dispatchSet = report, true
+	audit.mu.Unlock()
+}
+
+// SetRequestTerminal records the transport outcome and commitment state
+// derived from the single terminal observer event of one inference. An
+// adapter's own dispatch report (SetRequestDispatch) takes precedence.
+func SetRequestTerminal(ctx context.Context, outcome diagnostics.TransportOutcome, committed bool) {
+	audit := requestAuditFromContext(ctx)
+	if audit == nil || !outcome.Valid() {
+		return
+	}
+	audit.mu.Lock()
+	audit.terminal, audit.terminalPost = outcome, committed
+	audit.mu.Unlock()
+}
+
 func requestAuditFromContext(ctx context.Context) *requestAudit {
 	if ctx == nil {
 		return nil
@@ -229,16 +353,52 @@ func auditSnapshot(ctx context.Context) RequestCompletion {
 	}
 	audit.mu.Lock()
 	defer audit.mu.Unlock()
-	diagnostics := make([]string, 0, len(audit.diagnostics))
+	codes := make([]string, 0, len(audit.diagnostics))
 	for value := range audit.diagnostics {
-		diagnostics = append(diagnostics, value)
+		codes = append(codes, value)
 	}
-	sort.Strings(diagnostics)
-	return RequestCompletion{
+	sort.Strings(codes)
+	event := RequestCompletion{
 		Subscription: audit.subscription, Alias: audit.alias, ActualModel: audit.actualModel,
-		Status: audit.status, ErrorType: audit.errorType, Diagnostics: diagnostics,
+		Status: audit.status, ErrorType: audit.errorType, Diagnostics: codes,
 		Provider: audit.provider, Stream: audit.stream, Shape: cloneRequestShape(audit.shape),
+		TransitionDirection: audit.direction, HandoffOutcome: audit.handoff, HandoffFailure: audit.handoffFail,
 	}
+	if providerKind, route, ok := audit.attributionLocked(); ok {
+		event.ProviderKind, event.AccountRoute = diagnostics.ProviderKind(providerKind), diagnostics.AccountRoute(route)
+	}
+	if audit.terminal != "" {
+		event.TransportOutcome = audit.terminal
+		event.CommitState = diagnostics.CommitPrecommit
+		if audit.terminalPost {
+			event.CommitState = diagnostics.CommitCommitted
+		}
+	}
+	if audit.dispatchSet {
+		event.UpstreamRequestID = audit.dispatch.UpstreamRequestID
+		event.ObserverOutcome = audit.dispatch.ObserverOutcome
+		if audit.dispatch.TransportOutcome != "" {
+			event.TransportOutcome = audit.dispatch.TransportOutcome
+		}
+		if audit.dispatch.CommitState != "" {
+			event.CommitState = audit.dispatch.CommitState
+		}
+	}
+	return event
+}
+
+// attributionLocked returns the provider and account route the request was
+// dispatched to: an explicit binding, or the Codex subscription a pinned or
+// Codex route resolved. The caller holds audit.mu.
+func (audit *requestAudit) attributionLocked() (meter.Provider, meter.AccountRoute, bool) {
+	if audit.attributed {
+		return meter.Provider(audit.binding.Provider), meter.AccountRoute(audit.binding.AccountRoute), true
+	}
+	switch audit.subscription {
+	case string(credentials.Pro), string(credentials.Enterprise):
+		return meter.ProviderOpenAI, meter.AccountRoute(audit.subscription), true
+	}
+	return "", "", false
 }
 
 func cloneRequestShape(shape diagnostics.RequestShape) diagnostics.RequestShape {
@@ -261,10 +421,30 @@ func NewHandlerWithKeys(statuses *health.Registry, maxRequestBody int64, keys ke
 
 func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, options HandlerOptions) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if controlQueryPresent(r) {
+			writeControlQueryError(w)
+			return
+		}
+		// Liveness. The startup ID is generated once per process after the
+		// listener is bound and, like its header, is given only to a
+		// loopback peer.
+		writeJSON(w, http.StatusOK, options.RuntimeEvidence.healthBody(r.RemoteAddr))
 	})
-	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		if controlQueryPresent(r) {
+			writeControlQueryError(w)
+			return
+		}
+		if options.Readiness != nil {
+			report := options.Readiness.Evaluate(r.Context(), statuses)
+			status := http.StatusOK
+			if !report.OK {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, report)
+			return
+		}
 		if statuses.Ready() {
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
@@ -295,8 +475,14 @@ func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, opti
 			Breakers  any             `json:"breakers"`
 		}{Providers: statuses.All(), Breakers: breakers})
 	})
+	unpinned := options.Anthropic
+	if options.Gateway != nil {
+		unpinned = options.Gateway
+	}
+	if unpinned != nil {
+		mux.Handle("/anthropic/", unpinned)
+	}
 	if options.Anthropic != nil {
-		mux.Handle("/anthropic/", options.Anthropic)
 		mux.Handle("/s/pro/anthropic/", options.Anthropic)
 		mux.Handle("/s/enterprise/anthropic/", options.Anthropic)
 	}
@@ -314,6 +500,17 @@ func NewHandlerWithOptions(statuses *health.Registry, maxRequestBody int64, opti
 	chain = withRecovery(chain)
 	chain = withAuditFallback(options.Recorder, options.RequestComplete, chain)
 	return withRuntimeEvidence(options.RuntimeEvidence, withRequestID(chain))
+}
+
+// controlQueryPresent reports any query delimiter in a health or readiness
+// request target: a bare "?", an empty key or value, and any key are all
+// rejected (spec section 5).
+func controlQueryPresent(r *http.Request) bool {
+	return r.URL.ForceQuery || r.URL.RawQuery != ""
+}
+
+func writeControlQueryError(w http.ResponseWriter) {
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "query parameters are not supported"})
 }
 
 func writeClientCanceled(w http.ResponseWriter) {
@@ -611,16 +808,87 @@ func recordAudit(r *http.Request, recorder *meter.Recorder, key *clientkeys.Reco
 		errorPointer = &errorValue
 	}
 	requestID, _ := RequestIDFromContext(r.Context())
-	diagnostics := auditSnapshot(r.Context()).Diagnostics
+	row := meter.RequestLogRow{
+		RequestID: requestID, User: user, Device: device, Application: application,
+		Surface: meter.SurfaceAnthropic, Origin: origin,
+		Status: status, ErrorType: errorPointer, IncomingEndpoint: incomingEndpoint, UpstreamEndpoint: upstream,
+		Diagnostics: auditSnapshot(r.Context()).Diagnostics, RequestKind: meter.KindInference,
+	}
+	attributeRequestLog(r, &row, key != nil, subscription)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
 	defer cancel()
-	recorder.RecordRequestLog(ctx, meter.RequestLogRow{
-		RequestID: requestID, User: user, Device: device, Application: application,
-		Surface: meter.SurfaceAnthropic, Subscription: subscription, Origin: origin,
-		Status: status, ErrorType: errorPointer, IncomingEndpoint: incomingEndpoint, UpstreamEndpoint: upstream,
-		Diagnostics: diagnostics,
-	})
+	recorder.RecordRequestLog(ctx, row)
 	MarkRequestLogged(r.Context())
+}
+
+// attributeRequestLog sets the provider-aware attribution of one audit row.
+//
+// Pre-dispatch attribution is route-dependent by design. A hard-pinned
+// /s/<pin>/anthropic request can only ever reach that Codex subscription,
+// so an authenticated failure before dispatch there (say a 429 slot refusal
+// on /s/pro/...) is recorded as openai/pro, exactly as migration 12
+// backfilled every legacy row that carried a subscription. An unpinned
+// /anthropic request has no provider until the gateway routes and
+// dispatches it, so the same 429 there, or a 400 model-scan failure, is
+// recorded with a null provider, account route, and subscription. An
+// unauthenticated row (no client identity) is always all-null: it never
+// reached dispatch. Once dispatched, the recorded binding wins: a native
+// Anthropic request becomes anthropic/active-oauth with a null subscription
+// and the provider endpoint it reached.
+func attributeRequestLog(r *http.Request, row *meter.RequestLogRow, identified bool, subscription *credentials.Subscription) {
+	if !identified {
+		return
+	}
+	audit := requestAuditFromContext(r.Context())
+	if subscription == nil && audit != nil {
+		audit.mu.Lock()
+		attributed, binding, dispatch, dispatched := audit.attributed, audit.binding, audit.dispatch, audit.dispatchSet
+		audit.mu.Unlock()
+		if attributed && binding.Provider == provider.KindAnthropic {
+			providerKind, route := meter.ProviderAnthropic, meter.RouteActiveOAuth
+			row.Provider, row.AccountRoute = &providerKind, &route
+			if dispatched {
+				row.CacheReadTokens, row.CacheWriteTokens = dispatch.CacheReadTokens, dispatch.CacheWriteTokens
+				if dispatch.Upstream {
+					if endpoint, ok := nativeUpstreamEndpoint(row.IncomingEndpoint); ok {
+						row.UpstreamEndpoint = &endpoint
+					}
+				}
+				switch {
+				case dispatch.TransportOutcome == diagnostics.TransportClientCanceled:
+					row.Origin = meter.OriginClient
+				case dispatch.Upstream:
+					row.Origin = meter.OriginProvider
+				}
+			}
+			return
+		}
+		if attributed && binding.Provider == provider.KindOpenAI {
+			subscription = &binding.Subscription
+		}
+	}
+	if subscription == nil {
+		return
+	}
+	providerKind, route := meter.ProviderOpenAI, meter.AccountRoute(*subscription)
+	value := *subscription
+	row.Subscription, row.Provider, row.AccountRoute = &value, &providerKind, &route
+}
+
+// nativeUpstreamEndpoint maps a canonical unpinned endpoint to the canonical
+// Anthropic endpoint it is relayed to.
+func nativeUpstreamEndpoint(incoming string) (string, bool) {
+	switch incoming {
+	case "/anthropic/v1/messages":
+		return "https://api.anthropic.com/v1/messages", true
+	case "/anthropic/v1/messages/count_tokens":
+		return "https://api.anthropic.com/v1/messages/count_tokens", true
+	case "/anthropic/v1/models":
+		return "https://api.anthropic.com/v1/models", true
+	case "/anthropic/v1/models/{model}":
+		return "https://api.anthropic.com/v1/models/{model}", true
+	}
+	return "", false
 }
 
 func withRequestID(next http.Handler) http.Handler {
@@ -639,6 +907,11 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
+
+// NewRequestID returns a fresh server-generated ULID in the same form as
+// every inbound request ID; handoff usage rows use it as their own
+// internal request ID.
+func NewRequestID() string { return newULID() }
 
 const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 

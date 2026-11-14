@@ -264,3 +264,31 @@ func TestAllocationScanner(t *testing.T) {
 		t.Fatalf("ScanDocument allocs = %v, want 0", allocs)
 	}
 }
+
+func TestScannerInsertAt(t *testing.T) {
+	s := new(Scratch)
+	out := make([]byte, 8)
+	s.state.out = out
+	for _, p := range []string{"ab", "ef"} {
+		if err := s.write(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.insertAt(2, "cd"); err != nil || string(out[:s.state.outN]) != "abcdef" {
+		t.Fatalf("insertAt = %v %q", err, out[:s.state.outN])
+	}
+	for _, c := range []struct {
+		start int
+		p     string
+	}{{-1, "x"}, {7, "x"}, {0, "xyz"}} {
+		if err := s.insertAt(c.start, c.p); !errors.Is(err, ErrBuilderOverflow) || string(out[:s.state.outN]) != "abcdef" {
+			t.Fatalf("insertAt(%d,%q) = %v, output %q", c.start, c.p, err, out[:s.state.outN])
+		}
+	}
+	s.Zero()
+	s.state.counting = true
+	s.state.outN = 5
+	if err := s.insertAt(1, "xyz"); err != nil || s.state.outN != 8 {
+		t.Fatalf("counting insertAt = %v %d", err, s.state.outN)
+	}
+}

@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-const multiProviderSpecSHA256 = "68a019565ec61e2c609b6a3db592105a8e1e2a781cb956c26972f08b424dde87"
+const multiProviderSpecSHA256 = "369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7"
 
 func TestFrozenMultiProviderInputs(t *testing.T) {
 	t.Parallel()

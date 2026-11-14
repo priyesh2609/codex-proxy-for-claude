@@ -900,3 +900,120 @@ whose SHA-256 is:
 ```text
 68a019565ec61e2c609b6a3db592105a8e1e2a781cb956c26972f08b424dde87
 ```
+
+## Spec amendment S113 — Codex streaming summary bounds
+
+Owner-directed via the post-Task-11 code review. The Codex backend accepts only
+streaming Responses requests, and per-token delta events repeat the summary text
+many times (a 4,158-byte summary arrives as about 280 KB of events), so the
+§10.2 response limit, sized for a non-streaming body, capped real Codex
+summaries near 3.6 KB. §10.2 now states that a Codex-source summary sets
+`stream:true` with tools disabled; `max_summary_response_bytes` bounds the one
+event buffer held at a time; visible text is appended into the counted content
+builder with immediate overflow failure; processed stream bytes are bounded by
+128 × `max_summary_response_bytes`; output items come from
+`response.output_item.done` events and the terminal event supplies status and
+usage. The content limit now counts any Markdown fence for both providers.
+§15.2 adds SSE bound tests, and the plan's Task 11 Step 3 names `stream:true`
+for Codex.
+
+| ID | Severity | Criteria | Finding | Disposition |
+|---|---|---|---|---|
+| S113 | Important | R8/R13/R14 | The summary response limit was defined for a non-streaming body, so real Codex summaries failed near 3.6 KB | Per-event, content, and processed-stream bounds for the Codex SSE summary; memory formula unchanged |
+
+An independent reviewer performed the required whole-document R1–R14 pass and
+returned **zero unresolved actionable findings** for the exact specification
+whose SHA-256 is:
+
+```text
+825942712dba9fad73c7606b51487ca78561e8472d004f74c6489c7eea3a3962
+```
+
+## Spec amendment S114 — background calls, summary identity, TTL sweep
+
+Task 18's three independent reviews found five gaps the frozen text did not
+cover; this amendment closes them.
+
+- §6/§7 response denylist: `X-Request-ID` and `X-Codex-Proxy-*` are no longer
+  copied from native upstream responses, so the local request ID and startup
+  evidence cannot be overwritten.
+- §10.1: a session request with no `role:"assistant"` message and no
+  non-empty root `tools` is served statelessly. Claude Code's quota probe,
+  `/model` check, and Haiku title call carry the session header; before this
+  rule a title call on a Codex-bound session moved the binding to Anthropic,
+  and the next Codex turn summarized the whole conversation (two wasted
+  summary calls, up to 60 s each). Real turns, including the first turn after
+  compaction, carry tools and keep the session.
+- §10.2: the Anthropic-source summary `system` is a two-block array whose
+  first block is exactly the Claude Code identity line, because the forwarded
+  subscription OAuth credential is accepted only with it.
+- §10.4: the 24-hour idle TTL is enforced for every unreferenced entry on any
+  session acquisition, not only when the same session returns.
+- §15.2 lists the three new behaviours. The plan's Task 18 Step 2 tagged
+  race command skips `TestGatewayLiveAcceptance`, which by design fails (never
+  skips) when unarmed.
+
+An independent reviewer performed the required whole-document R1–R14 pass and
+returned **zero unresolved actionable findings** for the exact specification
+whose SHA-256 is:
+
+```text
+e204dd4104ec7f7a5698997f847c7d006ca5780147dba80c11a15ff0c7f658f2
+```
+
+## Spec amendment S115 — agent-keyed sessions, settings restore
+
+Owner decisions after the Task 18 overnight report:
+
+- §10.1: the session key adds the validated `X-Claude-Code-Agent-Id` (exactly
+  one value, 8 to 64 lowercase hex; empty for the main thread). Each subagent
+  gets its own binding, handoffs, bridge, and gate and never touches the
+  parent's or a sibling's; an invalid, empty, or repeated value takes the
+  stateless branch reported `disabled`. Agent entries share the store bounds.
+  The old design-stop paragraph now cross-references this amendment; the
+  value's per-subagent stability is confirmed live in Task 19.
+- §15.3, §2 item 11, §3: the live harness may write global Claude settings
+  only to put back a `/model` choice Claude Code itself persisted: a regular
+  file whose only difference is its top-level `model` member (or a new file
+  holding only it) is restored to its exact bytes and mode, then the preimage
+  is re-verified. Any other difference, such as an edit from a concurrent
+  Claude Code session, a removed file, invalid JSON, or any symlink, is left
+  untouched and fails the run with `global_claude_settings_changed`.
+- §15.2 lists the tests for both.
+
+An independent reviewer performed the required whole-document R1–R14 pass and
+returned **zero unresolved actionable findings** for the exact specification
+whose SHA-256 is:
+
+```text
+0bdd06cf924ac587e4c868101d99e844b95ad251334e61dd4b30195782f3977c
+```
+
+## Spec amendment S116 — no Claude Code version pin
+
+Owner decision (2026-11-03): Claude Code self-updates every day or two, so no
+build may be pinned. Before this amendment the shared `internal/claudecli`
+validator required `claude --version` to be exactly `2.1.282 (Claude Code)`
+and `--help` to match a frozen fixture byte for byte, and the live evidence
+required build `2.1.282`; with 2.1.316 installed, the Phase 0 probe and the
+Task 19 harness both refused to start.
+
+- §15.3 and the plan's Task 3 validator paragraph: any installed build is
+  accepted whose `--version` is exactly `X.Y.Z (Claude Code)` and whose
+  `--help` begins `Usage: claude ` and has its own entry for each option the
+  closed launcher passes (`--setting-sources`, `--strict-mcp-config`,
+  `--permission-mode` with `"manual"` among its own choices). A mention inside
+  another option's description does not count: 2.1.316 names
+  `--strict-mcp-config` again under `--restricted`. The live evidence records
+  the observed build.
+- The legacy-thinking compatibility record (captured on 2.1.282) expired at
+  2026-10-31T23:59:59Z and applies to no build; nothing at runtime depends on
+  the Claude Code version.
+
+An independent reviewer performed the required whole-document R1–R14 pass and
+returned **zero unresolved actionable findings** for the exact specification
+whose SHA-256 is:
+
+```text
+369455948996674254bb3d50f496f5579e1a6877fd03b88338543af88fb2e4c7
+```

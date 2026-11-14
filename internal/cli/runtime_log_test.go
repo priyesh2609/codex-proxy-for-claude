@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -98,5 +99,88 @@ func TestRuntimeLoggerForwardsOnlySanitizedFailuresToDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(output.String()), "input[2].output") {
 		t.Fatalf("rich diagnostics leaked into routine stderr: %s", output.String())
+	}
+}
+
+// TestRuntimeLoggerCarriesEveryClosedFieldAndTheStreamToDiagnostics proves
+// the end of the requestAudit -> RequestCompletion -> runtimeLogger ->
+// diagnostics.Event path: the stream failure and every closed section-13
+// field reach the diagnostic event, and routine stderr keeps only closed
+// enum values.
+func TestRuntimeLoggerCarriesEveryClosedFieldAndTheStreamToDiagnostics(t *testing.T) {
+	var output bytes.Buffer
+	capture := &capturedDiagnostics{}
+	logger := newRuntimeLogger(&output, capture)
+	completion := httpserver.RequestCompletion{
+		RequestID: "01FAIL", Status: 502, ErrorType: "api_error",
+		Stream:              diagnostics.StreamFailure{LastEvent: "content_block_delta", Frames: 9, Bytes: 4096, ElapsedMillis: 1200, Committed: true},
+		ProviderKind:        diagnostics.ProviderAnthropic,
+		AccountRoute:        diagnostics.RouteActiveOAuth,
+		TransitionDirection: diagnostics.TransitionOpenAIToAnthropic,
+		HandoffOutcome:      diagnostics.HandoffFailedOpen,
+		HandoffFailure:      diagnostics.HandoffFailureTimeout,
+		UpstreamRequestID:   "req_011CS",
+		CommitState:         diagnostics.CommitCommitted,
+		TransportOutcome:    diagnostics.TransportBodyIdleTimeout,
+		ObserverOutcome:     diagnostics.ObserverMalformed,
+	}
+	logger.request(completion)
+	capture.mu.Lock()
+	events := slices.Clone(capture.events)
+	capture.mu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("captured = %d", len(events))
+	}
+	event := events[0]
+	if event.Stream != completion.Stream || event.ProviderKind != completion.ProviderKind || event.AccountRoute != completion.AccountRoute ||
+		event.TransitionDirection != completion.TransitionDirection || event.HandoffOutcome != completion.HandoffOutcome ||
+		event.HandoffFailure != completion.HandoffFailure || event.UpstreamRequestID != completion.UpstreamRequestID ||
+		event.CommitState != completion.CommitState || event.TransportOutcome != completion.TransportOutcome ||
+		event.ObserverOutcome != completion.ObserverOutcome {
+		t.Fatalf("diagnostic event lost fields: %+v", event)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &line); err != nil {
+		t.Fatal(err)
+	}
+	for field, want := range map[string]string{
+		"provider_kind": "anthropic", "account_route": "active-oauth", "transition_direction": "openai_to_anthropic",
+		"handoff_outcome": "failed_open", "handoff_failure": "timeout", "commit_state": "committed",
+		"transport_outcome": "body_idle_timeout", "observer_outcome": "malformed",
+	} {
+		if line[field] != want {
+			t.Fatalf("stderr %s = %v", field, line[field])
+		}
+	}
+	if _, ok := line["upstream_request_id"]; ok {
+		t.Fatal("routine stderr carries the upstream request ID")
+	}
+
+	// Values outside the closed vocabularies never reach stderr.
+	output.Reset()
+	logger.request(httpserver.RequestCompletion{RequestID: "01X", Status: 200,
+		ProviderKind: "openai\nforged", TransportOutcome: "SECRET", HandoffOutcome: "generated"})
+	if strings.Contains(output.String(), "forged") || strings.Contains(output.String(), "SECRET") || !strings.Contains(output.String(), `"handoff_outcome":"generated"`) {
+		t.Fatalf("stderr = %s", output.String())
+	}
+}
+
+func TestRuntimeLoggerCodesAreFixedAndValueFree(t *testing.T) {
+	var output bytes.Buffer
+	logger := newRuntimeLogger(&output)
+	logger.code("gateway_invalid_outcome")
+	logger.code("Bearer cdx_SECRET")
+	logger.registryRejected("encoded_bytes_limit")
+	logger.registryRejected("model gpt-5 SECRET")
+	logger.serverError("http_server_error", 0)
+	logger.serverError("http_server_error", 7)
+	want := "codex-proxy: warning: gateway_invalid_outcome\n" +
+		"codex-proxy: warning: invalid_diagnostic_code\n" +
+		"codex-proxy: warning: model_registry_encoded_bytes_limit\n" +
+		"codex-proxy: warning: model_registry_rejected\n" +
+		"codex-proxy: warning: http_server_error\n" +
+		"codex-proxy: warning: http_server_error suppressed=7\n"
+	if output.String() != want {
+		t.Fatalf("codes\n got %q\nwant %q", output.String(), want)
 	}
 }

@@ -23,14 +23,10 @@ import (
 )
 
 const (
-	subscriptionHeader       = "X-Codex-Proxy-Subscription"
-	upstreamAttemptsHeader   = "X-Codex-Proxy-Upstream-Attempts"
-	startupIDHeader          = httpserver.StartupIDHeader
-	claudeSessionHeader      = "X-Claude-Code-Session-ID"
-	enterpriseSessionID      = "00000000-0000-4000-8000-000000000001"
-	overflowSessionID        = "00000000-0000-4000-8000-000000000002"
-	enterpriseRetrySessionID = "00000000-0000-4000-8000-000000000003"
-	proDiagnosticSessionID   = "00000000-0000-4000-8000-000000000004"
+	subscriptionHeader     = "X-Codex-Proxy-Subscription"
+	upstreamAttemptsHeader = "X-Codex-Proxy-Upstream-Attempts"
+	startupIDHeader        = httpserver.StartupIDHeader
+	claudeSessionHeader    = "X-Claude-Code-Session-ID"
 )
 
 type Limits struct {
@@ -129,6 +125,11 @@ type Controller struct {
 	attempts  atomic.Int64
 	mu        sync.Mutex
 	started   bool
+	sessionID string
+	// sessionFor maps a scenario to its fixed session UUID. Production
+	// leaves it nil, so no pinned scenario can run: every historical
+	// scenario is retired. Hermetic fixtures install their own mapping.
+	sessionFor func(scenario string) string
 }
 
 var errRedirectRefused = errors.New("acceptance redirect refused")
@@ -204,14 +205,43 @@ func (controller *Controller) Close() {
 func (controller *Controller) String() string   { return "acceptance.Controller{APIKey:[redacted]}" }
 func (controller *Controller) GoString() string { return controller.String() }
 
+// begin makes a controller single-use and binds the fixed session ID every
+// request of the one scenario it runs will carry.
 func (controller *Controller) begin(scenario string) error {
 	controller.mu.Lock()
 	defer controller.mu.Unlock()
 	if controller.started {
 		return &AcceptanceError{code: ErrorAlreadyRun, scenario: scenario}
 	}
+	sessionID := ""
+	if controller.sessionFor != nil {
+		sessionID = controller.sessionFor(scenario)
+	}
+	if !validSessionID(sessionID) {
+		return &AcceptanceError{code: ErrorInvalidConfiguration, scenario: scenario}
+	}
 	controller.started = true
+	controller.sessionID = sessionID
 	return nil
+}
+
+func validSessionID(value string) bool {
+	if len(value) != 36 {
+		return false
+	}
+	for index, character := range value {
+		switch index {
+		case 8, 13, 18, 23:
+			if character != '-' {
+				return false
+			}
+		default:
+			if !(character >= '0' && character <= '9' || character >= 'a' && character <= 'f') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (controller *Controller) result(subscriptions []string) Result {
@@ -252,7 +282,10 @@ func (controller *Controller) postStream(ctx context.Context, scenario string, s
 	request.Header.Set("Accept", "text/event-stream")
 	request.Header.Set("anthropic-version", "2023-06-01")
 	request.Header.Set("x-api-key", controller.apiKey)
-	request.Header.Set(claudeSessionHeader, acceptanceSessionID(scenario))
+	controller.mu.Lock()
+	sessionID := controller.sessionID
+	controller.mu.Unlock()
+	request.Header.Set(claudeSessionHeader, sessionID)
 	request.Header.Set("User-Agent", "codex-proxy-acceptance/1")
 
 	controller.posts.Add(1)
@@ -285,19 +318,6 @@ func (controller *Controller) postStream(ctx context.Context, scenario string, s
 		return streamResponse{}, contextOrStreamError(scenario, step, requestContext, err)
 	}
 	return parsed, nil
-}
-
-func acceptanceSessionID(scenario string) string {
-	if scenario == string(ScenarioEnterprisePinned) {
-		return enterpriseSessionID
-	}
-	if scenario == string(ScenarioEnterprisePinnedRetry) {
-		return enterpriseRetrySessionID
-	}
-	if scenario == proDiagnosticScenario {
-		return proDiagnosticSessionID
-	}
-	return overflowSessionID
 }
 
 func singleHeader(header http.Header, name, expected string) bool {

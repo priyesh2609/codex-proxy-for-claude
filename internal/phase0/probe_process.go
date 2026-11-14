@@ -519,6 +519,7 @@ func (s *probeServing) start(parent context.Context) error {
 	defer tick.Stop()
 	client := &http.Client{Timeout: 250 * time.Millisecond, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
+	var invalidSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -534,6 +535,17 @@ func (s *probeServing) start(parent context.Context) error {
 			continue
 		}
 		if err != nil || len(file.data) != 33 || file.data[32] != '\n' || !lcStageID.Match(file.data[:32]) {
+			// PublishStartupID creates the file and then writes its 33 bytes,
+			// so a poll can land in between and see it empty (the strict
+			// reader also refuses an empty file). Under load that hit about 1
+			// start in 3. A file is rejected only once it has stayed invalid
+			// for 250 ms, which a 33-byte write never needs.
+			if invalidSince.IsZero() {
+				invalidSince = time.Now()
+			}
+			if time.Since(invalidSince) < 250*time.Millisecond {
+				continue
+			}
 			return ErrProbeRejected
 		}
 		request, err := http.NewRequestWithContext(ctx, "GET", "http://"+s.options.Listen+"/health", nil)

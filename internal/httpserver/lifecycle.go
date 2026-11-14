@@ -64,6 +64,10 @@ func ServeWithOptions(ctx context.Context, listener net.Listener, handler http.H
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
+		// Serve stopped on its own (e.g. a permanent accept error): close
+		// every tracked connection so no handler outlives the caller's
+		// teardown of the coordinator, transports, and data-dir lock.
+		_ = server.Close()
 		return err
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
