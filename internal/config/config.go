@@ -112,7 +112,11 @@ func (t *AliasTarget) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type Settings struct {
-	KeepaliveInterval     string `yaml:"keepalive_interval"`
+	KeepaliveInterval string `yaml:"keepalive_interval"`
+	// CodexClientVersion is the Codex CLI release the gateway declares to the
+	// Codex backend (catalogue request, User-Agent, and version header). The
+	// backend lists models according to it, so an old value hides newer models.
+	CodexClientVersion    string `yaml:"codex_client_version"`
 	ModelsRefresh         string `yaml:"models_refresh"`
 	CatalogUnionTTL       string `yaml:"catalog_union_ttl"`
 	DebugMaxWindow        string `yaml:"debug_max_window"`
@@ -163,6 +167,7 @@ func defaultConfig() Config {
 		Handoff:                 defaultHandoff(),
 		Settings: Settings{
 			KeepaliveInterval:         "10m",
+			CodexClientVersion:        DefaultCodexClientVersion,
 			ModelsRefresh:             "1h",
 			CatalogUnionTTL:           "6h",
 			DebugMaxWindow:            "1h",
@@ -301,6 +306,9 @@ func (cfg Config) Validate() error {
 	if cfg.Settings.Budget.Action != "block" && cfg.Settings.Budget.Action != "warn" {
 		return errors.New("settings.budget.action must be block or warn")
 	}
+	if !ValidCodexClientVersion(cfg.Settings.CodexClientVersion) {
+		return errors.New("settings.codex_client_version must be MAJOR.MINOR.PATCH with one to three digits each, for example 0.152.1")
+	}
 	for name, value := range map[string]string{
 		"keepalive_interval": cfg.Settings.KeepaliveInterval,
 		"models_refresh":     cfg.Settings.ModelsRefresh,
@@ -365,4 +373,29 @@ func ApplyEnvironment(cfg Config, lookup func(string) (string, bool)) (Config, e
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// DefaultCodexClientVersion is the Codex CLI release declared when the config
+// does not say otherwise.
+const DefaultCodexClientVersion = "0.152.1"
+
+// ValidCodexClientVersion accepts MAJOR.MINOR.PATCH with one to three ASCII
+// digits each. The value is sent upstream in a header and a URL query, so
+// nothing else (no prefix, suffix, or whitespace) is allowed.
+func ValidCodexClientVersion(value string) bool {
+	parts := strings.Split(value, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) < 1 || len(part) > 3 {
+			return false
+		}
+		for _, character := range part {
+			if character < '0' || character > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"codex-proxy-for-claude/internal/canonical"
+	"codex-proxy-for-claude/internal/config"
 	"codex-proxy-for-claude/internal/credentials"
 	"codex-proxy-for-claude/internal/health"
 	"codex-proxy-for-claude/internal/oauth"
@@ -119,6 +120,9 @@ type ClientOptions struct {
 	Health     *health.Registry
 	SessionID  func() string
 	Now        func() time.Time
+	// ClientVersion is the Codex CLI release declared upstream (catalogue
+	// query, User-Agent, version header). Empty selects the built-in default.
+	ClientVersion string
 }
 
 type Client struct {
@@ -129,6 +133,7 @@ type Client struct {
 	health       *health.Registry
 	sessionID    func() string
 	now          func() time.Time
+	version      string
 }
 
 func NewClient(subscription credentials.Subscription, refresher oauth.Executor, options ClientOptions) (*Client, error) {
@@ -150,6 +155,13 @@ func NewClient(subscription credentials.Subscription, refresher oauth.Executor, 
 	if now == nil {
 		now = time.Now
 	}
+	version := options.ClientVersion
+	if version == "" {
+		version = Version
+	}
+	if !config.ValidCodexClientVersion(version) {
+		return nil, errors.New("invalid Codex client version")
+	}
 	return &Client{
 		subscription: subscription,
 		refresher:    refresher,
@@ -158,6 +170,7 @@ func NewClient(subscription credentials.Subscription, refresher oauth.Executor, 
 		health:       options.Health,
 		sessionID:    sessionID,
 		now:          now,
+		version:      version,
 	}, nil
 }
 
@@ -314,10 +327,15 @@ func (c *Client) StreamResponses(ctx context.Context, request ResponsesRequest) 
 	return stream, nil
 }
 
+// catalogURL is the catalogue endpoint with this client's declared version.
+func (c *Client) catalogURL() string {
+	return strings.TrimSuffix(CatalogURL, Version) + c.version
+}
+
 func (c *Client) RefreshCatalog(ctx context.Context) ([]Model, error) {
 	sessionID := c.sessionID()
 	response, err := c.refresher.Do(ctx, c.subscription, func(attemptCtx context.Context, credential *credentials.Credential) (*http.Response, error) {
-		return c.do(attemptCtx, http.MethodGet, CatalogURL, sessionID, nil, credential, false, nil)
+		return c.do(attemptCtx, http.MethodGet, c.catalogURL(), sessionID, nil, credential, false, nil)
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -403,8 +421,8 @@ func (c *Client) do(ctx context.Context, method, endpoint, sessionID string, bod
 	request.Header.Set("originator", Originator)
 	request.Header.Set("session-id", sessionID)
 	request.Header.Set("thread-id", sessionID)
-	request.Header.Set("User-Agent", UserAgent)
-	request.Header.Set("version", Version)
+	request.Header.Set("User-Agent", Originator+"/"+c.version)
+	request.Header.Set("version", c.version)
 	if contentType {
 		request.Header.Set("Accept", "text/event-stream")
 		request.Header.Set("Content-Type", "application/json")

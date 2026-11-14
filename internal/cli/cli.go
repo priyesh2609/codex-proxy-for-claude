@@ -364,7 +364,7 @@ func serve(ctx context.Context, options Options, stderr io.Writer) (err error) {
 			}
 			providedClient = upstreamClient
 		}
-		client, err := codex.NewClient(subscription, refresher, codex.ClientOptions{HTTPClient: upstreamClient, Catalog: catalog, Health: statuses})
+		client, err := codex.NewClient(subscription, refresher, codex.ClientOptions{HTTPClient: upstreamClient, Catalog: catalog, Health: statuses, ClientVersion: cfg.Settings.CodexClientVersion})
 		if err != nil {
 			return err
 		}

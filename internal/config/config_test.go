@@ -33,8 +33,11 @@ func TestCheckedInConfigIsCompleteAndDualSubscription(t *testing.T) {
 		!cfg.Settings.ErrorDiagnosticsEnabled || cfg.Settings.ErrorDiagnosticsRetention != "168h" || cfg.Settings.ErrorDiagnosticsMaxBytes != 10_485_760 {
 		t.Fatalf("settings not loaded: %#v", cfg.Settings)
 	}
-	if got := cfg.Aliases["gpt"].Targets[1].Weight; got != 0 {
-		t.Fatalf("standby weight = %d, want 0", got)
+	if len(cfg.Aliases) != 0 {
+		t.Fatalf("checked-in config defines aliases %v; model IDs come from the live catalogues", cfg.Aliases)
+	}
+	if cfg.Settings.CodexClientVersion != config.DefaultCodexClientVersion {
+		t.Fatalf("codex_client_version = %q, want the default %q", cfg.Settings.CodexClientVersion, config.DefaultCodexClientVersion)
 	}
 	defaults := defaultFixture(t)
 	if !reflect.DeepEqual(cfg.Anthropic, defaults.Anthropic) || !reflect.DeepEqual(cfg.Handoff, defaults.Handoff) || cfg.Settings.ProtectedRequestSlots != 12 || cfg.Settings.MaxInboundConnections != 128 {
@@ -378,4 +381,36 @@ func TestMultiProviderProgrammaticZerosAreInvalid(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCodexClientVersionDefaultsAndIsValidated(t *testing.T) {
+	cfg, err := config.Load(writeConfig(t, checkedInBaseline(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Settings.CodexClientVersion != "0.152.1" {
+		t.Fatalf("default = %q", cfg.Settings.CodexClientVersion)
+	}
+	withVersion := func(value string) string {
+		return strings.Replace(checkedInBaseline(t), "settings:\n", "settings:\n  codex_client_version: "+value+"\n", 1)
+	}
+	if cfg, err := config.Load(writeConfig(t, withVersion(`"0.164.0"`))); err != nil || cfg.Settings.CodexClientVersion != "0.164.0" {
+		t.Fatalf("0.164.0 rejected: %v %q", err, cfg.Settings.CodexClientVersion)
+	}
+	for _, bad := range []string{`"0.164"`, `"v0.164.0"`, `"0.164.0-rc1"`, `""`, `"1234.0.0"`, `"0.164.0 "`} {
+		if _, err := config.Load(writeConfig(t, withVersion(bad))); err == nil || !strings.Contains(err.Error(), "settings.codex_client_version") {
+			t.Fatalf("%s: err=%v, want a codex_client_version error", bad, err)
+		}
+	}
+}
+
+// checkedInBaseline is the repository's config.yaml text, the smallest valid
+// complete configuration the tests can modify.
+func checkedInBaseline(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }

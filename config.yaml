@@ -14,26 +14,7 @@ subscriptions:
     concurrency_limit: 0
     rpm_limit: 0
 
-aliases:
-  gpt-pro:
-    display_name: "GPT (Pro)"
-    targets: ["pro:gpt-5.5"]     # legacy stable alias; live Claude-discoverable variants are generated automatically
-    surfaces: [anthropic]
-  gpt-ent:
-    display_name: "GPT (Enterprise)"
-    targets: ["enterprise:gpt-5.5"]
-    surfaces: [anthropic]
-  gpt:
-    display_name: "GPT (overflow)"
-    targets:
-      - target: "pro:gpt-5.5"
-        weight: 1                # primary
-      - target: "enterprise:gpt-5.5"
-        weight: 0                # standby until Pro circuit opens
-    surfaces: [anthropic]
-    # no teams key
-
-# In addition to these legacy aliases, the Anthropic model endpoint derives
+# No aliases are defined here: the Anthropic model endpoint derives
 # account-bound gpt-claude-*-normal/fast variants from each live catalog. A
 # -extended[1m] companion uses the exact live maximum between the standard
 # window and 1M, and caps its client-facing profile at 1M when the live maximum
@@ -46,6 +27,7 @@ denylist: []
 
 settings:
   keepalive_interval: 10m
+  # codex_client_version: "0.152.1"   # the Codex CLI release declared upstream; the backend lists models by it (see README)
   models_refresh: 1h
   catalog_union_ttl: 6h          # should-have; unused until catalog-union ships
   debug_max_window: 1h           # should-have debug

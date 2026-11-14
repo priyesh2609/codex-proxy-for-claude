@@ -114,9 +114,8 @@ list accepts only no query or exactly `limit=1000` (no cursors), and any native
 discovery failure, timeout, or capacity exhaustion serves the local Codex
 catalogue alone. `/health` and `/ready` reject any query string with 400.
 
-The checked-in legacy Codex aliases are `gpt-pro`, `gpt-ent`, and `gpt`. The
-proxy also derives model IDs from each subscription's current catalog, for
-example `gpt-claude-pro-5-6-sol-normal` and `gpt-claude-ent-5-6-sol-fast`.
+The checked-in config defines no aliases. The proxy derives model IDs from each
+subscription's current catalog, for example `gpt-claude-pro-5-6-sol-normal` and `gpt-claude-ent-5-6-sol-fast`.
 Generated IDs are hard-bound to the account in their name. Clients cannot send a
 raw `subscription:model` target. The commands `codex-proxy subscriptions
 health`, `codex-proxy usage summary`, `codex-proxy data backup`, and
@@ -210,6 +209,7 @@ limit only after lowering another.
 | `aliases.<name>.targets[].weight` | Primary/standby classification. Positive targets are even-picked in v1. | `0` is standby, used only when every positive target is unavailable. Negative is rejected. Weighted SWRR is deferred. |
 | `aliases.<name>.surfaces` | Surface allowlist. | Only `anthropic` is accepted. Use `[anthropic]`; do not use omission as a disable switch. |
 | `denylist` | Exact deny entries filtered after catalog membership, at most 8192. | Each entry is a bare model ID such as `gpt-5.5` or a full target ID such as `pro:gpt-5.5`; exact match only. The checked-in policy is `[]`. |
+| `settings.codex_client_version` | Codex CLI release the gateway declares to the Codex backend in the catalogue request, `User-Agent`, and `version` header. Default `0.152.1`. | `MAJOR.MINOR.PATCH`, one to three digits each. The backend lists models by this value, so an old one hides newer models (see Troubleshooting). It is a claim the gateway cannot verify; changing it changes what OpenAI is told about the client. |
 | `settings.keepalive_interval` | Periodic independent subscription probes. | `0`, `0s`, or negative disables only periodic keepalive; startup probes still run. |
 | `settings.models_refresh` | Periodic per-subscription catalog refresh. | `0`, `0s`, or negative disables the periodic refresh; startup probing remains. |
 | `settings.catalog_union_ttl` | Reserved catalog-union lifetime. | Accepted but unused in v1. |
@@ -502,7 +502,7 @@ Codex alias grammar (list the live set with an authenticated
 ```text
 gpt-claude-<pro|ent>-<version>-<model>-<normal|fast>                 standard window
 gpt-claude-<pro|ent>-<version>-<model>-<normal|fast>-extended[1m]    larger live context
-gpt-pro | gpt-ent | gpt                                               legacy configured aliases
+<name under aliases: in the config>                                   optional operator aliases (none checked in)
 ```
 
 `normal` sends upstream `service_tier: default`; `fast` sends
@@ -713,6 +713,7 @@ procedures are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md#upgrade-to-schema-12
 
 | Symptom | Check and recovery |
 |---|---|
+| A Codex model your account has (for example one the Codex CLI lists) is missing from `make models` | The Codex backend filters its catalogue by the client version the gateway declares (`settings.codex_client_version`, default `0.152.1`). Measured on 2026-11-14 with one Pro account, the same binary and the same data: `0.152.1` listed `5-6-luna`, `5-6-sol`, `5-6-terra`; `0.164.0` added `6-1-sol`, `6-1-terra`, `6-astra`, `6-luna`, `6-sol`, and a `gpt-6-luna` request returned 200. Raising the value changes what OpenAI is told about the client and the gateway cannot verify it, so it is your decision. Set it under `settings:` in the service config (needs a build that includes the setting: `make upgrade`), then `make restart`. |
 | Startup reports an unknown config field | The schema is strict. Remove discarded/typo keys. |
 | Startup reports a limit or `cross-field:` error | A value exceeds its maximum or breaks a cross-field rule in the configuration table, or the 512 MiB envelope is exceeded. |
 | Startup or maintenance says `data_dir_busy` | Another server or maintenance command holds the data-directory lock. Stop it by its exact PID; never delete the sidecar. |
