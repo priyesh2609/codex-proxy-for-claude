@@ -512,10 +512,9 @@ live model publishes an effort allowlist that does not contain it. An
 `-extended[1m]` variant exists only when the live target reports a
 `MaxContextTokens` larger than its standard input window. Claude strips `[1m]`
 before sending; the proxy maps the suffixless `...-extended` wire ID back and
-enforces the live ceiling. For the current 872K Pro Sol model use
-`/autocompact 761200` (a 741,200-token trigger after Claude's 20K compaction
-reserve); after switching to a standard 272K model use `/autocompact 251200`.
-`/autocompact` does not follow `/model`. Older directly suffixed `[1m]`,
+enforces the live ceiling. Claude Code does not know these windows; see
+[The "isn't recognized" warning](#the-isnt-recognized-warning-and-the-context-window)
+below for what to set. Older directly suffixed `[1m]`,
 `-long`, and `claude-gpt-...` IDs, and the suffixless `...-extended` wire ID,
 remain callable but hidden: the model list omits them, and
 `GET /anthropic/v1/models/<id>` answers with the advertised record they route
@@ -534,6 +533,39 @@ running gateway serves right now.
 Pinned `/s/pro/anthropic` and `/s/enterprise/anthropic` are Codex-only
 operational routes for direct HTTP clients that send the legacy
 `x-api-key: cdx_...` header. They are not a Claude Code configuration.
+
+### The "isn't recognized" warning and the context window
+
+The first time a session uses a Codex alias, Claude Code 2.1.325 prints
+`Model "<alias>" isn't recognized · context assumed to be 1m tokens` (the
+longer form reads "Claude Code doesn't recognize the model ..., so it assumes a
+context window of ..."; 2.1.318 assumed 200k). It is a warning about the
+window, not an error: the switch has worked and the request is served. Claude
+Code only knows its own models, and gateway discovery cannot correct it: it
+reads only `id`, `display_name`, and `description` from `/v1/models`, never the
+windows this gateway serves, and it is skipped altogether when the only
+credential is the `X-Codex-Proxy-Key` header, which is this configuration. The
+gateway therefore cannot remove the warning. Left alone, Claude Code compacts
+only as the conversation nears the assumed 1m, far above the real 272K of a
+standard alias. To give it the real window:
+
+- **Standard aliases (no `[1m]`).** Set `CLAUDE_CODE_MAX_CONTEXT_TOKENS=272000`
+  in the environment that starts Claude Code; an entry in the Claude Code
+  settings `env` block works. Measured on 2.1.325 with a throwaway session: the
+  warning disappears, `/context` reads `20.7k/272k`, and Claude Code keeps a 33k
+  buffer, so it compacts near 239K. Native Claude models are unaffected: `opus`
+  and `sonnet[1m]` still read 1m with the variable set. 272000 is conservative
+  for the 6.1 models, whose catalogue window is 500K.
+- **`-extended[1m]` aliases.** The variable does not apply to an ID that
+  contains `[1m]`; the window stays 1m. Run `/autocompact <tokens>` once per
+  alias. Since Claude Code v2.1.288 it is saved per model, so unlike v2.1.282
+  (one saved value) it does follow `/model`. Use a value below the 872K live
+  ceiling, for example `/autocompact 761200`; `/context` then reads `761.2k`.
+  The exact compaction trigger below that value was not measured. For one
+  launch, pass `--autocompact 761200`.
+
+`make doctor` warns when `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is set neither in the
+Claude Code settings `env` block nor in the shell.
 
 ## Sessions, handoff, and thinking
 
@@ -714,6 +746,7 @@ procedures are in [`docs/OPERATIONS.md`](docs/OPERATIONS.md#upgrade-to-schema-12
 | Symptom | Check and recovery |
 |---|---|
 | A Codex model your account has (for example one the Codex CLI lists) is missing from `make models` | The Codex backend filters its catalogue by the client version the gateway declares (`settings.codex_client_version`, default `0.152.1`). Measured on 2026-11-14 with one Pro account, the same binary and the same data: `0.152.1` listed `5-6-luna`, `5-6-sol`, `5-6-terra`; `0.164.0` added `6-1-sol`, `6-1-terra`, `6-astra`, `6-luna`, `6-sol`, and a `gpt-6-luna` request returned 200. Raising the value changes what OpenAI is told about the client and the gateway cannot verify it, so it is your decision. Set it under `settings:` in the service config (needs a build that includes the setting: `make upgrade`), then `make restart`. |
+| Claude Code prints `Model "<alias>" isn't recognized · context assumed to be 1m tokens` after `/model <alias>` | A warning, not a failure: the switch worked and the alias is served. Claude Code does not know the model's real window and will not compact at it. Set `CLAUDE_CODE_MAX_CONTEXT_TOKENS=272000` for standard aliases and `/autocompact <tokens>` per `-extended[1m]` alias; the measurements are under [The "isn't recognized" warning](#the-isnt-recognized-warning-and-the-context-window). |
 | Startup reports an unknown config field | The schema is strict. Remove discarded/typo keys. |
 | Startup reports a limit or `cross-field:` error | A value exceeds its maximum or breaks a cross-field rule in the configuration table, or the 512 MiB envelope is exceeded. |
 | Startup or maintenance says `data_dir_busy` | Another server or maintenance command holds the data-directory lock. Stop it by its exact PID; never delete the sidecar. |

@@ -542,7 +542,7 @@ cmd_doctor() {
 	local s=$HOME/.claude/settings.json
 	if [ -f "$s" ] && command -v python3 >/dev/null; then
 		python3 -I - "$s" "$PORT" <<'PY' || true
-import json, sys
+import json, os, sys
 try:
     d = json.load(open(sys.argv[1]))
 except Exception:
@@ -555,6 +555,13 @@ print("  %s    Claude Code sends the client key header" % ("ok  " if "X-Codex-Pr
 m = d.get("model", "")
 if isinstance(m, str) and m.startswith("gpt-"):
     print("  warn  Claude Code default model is the Codex alias %s; a Claude Code started without the gateway cannot reach it (use /model default)" % m)
+window = str(env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS") or os.environ.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS") or "")
+if window.isdigit() and int(window) > 0:
+    print("  ok      Claude Code assumes a %s-token window for Codex aliases (CLAUDE_CODE_MAX_CONTEXT_TOKENS)" % window)
+elif window:
+    print("  warn  CLAUDE_CODE_MAX_CONTEXT_TOKENS is %r, not a token count; Claude Code will ignore it" % window[:20])
+else:
+    print("  warn  CLAUDE_CODE_MAX_CONTEXT_TOKENS is not set: Claude Code reports every Codex alias as isn't recognized, assumes a 1m window, and compacts far above the real 272K (set 272000; see the README)")
 PY
 	fi
 	if [ "$PROBLEMS" = 0 ]; then info "all checks passed"; else info "$PROBLEMS problem(s)"; exit 1; fi

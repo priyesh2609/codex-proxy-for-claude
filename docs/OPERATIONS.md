@@ -152,7 +152,11 @@ place; a running copy keeps its own file. `make build` does the same. Do not
 a shell startup file exports (remove it: it bypasses your Claude login), a
 Claude Code base URL that does not point at this gateway's port, and a Codex
 alias saved as Claude Code's default model, which a Claude Code started without
-the gateway cannot reach.
+the gateway cannot reach. It also warns when `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is
+set neither in the Claude Code settings `env` block nor in the shell: without it
+Claude Code reports every Codex alias as "isn't recognized", assumes a 1m window,
+and compacts far above the real 272K (see the README section on that warning).
+The warning does not fail the check.
 
 ## Data backup and restore
 
