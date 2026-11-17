@@ -24,6 +24,35 @@ provider.
 > ChatGPT and Anthropic. Review your subscription terms and organization policy
 > before use.
 
+## Start here
+
+**[Documentation index](docs/README.md)** · [Installation](docs/installation.md) ·
+[Usage](docs/usage.md) · [Configuration](docs/configuration.md) ·
+[Agent routing](docs/agent-routing.md) · [Troubleshooting](docs/troubleshooting.md) ·
+[Operations](docs/OPERATIONS.md) · [Development](docs/development.md)
+
+For a **fresh Apple Silicon Mac**, the repository includes the reviewed interactive
+installer and optional GPT-first subagent router. In a normal Terminal, after
+cloning and satisfying the [prerequisites](docs/installation.md):
+
+```bash
+make package-macos-setup
+cd dist/macos-setup/codex-gateway-mac-setup
+bash setup.sh --check
+bash setup.sh
+```
+
+The installer uses separate Pro and Enterprise logins, a new local client key,
+and a per-user login service. It offers the backed-up Claude settings merge only
+after service/account/catalog checks pass and you confirm Claude is closed.
+It does not copy another laptop's credentials. For existing data or a manual
+service install, use the [installation guide](docs/installation.md) instead.
+`make run` is foreground development, not this installed-service workflow.
+
+The detailed tables below remain the canonical reference. Historical documents
+under `docs/upstream/` and `docs/superpowers/` preserve earlier evidence, not
+current installation recipes. No hosted service or remote listener is included.
+
 ## Terms
 
 - **Gateway route:** the unpinned `/anthropic` base URL. It serves native
@@ -31,7 +60,8 @@ provider.
   `X-Codex-Proxy-Key`.
 - **Pin:** a `/s/pro` or `/s/enterprise` URL. Pins are Codex-only operational
   routes that can use only that subscription and never reach Anthropic.
-- **Overflow:** the Codex alias `gpt`; Pro is primary and Enterprise is standby.
+- **Overflow:** an explicitly configured Codex alias such as `gpt`, with Pro
+  primary and Enterprise standby. No such alias is in the checked-in config.
 - **Handoff:** the bounded summary one provider writes for the other when a
   session switches providers.
 - **SSE:** Server-Sent Events, the streaming framing used by both providers.
@@ -135,9 +165,11 @@ health`, `codex-proxy usage summary`, `codex-proxy data backup`, and
   harness accept any build (the harness only checks that `claude --help` still
   offers the options its launcher passes). Behaviour notes below were observed
   on `2.1.282`.
-- Two distinct, already-authenticated Codex source files: Pro at
-  `/Users/ppatel/.codex/auth.json` and Enterprise at
-  `/Users/ppatel/.codex/auth.accel.json`. The proxy does not create them.
+- Dedicated, already-authenticated Codex source files for each configured
+  subscription. A dual-account setup needs distinct Pro and Enterprise accounts;
+  choose operator-owned absolute paths on this machine. The daemon is import-only.
+  The [optional Mac setup](docs/installation.md) orchestrates external `codex login`
+  in separate homes; it does not implement its own OAuth flow.
 - A private local directory for runtime data and a reviewed `config.yaml`.
 
 From the repository root:
@@ -327,17 +359,21 @@ rollback, rotation, shutdown, and cleanup rules.
 ## Import Pro and Enterprise credentials
 
 Create each source auth file by logging into the intended account with Codex
-outside this proxy. The owner-approved source paths are exact and must not be
-swapped between subscriptions. The proxy reads them but never modifies them.
+outside the daemon, using separate login homes dedicated to this proxy. Select
+explicit absolute paths and never swap them between subscriptions or share a
+refresh chain with another laptop/CLI. The daemon reads but never modifies the
+source files. For the installed service use `make reauth` as described in
+[Installation](docs/installation.md#manual-service-installation); the following
+commands are for an explicitly selected development data directory:
 
 ```bash
 DATA_DIR='<absolute-data-dir>' make auth-import \
   SUBSCRIPTION=pro \
-  AUTH_FILE='/Users/ppatel/.codex/auth.json'
+  AUTH_FILE='<absolute-dedicated-pro-auth-file>'
 
 DATA_DIR='<absolute-data-dir>' make auth-import \
   SUBSCRIPTION=enterprise \
-  AUTH_FILE='/Users/ppatel/.codex/auth.accel.json'
+  AUTH_FILE='<absolute-dedicated-enterprise-auth-file>'
 ```
 
 The equivalent built-binary commands are
@@ -400,8 +436,10 @@ account boundary is required.
 
 ## Start and observe the proxy
 
-Run from the repository root so the default config path is unambiguous. The
-existing Make target is the supported launcher:
+For foreground development, run from the repository root so the default config
+path is unambiguous. Use the Make target with an explicit development data/config
+pair; for daily operation use the [installed-service workflow](docs/installation.md).
+Do not start a second process against the daily service's store or occupied port:
 
 ```bash
 DATA_DIR='<absolute-data-dir>' \
@@ -462,9 +500,11 @@ in [`docs/OPERATIONS.md`](docs/OPERATIONS.md#run-at-login-and-day-to-day-operati
 ## Claude Code configuration
 
 This section is the operator contract for Claude Code with subscription login,
-as observed on `2.1.282` (Claude Max or Claude.ai Enterprise). The proxy never edits
-global Claude settings; the permanent change is a separately labeled manual
-procedure in [`docs/OPERATIONS.md`](docs/OPERATIONS.md#manual-claude-code-settings-migration-and-rollback-darwin-only).
+as observed on `2.1.282` (Claude Max or Claude.ai Enterprise). The daemon never
+edits global Claude settings. Operators may use the separately labeled manual
+procedure in [`docs/OPERATIONS.md`](docs/OPERATIONS.md#manual-claude-code-settings-migration-and-rollback-darwin-only),
+or the separately approved, opt-in [fresh Mac installer](docs/installation.md),
+which requires offline confirmation and backups before its final merge.
 
 The permanent configuration represents exactly:
 

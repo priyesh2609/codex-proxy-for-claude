@@ -42,9 +42,10 @@ design and security review.
 ## Explicitly excluded from v1
 
 - Public or multi-user hosting.
-- Any automatic global Claude or Codex settings rewrite. The one-time Claude
-  Code settings change is a manual, offline, operator-run procedure in
-  `docs/OPERATIONS.md`.
+- Unattended global Claude or Codex settings rewrites by the daemon or operator
+  service utility. The manual offline procedure remains in `docs/OPERATIONS.md`.
+  The separately approved fresh Mac installer offers a confirmed, backed-up
+  offline Claude settings merge; it does not edit Codex's normal login home.
 - `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` as a way to reach the gateway;
   both must remain unset because either overrides the Claude subscription
   login.
@@ -58,5 +59,8 @@ design and security review.
   Postgres store.
 - Guaranteed prompt-cache hits. The wire contract is stable, but ChatGPT may
   report zero cached tokens.
-- Manually forcing `[1m]` aliases. They are data-dependent and are not currently
-  advertised by the captured catalogs.
+- Inventing or manually forcing unadvertised `[1m]` aliases. Generated
+  `-extended[1m]` variants are catalog-dependent and can be advertised when the
+  upstream supports an extended window. The old capture's absence of such
+  aliases is historical, not a current blanket restriction. The suffix is a
+  client hint, not a guarantee of a 1M backend window.

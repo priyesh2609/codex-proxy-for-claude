@@ -2,6 +2,8 @@ MISE ?= mise
 GO := $(MISE) exec -- go
 BINARY := bin/codex-proxy
 PROXYCTL := ./scripts/proxyctl.sh
+PYTHON ?= python3
+MACOS_SETUP_OUTPUT ?= $(CURDIR)/dist/macos-setup
 
 .DEFAULT_GOAL := help
 
@@ -28,10 +30,14 @@ endif
 
 .PHONY: auth-import build clean fmt fmt-check run secret-scan test test-fixtures test-leaks test-migrations test-race test-repeat verify vet
 .PHONY: help service-install service-uninstall service-enable service-disable start stop restart status logs logs-follow doctor
-.PHONY: upgrade backup restore reauth models keys-issue keys-list keys-revoke usage auth-status claude-config cli config-show
+.PHONY: upgrade backup restore reauth models keys-issue keys-list keys-revoke usage auth-status claude-config cli config-show package-macos-setup
 
 help: ## This list
 	@awk 'BEGIN {FS = ":.*## "} /^##@/ {printf "\n%s\n", substr($$0, 5)} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+##@ Installation packaging (offline; does not install or start the service)
+package-macos-setup: ## Assemble the Mac installer in a NEW MACOS_SETUP_OUTPUT directory
+	$(PYTHON) scripts/package-macos-setup.py --output "$(MACOS_SETUP_OUTPUT)"
 
 ##@ Development
 auth-import: export SUBSCRIPTION := $(SUBSCRIPTION)

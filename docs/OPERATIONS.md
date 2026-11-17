@@ -6,13 +6,20 @@ must be run only against the exact reviewed paths. Never place a real client
 key, OAuth token, credential-encryption key, or signature key on a command line
 or in shell history.
 
-Nothing in this runbook is automated. Tests, Make targets, and live acceptance
-never edit global Claude or Codex settings and never touch the normal `:10001`
-process; every step that does is a manual operator action labeled as such.
+[Documentation index](README.md) · [Installation](installation.md) · [Daily usage](usage.md)
+
+Hermetic verification targets and isolated live-test tooling do not manage the
+normal `:10001` service or rewrite global settings. **Operator service targets
+below do stop/start and manage that service when explicitly invoked.** The
+daemon and `proxyctl.sh` do not edit global Claude/Codex settings. The separate
+[fresh Mac installer](installation.md) can merge Claude settings with explicit
+offline confirmation and backups; it is not run by tests or packaging targets.
 
 ## State inventory
 
-With the default `DATA_DIR=./data`, the runtime state is:
+With the foreground development default `DATA_DIR=./data`, the runtime state is
+below. An installed service instead defaults to `~/.codex-proxy/data`; use its
+resolved data path rather than assuming the two stores are the same:
 
 | Exact path | Required mode | In a data backup? |
 |---|---:|---|
@@ -34,9 +41,9 @@ with `data_dir_lock_unavailable`.
 
 These are separate rollback domains and are never inserted into a data backup:
 `config.yaml`, Claude Code settings, the repository-embedded compatibility
-artifacts, and the Codex source files `/Users/ppatel/.codex/auth.json` and
-`/Users/ppatel/.codex/auth.accel.json` (never changed or removed by this
-runbook).
+artifacts, and the operator-selected Pro/Enterprise source auth files (never
+changed or removed by this runbook). Keep the original external login homes
+separate from the proxy's encrypted data directory.
 
 ## Safe shutdown
 
@@ -102,11 +109,25 @@ make status               # service state, port, health, Codex login state
 | Backups | `~/.codex-proxy/backups/` |
 | Login agent | `~/Library/LaunchAgents/local.codex-proxy.gateway.plist` |
 
-Values you give on the make command line are saved in
-`~/.codex-proxy/proxyctl.env`, so later commands need no flags. A bare `PORT` or
-`DATA_DIR` in your shell is deliberately ignored: only the make command line
-and `CODEX_PROXY_*` variables count, so another project's `PORT=3000` can never
-move the gateway.
+Only `make service-install` saves the selected path/port/label values in
+`~/.codex-proxy/proxyctl.env` and writes the launchd plist. Later commands use
+those saved settings without flags. Ordinary `start`/`restart` does not persist
+new overrides or rewrite the existing plist. Editing YAML at the existing
+config path requires restart; changing the launchd port or paths requires an
+explicit, reviewed service installation with the new values.
+
+For example, if the plist specifies port **10001**, `make restart PORT=10002`
+still launches on **10001** but its health check targets **10002**. This is
+pre-existing behavior, not a new reconfiguration feature; use the installation
+operation and update the client URL deliberately. A bare `PORT` or `DATA_DIR`
+in your shell is ignored by this operator utility: only Make command-line
+forwarding and `CODEX_PROXY_*` variables override its saved settings.
+
+The fresh Mac installer selects logs under `<install-root>/logs/` rather than
+the manual service default above. Its installed `gatewayctl` pins that root
+and label; use it when operating a custom-root installation. See
+[Configuration](configuration.md) for the separate installer metadata and
+launchd environment limitations.
 
 **Adopting an existing data directory.** Name it and its config explicitly:
 
@@ -153,10 +174,11 @@ a shell startup file exports (remove it: it bypasses your Claude login), a
 Claude Code base URL that does not point at this gateway's port, and a Codex
 alias saved as Claude Code's default model, which a Claude Code started without
 the gateway cannot reach. It also warns when `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is
-set neither in the Claude Code settings `env` block nor in the shell: without it
-Claude Code reports every Codex alias as "isn't recognized", assumes a 1m window,
-and compacts far above the real 272K (see the README section on that warning).
-The warning does not fail the check.
+set neither in the Claude Code settings `env` block nor in the shell. In the tested builds, unknown
+custom aliases can make Claude assume a 1m window instead of the catalog's actual
+window (for example 272K for Astra standard or 500K for 6.1 Sol standard).
+The warning does not fail the check and is not an instruction to apply one
+global limit to every model. See [Usage](usage.md#models-and-context-windows).
 
 ## Data backup and restore
 
@@ -344,8 +366,11 @@ outside the repository and outside any data backup:
 
    ```bash
    scripts/claude-settings-preimage.sh capture --settings '<absolute-claude-settings-file>' --backup '<absolute-new-settings-backup-dir>' --offline
-   scripts/claude-settings-preimage.sh verify --backup '<absolute-settings-backup-dir>'
    ```
+
+   Do not run `verify` yet: capture is unsealed, and verification returns
+   `backup_not_sealed` until step 4 seals the edited state. The helper has
+   always enforced this order; this corrects the earlier runbook example.
 
    To discard a capture before any edit:
 
