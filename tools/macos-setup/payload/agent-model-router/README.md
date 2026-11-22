@@ -8,24 +8,32 @@ reads the edited block. The main conversation model is never changed.
 
 ## Behavior
 
-Routine/Sonnet tasks select Sol; deep/Opus tasks select Astra by the initial
-policy. Existing specialist prompts, tools, cwd, effort and permissions remain
-unchanged. Role agents `agent-model-router:routine` and `agent-model-router:deep`
-are also registered. Unknown agents need a `[route:routine]` or `[route:deep]`
-prefix in their description; the router does not infer roles from task prose.
+Routine/Sonnet tasks select Sol; deep/Opus tasks select Astra; laborious/Haiku
+tasks (copying, duplicating and other repetitive work) select Terra by the
+initial policy. Existing specialist prompts, tools, cwd, effort and permissions
+remain unchanged. Role agents `agent-model-router:routine`, `:deep` and
+`:laborious` are also registered. Unknown agents need a `[route:routine]`,
+`[route:deep]` or `[route:laborious]` prefix in their description; the router
+does not infer roles from task prose.
 
-A deliberate explicit model outside those families (Haiku, for example) is
-left alone. Forks inherit and resumed agents keep their original model; the
-router reports these exemptions. A missing/invalid policy or forced-subagent
+The laborious role is optional as a unit (its order plus the `haiku` and `terra`
+models). A policy without it still loads: Haiku is then left alone as it was
+before, and `[route:laborious]` is refused. Update the plugin before editing a
+policy to add it; an earlier plugin refuses the three-role policy.
+
+A deliberate explicit model outside the families (`claude-fable-5-2`, for
+example) is left alone. Forks inherit and resumed agents keep their original
+model; the router reports these exemptions. A missing/invalid policy or forced-subagent
 model setting refuses eligible launches. A resolved-model mismatch is reported;
 no automatic fallback or replay occurs after a child starts.
 
 ## Intentional exceptions
 
 - `/agent-routing status`: current order and session exceptions.
-- `/agent-routing next sonnet` (or `opus`, `sol`, `astra`): one eligible new spawn.
-- `/agent-routing fallback routine` (or `deep`): second choice for that category
-  until reset, useful after an actual provider failure.
+- `/agent-routing next sonnet` (or `opus`, `sol`, `astra`, `haiku`, `terra`): one
+  eligible new spawn. A label the policy does not define is refused at once.
+- `/agent-routing fallback routine` (or `deep`, `laborious`): second choice for
+  that category until reset, useful after an actual provider failure.
 - `/agent-routing reset`: clear session exceptions.
 
 Mutating commands require user/SDK-host provenance, not a peer message or

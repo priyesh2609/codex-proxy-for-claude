@@ -141,8 +141,8 @@ new login followed by a stopped-service re-import.
 4. Imports each dedicated credential into the local encrypted database.
 5. Creates a new client key, stored privately without displaying the value.
 6. Installs the per-user LaunchAgent and starts the gateway.
-7. Requires `/health` and `/ready`, **both provider statuses `ok`**, Pro Sol/Astra
-   aliases, and an Enterprise catalog. No inference request is sent by this
+7. Requires `/health` and `/ready`, **both provider statuses `ok`**, Pro
+   Sol/Astra/Terra aliases, and an Enterprise catalog. No inference request is sent by this
    script. Discovery proves advertised availability, not every model's behavior.
 8. Validates and installs the routing plugin at a portable path under the new
    installation. Its initial GPT aliases use **Pro**, even though Enterprise
@@ -207,7 +207,8 @@ Verify the plugin without sending inference:
 /agent-routing status
 ```
 
-Expected order: `routine: sol → sonnet`, `deep: astra → opus`.
+Expected order: `routine: sol → sonnet`, `deep: astra → opus`,
+`laborious: terra → haiku`.
 
 For optional model checks, each prompt consumes that account's usage. Send a
 small prompt on native Claude, then select a Pro alias and send another:
@@ -332,18 +333,26 @@ Edit only the marked policy in **global `~/.claude/CLAUDE.md`**:
 ```json
 "order": {
   "routine": ["sol", "sonnet"],
-  "deep": ["astra", "opus"]
+  "deep": ["astra", "opus"],
+  "laborious": ["terra", "haiku"]
 }
 ```
 
-Reverse either array to change preference on the next eligible spawn. Specialist
+Reverse any array to change preference on the next eligible spawn. `laborious`
+covers copying, duplicating and other repetitive work; opt a task in with a
+`[route:laborious]` description prefix or the `agent-model-router:laborious`
+agent. A Haiku request belongs to this category. The policy must be strict JSON:
+a trailing comma or an entry without a value makes every routed launch refuse. Specialist
 instructions and tools stay unchanged. Native main-thread models stay native.
 Forks/resumes retain their current model. No silent provider retry is performed.
 
 ```text
 /agent-routing next sonnet
 /agent-routing next opus
+/agent-routing next haiku
+/agent-routing next terra
 /agent-routing fallback routine
+/agent-routing fallback laborious
 /agent-routing reset
 ```
 

@@ -77,6 +77,37 @@ These results cover the reviewed source change, not every future `--ref` or
 future modification to allowlisted installer files. Check generated provenance
 and rerun the relevant tests when assembling a different version.
 
+## Laborious role (Haiku/Terra) — 2026-11-22
+
+Adds a third routing role, `laborious`, with labels `haiku` and `terra`. It is
+optional as a unit: the plugin still loads the earlier two-role policy, and
+Haiku stays exempt there. With the role defined, Haiku requests are routed.
+
+- Router tests: **42 passed** (29 before). New cases cover Haiku→Terra
+  classification, role-agent and `[route:laborious]` selection, the laborious
+  fallback and one-use labels, status output, a two-role policy still loading,
+  partial laborious policies refused, and refusal of a saved exception that
+  names a model the policy lacks. Existing tests that treated Haiku as out of
+  scope now use `claude-fable-5-2` as the out-of-family model.
+- Two guards were checked by disabling them: removing the saved-exception check
+  failed its test, and removing the "Haiku only when laborious is defined" gate
+  failed the two-role-policy tests. (The second run had both changes applied.)
+- Installer suite: **71 passed** (67 before), including 4 new template tests that
+  parse the shipped policy and run its GPT models through the real readiness
+  gate. The gate now also requires `gpt-claude-pro-6-1-terra-normal`.
+- A package built from this tree passed `--check`, its **55** packaged installer
+  tests, its **42** router tests, and manifest verification. Plugin validation
+  passed with only the earlier marketplace advice. The Go acceptance package
+  (operator-doc contracts) passed; no Go source changed.
+- The author's live global policy was parsed by the new plugin code: three
+  roles, orders as the user set them.
+
+Not covered: a real child launched on Terra or Haiku through the live gateway,
+whether `gpt-claude-ent-6-1-terra-normal` exists in the live Enterprise catalog
+(`make models` shows it), behavior of already-open sessions after the plugin
+changed, and an independent reviewer, because routed subagents were unavailable
+while the policy and plugin disagreed.
+
 ## Not claimed
 
 This is NOT a test of a fresh second laptop, Homebrew installation, a new

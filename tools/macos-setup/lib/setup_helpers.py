@@ -158,7 +158,7 @@ def validate_readiness(health, ready, catalog):
     if any(providers.get(n) != 'ok' for n in ('pro', 'enterprise')):
         raise SetupError('Both Codex providers must be ok; local readiness alone is not enough.')
     ids = {m.get('id') for m in catalog.get('data', [])}
-    required = {'gpt-claude-pro-6-1-sol-normal', 'gpt-claude-pro-6-astra-normal'}
+    required = {'gpt-claude-pro-6-1-sol-normal', 'gpt-claude-pro-6-astra-normal', 'gpt-claude-pro-6-1-terra-normal'}
     if not required.issubset(ids) or not any(str(i).startswith('gpt-claude-ent-') for i in ids):
         raise SetupError('Required Pro routing models or Enterprise catalog missing. Check catalog version/access before configuring Claude.')
 

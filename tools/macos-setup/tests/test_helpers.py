@@ -41,14 +41,15 @@ class GateTests(unittest.TestCase):
  def data(self):
   health={'ok':True,'startup_id':'a'*32}
   ready={'ok':True,'providers':[{'name':'pro','status':'ok'},{'name':'enterprise','status':'ok'}]}
-  catalog={'data':[{'id':'gpt-claude-pro-6-1-sol-normal'},{'id':'gpt-claude-pro-6-astra-normal'},{'id':'gpt-claude-ent-6-1-sol-normal'}]}
+  catalog={'data':[{'id':'gpt-claude-pro-6-1-sol-normal'},{'id':'gpt-claude-pro-6-astra-normal'},{'id':'gpt-claude-pro-6-1-terra-normal'},{'id':'gpt-claude-ent-6-1-sol-normal'}]}
   return health,ready,catalog
  def test_valid_ready_requires_both_providers_and_router_models(self):h.validate_readiness(*self.data())
  def test_local_readiness_alone_is_not_success(self):
   a,b,c=self.data();b['providers'][1]['status']='pending'
   with self.assertRaises(h.SetupError):h.validate_readiness(a,b,c)
- def test_missing_astra_or_enterprise_catalog_refused(self):
-  for idx in [1,2]:
+ def test_missing_routing_model_or_enterprise_catalog_refused(self):
+  # sol, astra and terra are what the routing policy names; the last entry proves Enterprise.
+  for idx in [0,1,2,3]:
    a,b,c=self.data();c['data'].pop(idx)
    with self.assertRaises(h.SetupError):h.validate_readiness(a,b,c)
 

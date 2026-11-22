@@ -1,5 +1,5 @@
 import { test, expect, mock } from 'claude-code/testing'
-import { markdown } from './test-policy'
+import { markdown, legacyMarkdown } from './test-policy'
 const enabled={options:{enabled:true,policyPath:'/test/CLAUDE.md'}}
 async function seed($:any,on:any,state:any) {
   on('command.register',()=>({value:{command:'agent-routing'}}))
@@ -51,10 +51,50 @@ test('forced subagent environment refuses routing before starting work',enabled,
   expect((await $.agent.spawn({prompt:'routine',model:'sonnet'})).deny).toContain('FORCE')
   expect(count).toBe(0)
 })
-test('out-of-scope Haiku is not converted into Sol',enabled,async($,on)=>{
+test('Haiku requests select Terra as the laborious category',enabled,async($,on)=>{
   host(on)
   on('agent.spawn',(_,e)=>({model:e.model!,agentId:'child'}))
+  expect((await $.agent.spawn({prompt:'copy the fixture files',subagentType:'specialist',model:'haiku'})).model).toBe('gpt-claude-pro-6-1-terra-normal')
+})
+test('a description tag selects the laborious model for an unmapped specialist',enabled,async($,on)=>{
+  host(on)
+  let seen:any
+  on('agent.spawn',(_,e)=>{seen=e;return {model:e.model!,agentId:'child'}})
+  const out=await $.agent.spawn({prompt:'duplicate each template',subagentType:'new-specialist',description:'[route:laborious] duplicate templates'})
+  expect(out.model).toBe('gpt-claude-pro-6-1-terra-normal')
+  expect(seen.subagentType).toBe('new-specialist')
+  expect(seen.prompt).toBe('duplicate each template')
+})
+test('a model outside the three families is preserved',enabled,async($,on)=>{
+  host(on)
+  on('agent.spawn',(_,e)=>({model:e.model!,agentId:'child'}))
+  expect((await $.agent.spawn({prompt:'other',model:'claude-fable-5-2'})).model).toBe('claude-fable-5-2')
+})
+test('a policy without laborious registers two roles and leaves Haiku alone',enabled,async($,on)=>{
+  host(on,legacyMarkdown)
+  const definitions:any[]=[]
+  on('command.register',()=>({value:{command:'agent-routing'}}))
+  on('agent.register',(_,e)=>{definitions.push(e);return {value:{agent:'agent-model-router:'+e.name}}})
+  on('session.start',(_,e)=>({cwd:e.cwd}))
+  on('agent.spawn',(_,e)=>({model:e.model!,agentId:'child'}))
+  await $.session.start({cwd:'/work',surface:null,isInteractive:false})
+  expect(definitions.map(d=>d.name)).toEqual(['routine','deep'])
   expect((await $.agent.spawn({prompt:'tiny',model:'haiku'})).model).toBe('haiku')
+  expect((await $.agent.spawn({prompt:'routine',model:'sonnet'})).model).toBe('gpt-claude-pro-6-1-sol-normal')
+})
+test('status lists the laborious order',enabled,async($,on)=>{
+  host(on)
+  on('command.register',()=>({value:{command:'agent-routing'}}))
+  const out=await $.command.run({command:'agent-routing',args:'status',origin:{kind:'composer'},presentation:{isFullscreen:false,columns:80}})
+  expect(JSON.stringify(out)).toContain('laborious: terra → haiku')
+})
+test('an exception naming a model the policy lacks is refused without blocking launches',enabled,async($,on)=>{
+  host(on,legacyMarkdown)
+  on('command.register',()=>({value:{command:'agent-routing'}}))
+  on('agent.spawn',(_,e)=>({model:e.model!,agentId:'child'}))
+  const out=await $.command.run({command:'agent-routing',args:'next terra',origin:{kind:'composer'},presentation:{isFullscreen:false,columns:80}})
+  expect(JSON.stringify(out)).toContain('refused')
+  expect((await $.agent.spawn({prompt:'routine',model:'sonnet'})).model).toBe('gpt-claude-pro-6-1-sol-normal')
 })
 test('disabled development plugin has no routing effect',async($,on)=>{
   on('agent.spawn',(_,e)=>({model:e.model!,agentId:'child'}))
@@ -68,14 +108,14 @@ test('resolved model mismatch is surfaced without launching a second child',enab
   expect(out.model).toBe('claude-sonnet-5-5');expect(calls).toBe(1)
   expect(lines.some(line=>line.includes('MISMATCH'))).toBe(true)
 })
-test('session startup registers both role agents with explicit policy models',enabled,async($,on)=>{
+test('session startup registers all three role agents with explicit policy models',enabled,async($,on)=>{
   host(on)
   const definitions:any[]=[]
   on('command.register',()=>({value:{command:'agent-routing'}}))
   on('agent.register',(_,e)=>{definitions.push(e);return {value:{agent:'agent-model-router:'+e.name}}})
   on('session.start',(_,e)=>({cwd:e.cwd}))
   await $.session.start({cwd:'/work',surface:null,isInteractive:false})
-  expect(definitions.map(d=>[d.name,d.model])).toEqual([['routine','gpt-claude-pro-6-1-sol-normal'],['deep','gpt-claude-pro-6-astra-normal']])
+  expect(definitions.map(d=>[d.name,d.model])).toEqual([['routine','gpt-claude-pro-6-1-sol-normal'],['deep','gpt-claude-pro-6-astra-normal'],['laborious','gpt-claude-pro-6-1-terra-normal']])
   expect(definitions.every(d=>d.permissionMode===undefined && d.effort===undefined)).toBe(true)
 })
 test('one-use native override is consumed before starting the first eligible child',enabled,async($,on)=>{
@@ -100,11 +140,19 @@ test('a session fallback changes only the chosen category',enabled,async($,on)=>
   expect((await $.agent.spawn({prompt:'one',model:'sonnet'})).model).toBe('claude-sonnet-5-5')
   expect((await $.agent.spawn({prompt:'two',model:'opus'})).model).toBe('gpt-claude-pro-6-astra-normal')
 })
+test('a session fallback for laborious chooses Haiku and leaves the others alone',enabled,async($,on)=>{
+  host(on)
+  on('agent.spawn',(_,e)=>({model:e.model!,agentId:'child'}))
+  await seed($,on,{version:1,next:null,fallback:['laborious']})
+  expect((await $.agent.spawn({prompt:'one',model:'haiku'})).model).toBe('claude-haiku-5-5')
+  expect((await $.agent.spawn({prompt:'two',model:'sonnet'})).model).toBe('gpt-claude-pro-6-1-sol-normal')
+  expect((await $.agent.spawn({prompt:'three',model:'opus'})).model).toBe('gpt-claude-pro-6-astra-normal')
+})
 test('out-of-scope model leaves one-use override available',enabled,async($,on)=>{
   host(on)
   on('agent.spawn',(_,e)=>({model:e.model!,agentId:'child'}))
   await seed($,on,{version:1,next:'sonnet',fallback:[]})
-  expect((await $.agent.spawn({prompt:'tiny',model:'haiku'})).model).toBe('haiku')
+  expect((await $.agent.spawn({prompt:'tiny',model:'claude-fable-5-2'})).model).toBe('claude-fable-5-2')
   expect((await $.agent.spawn({prompt:'routine',model:'sonnet'})).model).toBe('claude-sonnet-5-5')
 })
 test('fork and resume neither consume overrides nor read a missing policy',enabled,async($,on)=>{

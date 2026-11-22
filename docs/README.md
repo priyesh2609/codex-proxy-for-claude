@@ -9,7 +9,7 @@ Codex accounts (Pro and Enterprise/Business), and Claude subscription login.
 | [Installation](installation.md) | Clone, build a setup package, install on a fresh Mac, or choose manual setup/adoption. |
 | [Configuration](configuration.md) | Understand gateway YAML, installed-service paths, authentication, and Claude settings. |
 | [Usage](usage.md) | Start Claude, choose models/accounts, inspect health, and use daily operator commands. |
-| [Agent routing](agent-routing.md) | Prefer Sol/Astra for subagents, change the order, or request a native exception. |
+| [Agent routing](agent-routing.md) | Prefer Sol/Astra/Terra for subagents, route laborious work, change the order, or request a native exception. |
 | [Troubleshooting](troubleshooting.md) | Recover from startup, authentication, model-selection, or settings problems. |
 | [Operations](OPERATIONS.md) | Back up, restore, upgrade, reauthenticate, rotate keys, or decommission safely. |
 | [Development](development.md) | Build and test without real accounts, package releases, and review publication scope. |

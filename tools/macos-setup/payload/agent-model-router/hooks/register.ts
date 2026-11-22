@@ -1,5 +1,5 @@
 import type { Register, EngineInterface } from 'claude-code'
-import { parsePolicy, classifySpawn, selectModel } from './policy'
+import { parsePolicy, classifySpawn, selectModel, activeRoles, assertAvailable } from './policy'
 import { changeState, readState } from './commands'
 
 async function load($:EngineInterface,pathOption:unknown) {
@@ -17,7 +17,10 @@ export const register: Register = (on, options) => {
       const policy=await load($,options.policyPath)
       await $.agent.register({name:'routine',description:'Routine implementation, debugging, tests and investigation using the configured routine model preference.',model:selectModel(policy,'routine'),prompt:'Carry out the delegated routine task. Respect the supplied scope, repository instructions and permissions. Report evidence and limitations accurately. Do not spawn extra agents for trivial work.'})
       await $.agent.register({name:'deep',description:'Deep reasoning, architecture, difficult debugging and independent critical reviews using the configured deep model preference.',model:selectModel(policy,'deep'),prompt:'Perform the delegated deep analysis or critical review. Respect the supplied scope, instructions and permissions. Distinguish verified findings from hypotheses and report evidence. Do not change code unless the task requests it.'})
-      $.ui.log(`Agent routing enabled: routine → ${selectModel(policy,'routine')}; deep → ${selectModel(policy,'deep')}. /agent-routing status`)
+      if(policy.order.laborious) {
+        await $.agent.register({name:'laborious',description:'Laborious repetitive work such as copying, duplicating or mechanically transforming content using the configured laborious model preference.',model:selectModel(policy,'laborious'),prompt:'Carry out the delegated repetitive task exactly as specified. Respect the supplied scope, repository instructions and permissions. Make no design or behavior decisions beyond the instructions; stop and report anything ambiguous instead of guessing. Report evidence and limitations accurately. Do not spawn extra agents for trivial work.'})
+      }
+      $.ui.log(`Agent routing enabled: ${activeRoles(policy).map(role=>`${role} → ${selectModel(policy,role)}`).join('; ')}. /agent-routing status`)
     }
     return next(e)
   })
@@ -28,14 +31,16 @@ export const register: Register = (on, options) => {
       const held=await $.state.get({plugin:'agent-model-router',key:'routing'})
       const state=readState(held.value)
       if(!e.args.trim() || e.args.trim()==='status') {
-        return {text:`Agent routing ENABLED\nroutine: ${policy.order.routine.join(' → ')}\ndeep: ${policy.order.deep.join(' → ')}\nnext override: ${state.next??'none'}\nsession fallback: ${state.fallback.join(', ')||'none'}\nForks/resumes keep their model. No automatic retries or fallback.`,context:['Agent routing is enabled. Keep specialist agent types. Choose a role via [route:routine] or [route:deep] in the description for unmapped agents. Do not claim the Agent model enum prevents GPT routing. Only a user-authorized command may select a native exception.']}
+        const orders=activeRoles(policy).map(role=>`${role}: ${policy.order[role]!.join(' → ')}`).join('\n')
+        return {text:`Agent routing ENABLED\n${orders}\nnext override: ${state.next??'none'}\nsession fallback: ${state.fallback.join(', ')||'none'}\nForks/resumes keep their model. No automatic retries or fallback.`,context:['Agent routing is enabled. Keep specialist agent types. Choose a role via [route:routine], [route:deep] or [route:laborious] in the description for unmapped agents. Do not claim the Agent model enum prevents GPT routing. Only a user-authorized command may select a native exception.']}
       }
       const changed=changeState(e.args,e.origin.kind,state)
+      assertAvailable(policy,changed)
       const saved=await $.state.set({plugin:'agent-model-router',key:'routing'},changed,{ifVersion:held.version})
       if(!saved.isSet) return {text:'Routing state changed concurrently; command not applied. Retry it.',exitCode:1}
       return {text:`Routing exception updated: next=${changed.next??'none'}; fallback=${changed.fallback.join(',')||'none'}. Parent model unchanged.`}
     } catch {
-      return {text:'Routing command refused. Check the marked policy in global CLAUDE.md. Changes require a user/SDK command: status | next sol|sonnet|astra|opus | fallback routine|deep | reset.',exitCode:1}
+      return {text:'Routing command refused. Check the marked policy in global CLAUDE.md. Changes require a user/SDK command: status | next sol|sonnet|astra|opus|haiku|terra | fallback routine|deep|laborious | reset. haiku, terra and laborious need the laborious entries in the policy.',exitCode:1}
     }
   })
   on('agent.spawn',async($,e,next)=>{
@@ -47,7 +52,7 @@ export const register: Register = (on, options) => {
     const policy=await load($,options.policyPath)
     const role=classifySpawn(policy,e)
     if(role==='exempt') {
-      $.ui.log('Agent routing: explicit model outside the routine/deep families preserved.')
+      $.ui.log('Agent routing: explicit model outside the configured routing families preserved.')
       return next(e)
     }
     const forced=await $.env.get('CLAUDE_CODE_SUBAGENT_MODEL_FORCE')
@@ -73,5 +78,5 @@ export const register: Register = (on, options) => {
       await $.session.append({message:{type:'user',content:[{type:'text',text:failure}]},...(e.parentAgentId?{agentId:e.parentAgentId}:{})})
     } else $.ui.log(`Agent routing verified selection: ${role} → ${result.model}`)
     return result
-  }).catch(($,e,next)=>next.called?next(e):{deny:'Agent routing refused before launch: check /agent-routing status and the marked global policy; unknown agent types need [route:routine] or [route:deep].'})
+  }).catch(($,e,next)=>next.called?next(e):{deny:'Agent routing refused before launch: check /agent-routing status and the marked global policy; unknown agent types need [route:routine], [route:deep] or [route:laborious].'})
 }
