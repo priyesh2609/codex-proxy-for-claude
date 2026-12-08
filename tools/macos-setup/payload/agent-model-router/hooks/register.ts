@@ -61,7 +61,7 @@ export const register: Register = (on, options) => {
     }
     const held=await $.state.get({plugin:'agent-model-router',key:'routing'})
     const state=readState(held.value)
-    const override=state.next??(state.fallback.includes(role)?policy.order[role][1]:undefined)
+    const override=state.next??(state.fallback.includes(role)?policy.order[role]?.[1]:undefined)
     const model=selectModel(policy,role,override)
     if(state.next) {
       const saved=await $.state.set({plugin:'agent-model-router',key:'routing'},{...state,next:null},{ifVersion:held.version})
