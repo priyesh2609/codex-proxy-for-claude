@@ -161,3 +161,23 @@ has the detailed evidence and limitations.
 
 For child-agent preferences, read [Agent routing](agent-routing.md); choosing
 an interactive parent model is separate from choosing a subagent model.
+
+## Upgrading an installed Mac without restarting the gateway
+
+When only the router plugin, the installer copy or the `gatewayctl` wrapper changed
+(the gateway Go source did not), update an installer-made Mac in place:
+
+```bash
+git pull
+make package-macos-setup MACOS_SETUP_OUTPUT="$HOME/pkg-new"   # must be a new, absolute path
+bash tools/macos-setup/upgrade-in-place.sh "$HOME/pkg-new/codex-gateway-mac-setup"
+```
+
+The script backs up the plugin, `setup/` and `gatewayctl`, validates and tests the
+new plugin on a staged copy, then swaps by rename. It never stops or starts the
+service, edits `~/.claude/settings.json` or `CLAUDE.md`, or replaces the gateway
+binary. If the package's gateway source differs from the installed one it only
+reports that; a gateway change still needs a rebuild and a restart you schedule.
+Update the plugin before adding a `laborious` policy to `CLAUDE.md`: an older
+plugin rejects that key with "Routing policy keys are missing or unknown".
+Open a new Claude Code session afterwards; open sessions keep the old plugin code.
