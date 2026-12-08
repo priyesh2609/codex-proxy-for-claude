@@ -90,6 +90,33 @@ backups, or the entire setup log directory. The setup command log is private
 because failed commands may include sensitive context. Never paste a client
 key, OAuth token, JWT, authorization header, or raw prompt/tool history.
 
+## Which version is this machine running?
+
+On a current installation, `"$HOME/.codex-proxy/gatewayctl" version` answers
+([details](usage.md#which-version-is-installed)). An installation made before that
+command existed answers `unknown command`. These read-only checks identify what it
+has; none of them contacts the gateway or opens a credential:
+
+```bash
+# Router role support: a count above 0 means the laborious-capable plugin.
+grep -c laborious "$HOME/.codex-proxy/plugins/agent-model-router/hooks/policy.ts"
+
+# Installer gate: a count above 0 means the Terra readiness requirement is present.
+grep -c terra-normal "$HOME/.codex-proxy/setup/lib/setup_helpers.py"
+
+# Exact fingerprint of the router policy code; compare it with the same command
+# run on the machine you treat as current.
+shasum -a 256 "$HOME/.codex-proxy/plugins/agent-model-router/hooks/policy.ts"
+```
+
+Concrete case: a Mac installed from the package built at gateway commit `4287e8d`
+prints `0` for both `grep` commands, because the laborious role and the Terra gate
+arrived later. The gateway binary on that Mac is still current, since the Go
+source, `go.mod`, service script and base configuration did not change between
+`4287e8d` and the laborious commit. Only the router plugin and the installer
+helper are behind. Updating them is a manual copy of the router folder, then a new
+Claude session, as in [Agent routing](agent-routing.md#upgrading-an-existing-installation-to-laborious).
+
 See [error diagnostics](OPERATIONS.md#error-diagnostics) for safe error-only logs
 and [decommissioning](OPERATIONS.md#safe-cleanup-and-decommissioning) before
 removing an installation. A source checkout and a runtime store are not the same

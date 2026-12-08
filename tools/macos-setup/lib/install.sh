@@ -125,6 +125,7 @@ case $1 in
   configure-claude) exec /bin/bash "$ROOT/setup/setup.sh" --configure "$ROOT" ;;
   rollback-settings) exec /bin/bash "$ROOT/setup/setup.sh" --rollback-settings "$ROOT" ;;
   models) exec /bin/bash "$ROOT/setup/setup.sh" --models "$ROOT" ;;
+  version) exec /bin/bash "$ROOT/setup/setup.sh" --version "$ROOT" ;;
   recover) shift; exec /bin/bash "$ROOT/source/scripts/proxyctl.sh" start "$@" ;;
   *) exec /bin/bash "$ROOT/source/scripts/proxyctl.sh" "$@" ;;
 esac
@@ -173,6 +174,7 @@ install_fresh() {
   cp "$HERE/setup.sh" "$ROOT/setup/setup.sh"
   cp "$HERE/lib/"*.py "$HERE/lib/"*.sh "$ROOT/setup/lib/"
   cp "$HERE/payload/routing-policy.md" "$ROOT/setup/payload/"
+  cp "$HERE/SOURCE-PROVENANCE.json" "$ROOT/setup/"
   cp -R "$HERE/payload/agent-model-router" "$ROOT/plugins/agent-model-router"
   helper config "$ROOT"
   info 'Installing pinned Go toolchain 1.25.14 and building from the bundled source (network downloads may occur).'
@@ -204,6 +206,7 @@ install_fresh() {
 main() {
   case $1 in
     --check) check_only ;;
+    --version) find_python || die 'Python 3.10+ required.'; helper version "$2" ;;
     --models) require_platform; find_python || die 'Python 3.10+ required.'; helper models "$2" ;;
     --install) install_fresh ;;
     --configure) require_platform; configure_interactive "$2" ;;

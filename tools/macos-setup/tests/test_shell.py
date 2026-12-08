@@ -46,3 +46,23 @@ esac
    self.assertEqual(p.returncode,0,p.stderr)
    self.assertEqual(calls.read_text().splitlines(),['offered-python','installed-python'])
    self.assertIn('SELECTED='+str(brewroot/'bin/python3'),p.stdout)
+
+class VersionCommandTests(unittest.TestCase):
+ def test_setup_help_lists_version_and_requires_a_root(self):
+  help_text=subprocess.run(['/bin/bash',str(ROOT/'setup.sh'),'--help'],capture_output=True,text=True).stdout
+  self.assertIn('--version',help_text)
+  p=subprocess.run(['/bin/bash',str(ROOT/'setup.sh'),'--version'],capture_output=True,text=True)
+  self.assertEqual(p.returncode,2,p.stderr)
+ def test_main_version_runs_the_helper_without_platform_or_network_checks(self):
+  script='set -eu; HERE="$1"; . "$1/lib/install.sh"; find_python() { PYTHON=true; return 0; }; helper() { printf "helper:%s:%s\\n" "$1" "$2"; }; main --version /some/root'
+  p=subprocess.run(['/bin/bash','-c',script,'test',str(ROOT)],capture_output=True,text=True)
+  self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(p.stdout.strip(),'helper:version:/some/root')
+ def test_wrapper_version_goes_to_this_installations_setup_not_proxyctl(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=pathlib.Path(temp).resolve();(root/'setup').mkdir();(root/'source/scripts').mkdir(parents=True)
+   (root/'setup/setup.sh').write_text("#!/bin/bash\nprintf 'setup:%s\\n' \"$*\"\n")
+   (root/'source/scripts/proxyctl.sh').write_text("#!/bin/bash\necho proxyctl-was-called\n")
+   create=subprocess.run(['/bin/bash','-c','set -eu; ROOT="$1"; . "$2"; make_control','test',str(root),str(ROOT/'lib/install.sh')],capture_output=True,text=True)
+   self.assertEqual(create.returncode,0,create.stderr)
+   p=subprocess.run(['/bin/bash',str(root/'gatewayctl'),'version'],capture_output=True,text=True)
+   self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(p.stdout.strip(),'setup:--version '+str(root))

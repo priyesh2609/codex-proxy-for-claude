@@ -230,3 +230,37 @@ class RetryTests(ConfigureFlowTests):
    with self.assertRaises(h.SetupError):h.restore(root,home)
    self.assertEqual((root/'configure-backup.txt').read_text().strip(),str(txn))
    self.assertEqual((home/'CLAUDE.md').read_text(),'# New user edits\n')
+
+class VersionTests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=pathlib.Path(self.tmp.name).resolve()
+  (self.root/'installation.json').write_text(json.dumps({'format':1,'root':str(self.root),'port':10001,'user':'u','device':'d','version':'0.164.0','label':'x'}))
+  (self.root/'setup').mkdir();(self.root/'plugins/agent-model-router/.claude-plugin').mkdir(parents=True)
+  (self.root/'setup/SOURCE-PROVENANCE.json').write_text(json.dumps({'format':1,'gateway_commit':'a'*40}))
+  (self.root/'plugins/agent-model-router/.claude-plugin/plugin.json').write_text(json.dumps({'name':'agent-model-router','version':'0.2.0'}))
+ def fields(self):
+  return dict(line.split(': ',1) for line in h.version_report(self.root))
+ def test_report_names_package_commit_router_and_compatibility_version(self):
+  f=self.fields()
+  self.assertEqual(f['package commit'],'a'*40)
+  self.assertEqual(f['router plugin'],'0.2.0')
+  self.assertEqual(f['codex compatibility version'],'0.164.0')
+  self.assertRegex(f['package fingerprint'],r'^[0-9a-f]{12}$')
+ def test_fingerprint_changes_when_the_package_provenance_changes(self):
+  before=self.fields()['package fingerprint']
+  (self.root/'setup/SOURCE-PROVENANCE.json').write_text(json.dumps({'format':1,'gateway_commit':'b'*40}))
+  self.assertNotEqual(before,self.fields()['package fingerprint'])
+ def test_installation_without_provenance_reports_unknown_not_an_error(self):
+  (self.root/'setup/SOURCE-PROVENANCE.json').unlink()
+  f=self.fields()
+  self.assertIn('unknown',f['package commit']);self.assertEqual(f['package fingerprint'],'unknown')
+  self.assertEqual(f['router plugin'],'0.2.0')
+ def test_missing_plugin_manifest_reports_unknown_router(self):
+  (self.root/'plugins/agent-model-router/.claude-plugin/plugin.json').unlink()
+  self.assertEqual(self.fields()['router plugin'],'unknown')
+ def test_malformed_provenance_is_refused_not_guessed(self):
+  (self.root/'setup/SOURCE-PROVENANCE.json').write_text(json.dumps({'format':1,'gateway_commit':'not-a-commit'}))
+  with self.assertRaises(h.SetupError):h.version_report(self.root)
+ def test_unrecognized_root_is_refused(self):
+  (self.root/'installation.json').unlink()
+  with self.assertRaises(h.SetupError):h.version_report(self.root)

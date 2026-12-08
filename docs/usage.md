@@ -76,6 +76,41 @@ Run wrapper actions with the full path, for example:
 "$HOME/.codex-proxy/gatewayctl" backup
 ```
 
+## Which version is installed?
+
+```bash
+"$HOME/.codex-proxy/gatewayctl" version
+```
+
+```text
+package commit: faaa137013119868c5a5cf2228223733a4f5a481
+package fingerprint: a4a96d5e70b6
+router plugin: 0.2.0
+codex compatibility version: 0.164.0
+```
+
+- **package commit** is the gateway source commit the installer package was built
+  from. Compare it with `git rev-parse HEAD` in your clone, or with the commit in
+  the package's own `SOURCE-PROVENANCE.json`.
+- **package fingerprint** is the first 12 hex digits of the SHA-256 of that
+  provenance file. It also covers the hash of every installer and router file, so
+  it changes when only the installer changes while the commit stays the same. Two
+  Macs with the same fingerprint were installed from identical packages.
+- **router plugin** is the `version` in the plugin manifest; it was bumped to
+  `0.2.0` with the laborious role.
+- **codex compatibility version** is the catalog setting chosen at install time,
+  not a gateway version.
+
+A package built from uncommitted installer edits carries the last commit but a
+different fingerprint, so compare the fingerprint, not only the commit.
+
+This command exists only in installations made from a package built with it.
+On an older installation `gatewayctl version` is forwarded to the service script,
+which answers `unknown command`; use the manual checks in
+[Troubleshooting](troubleshooting.md#which-version-is-this-machine-running).
+Nothing in this command contacts the gateway, reads credentials, or needs it to
+be running.
+
 `make help` lists all repository targets. For full merged discovery rather than
 only Codex IDs, the repository utility supports `MODELS_ALL=1 make models`.
 Native entries can still be unavailable because native discovery needs valid

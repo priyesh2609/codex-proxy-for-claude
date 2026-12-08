@@ -205,6 +205,25 @@ def install_state(root):
     return d
 
 
+def version_report(root):
+    """Identify what this installation was built from. Reads only local files."""
+    d = install_state(root)
+    prov = snapshot(root/'setup/SOURCE-PROVENANCE.json')['body']
+    commit, fingerprint = 'unknown (installed before version stamping)', 'unknown'
+    if prov is not None:
+        commit = object_value(json_load(prov), 'Package provenance').get('gateway_commit')
+        if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+            raise SetupError('Package provenance has no valid gateway commit.')
+        fingerprint = hashlib.sha256(prov).hexdigest()[:12]
+    manifest = snapshot(root/'plugins/agent-model-router/.claude-plugin/plugin.json')['body']
+    router = 'unknown'
+    if manifest is not None:
+        value = object_value(json_load(manifest), 'Router manifest').get('version')
+        if isinstance(value, str) and re.fullmatch(r'[0-9A-Za-z.+-]{1,32}', value): router = value
+    return ['package commit: ' + commit, 'package fingerprint: ' + fingerprint, 'router plugin: ' + router,
+            'codex compatibility version: ' + str(d.get('version', 'unknown'))]
+
+
 def health_gate(root):
     d = install_state(root); base = 'http://127.0.0.1:%d' % d['port']
     health = get_json(base + '/health')
@@ -378,12 +397,13 @@ def init_root(root, port, user, device, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['verify-package','init','key-check','health','models','configure','restore','config'])
+    parser.add_argument('action', choices=['verify-package','init','key-check','health','models','configure','restore','config','version'])
     parser.add_argument('path'); parser.add_argument('--port',type=int,default=10001)
     parser.add_argument('--user',default='local');parser.add_argument('--device',default='mac')
     parser.add_argument('--version',default='0.164.0');parser.add_argument('--remove-overrides',action='store_true')
     args=parser.parse_args(); root=Path(args.path)
     if args.action=='verify-package': verify_manifest(root); print('Package checksums verified.')
+    elif args.action=='version':print('\n'.join(version_report(root)))
     elif args.action=='init':init_root(root,args.port,args.user,args.device,args.version)
     elif args.action=='key-check':client_key(root);print('Private client key captured.')
     elif args.action in ['health','models']:

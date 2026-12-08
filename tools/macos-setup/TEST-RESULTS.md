@@ -108,6 +108,26 @@ whether `gpt-claude-ent-6-1-terra-normal` exists in the live Enterprise catalog
 changed, and an independent reviewer, because routed subagents were unavailable
 while the policy and plugin disagreed.
 
+## Version command — 2026-12-08
+
+`gatewayctl version` reports the package commit, a 12-digit package fingerprint,
+the router plugin version and the Codex compatibility number from local files
+only. The packager's `SOURCE-PROVENANCE.json` is now copied into the installed
+`setup/` folder, and the router plugin manifest is `0.2.0`.
+
+- Installer and repository suite: **80 passed** (71 before). New tests cover the
+  report fields, a changed fingerprint, an installation without provenance
+  (reports unknown, not an error), a missing plugin manifest, malformed
+  provenance refused, an unrecognized root refused, the wrapper dispatching to
+  this installation's `setup.sh` rather than the service script, `setup.sh`
+  argument handling, and the installer copying provenance.
+- A real built package, with a simulated installation root populated the way the
+  installer populates it, printed the commit equal to `git rev-parse HEAD` and a
+  fingerprint equal to an independent `shasum` of the provenance file.
+- Not covered: a real installation that runs `gatewayctl version`, since the
+  installer refuses on a machine that already has the gateway. Installations made
+  before this change do not have the command.
+
 ## Not claimed
 
 This is NOT a test of a fresh second laptop, Homebrew installation, a new
